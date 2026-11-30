@@ -2,9 +2,6 @@
   <img src="design/banner.png" alt="SeekerClaw" width="100%">
   <br><br>
   <p>
-    <img src="https://img.shields.io/badge/🏆_Solana_Mobile_Hackathon-Winner-FFD700?style=for-the-badge&labelColor=0d1117" alt="Solana Mobile Hackathon Winner">
-  </p>
-  <p>
     <img src="https://img.shields.io/badge/Android-14+-3DDC84?logo=android&logoColor=white" alt="Android 14+">
     <img src="https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white" alt="Kotlin">
     <img src="https://img.shields.io/badge/Compose-Material_3-4285F4?logo=jetpackcompose&logoColor=white" alt="Jetpack Compose">
@@ -14,9 +11,9 @@
     <img src="https://img.shields.io/badge/OpenRouter-Powered-6467F2?logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyQzYuNDggMiAyIDYuNDggMiAxMnM0LjQ4IDEwIDEwIDEwIDEwLTQuNDggMTAtMTBTMTcuNTIgMiAxMiAyem0wIDE4Yy00LjQyIDAtOC0zLjU4LTgtOHMzLjU4LTggOC04IDggMy41OCA4IDgtMy41OCA4LTggOHoiLz48L3N2Zz4=&logoColor=white" alt="OpenRouter">
     <img src="https://img.shields.io/badge/xAI-Grok-000000?logo=x&logoColor=white" alt="xAI Grok">
     <img src="https://img.shields.io/badge/MCP-Streamable_HTTP-1a1a2e" alt="MCP">
-    <img src="https://img.shields.io/badge/Solana-Seeker-9945FF?logo=solana&logoColor=white" alt="Solana">
     <img src="https://img.shields.io/badge/Telegram-Bot-26A5E4?logo=telegram&logoColor=white" alt="Telegram">
     <img src="https://img.shields.io/badge/Discord-Bot-5865F2?logo=discord&logoColor=white" alt="Discord">
+    <img src="https://img.shields.io/badge/Solana-Wallet-9945FF?logo=solana&logoColor=white" alt="Solana">
     <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License">
     <a href="https://coderabbit.ai"><img src="https://img.shields.io/coderabbit/prs/github/sepivip/SeekerClaw?utm_source=oss&utm_medium=github&utm_campaign=sepivip%2FSeekerClaw&labelColor=171717&color=FF570A&label=CodeRabbit+Reviews" alt="CodeRabbit Pull Request Reviews"></a>
   </p>
@@ -27,19 +24,21 @@
   </p>
   <p><sub>On a Solana Seeker, SeekerClaw is also in the Solana dApp Store app.</sub></p>
   <p>
+    <img src="https://img.shields.io/badge/🏆_Solana_Mobile_Hackathon-Winner-FFD700?labelColor=0d1117" alt="Solana Mobile Hackathon Winner">
+    <br>
     <a href="https://www.producthunt.com/products/seekerclaw"><img src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=seekerclaw&theme=dark" alt="SeekerClaw on Product Hunt" width="250" height="54"></a>
   </p>
 </div>
 
 ---
 
-SeekerClaw — winner of the **Solana Mobile Hackathon (April 2026)** — embeds a Node.js AI agent inside an Android app, running 24/7 as a foreground service. You interact through Telegram or Discord — ask questions, control your phone, trade crypto, schedule tasks, **and now pay for paid APIs autonomously in USDC**.
+**SeekerClaw puts a personal AI agent on your Android phone.** It runs around the clock in the background, and you talk to it in Telegram or Discord. It can use your phone, remember what matters to you, run tasks on a schedule, search the web, and, if you want, trade and pay on Solana within limits you set.
 
-v2 introduced a **burner wallet + x402 payment client**; **v2.1 expands it into a full autonomous trading wallet.** Import a Solana key once, set per-tx and daily caps, and your agent can **trade** within those caps — **swap tokens, convert held balances (including fee-free Token-2022 like PYUSD) back to USDC/SOL, send SPL tokens, and set up DCA orders** — signing silently while it stays under cap and falling back to a main-wallet popup when it doesn't. It can also **pay** 44 catalogued x402 endpoints across 10 services (market data, real estate, travel, research, captcha, SMS, more) when you opt in to a paid lookup. Your Phantom / MWA wallet stays fully user-controlled.
+Bring your own model: Claude, OpenAI, xAI Grok, OpenRouter, or any OpenAI-compatible endpoint. The model answers from your provider's servers (or your own); the agent around it, with its tools, memory and rules, lives on the phone. In technical terms, SeekerClaw is an **on-device agent harness**.
 
-**v2.2** added **xAI Grok** as a fifth AI provider (API key or Sign in with Grok) and the GPT-5.6 models. **v2.3** added **Opus 5** (the new Anthropic default), **Fable 5.1**, **Grok 4.6** (the new xAI default) and **GPT-6 Astra**, and targets Android 16. **v2.4** moves the defaults to **Opus 5.5** and **GPT-6.2 Sol**, turns texts and calls into drafts you send yourself, and keeps the agent's files and commands inside its workspace.
+Works on any Android 14+ phone (arm64). SeekerClaw was built on the Solana Seeker, and on a Seeker it is also in the Solana dApp Store.
 
-**64 built-in tools** (plus MCP remote tools), **22 bundled skills + 5 partner skills**, two-wallet Solana with **capped autonomous trading**, multi-provider AI (Claude + OpenAI + xAI Grok + OpenRouter + any OpenAI-compatible gateway), extended thinking preserved across tool calls, graceful Stop — all running locally on your device. Built for the Solana Seeker, runs on any Android 14+ phone.
+**Latest: v2.4.0.** New default models (Opus 5.5, GPT-6.2 Sol), texts and calls as drafts you send yourself, and the agent's files and commands kept inside its own workspace. Full history in [CHANGELOG.md](CHANGELOG.md).
 
 <div align="center">
   <img src="design/screenshots/01-first-launch.png" width="130">
@@ -50,139 +49,224 @@ v2 introduced a **burner wallet + x402 payment client**; **v2.1 expands it into 
   <img src="design/screenshots/06-skills.png" width="130">
 </div>
 
-## 🏆 Award
+## What it can do
 
-**Winner — Solana Mobile Hackathon** · April 2026
+- **Chat where you already are.** Telegram or Discord, with files, photos, reactions and buttons.
+- **Use your phone.** Battery, location, camera with image understanding, contacts, apps, clipboard and text-to-speech. Texts and calls arrive as drafts: tap the notification, then press Send or Dial yourself.
+- **Remember.** A personality you can edit, long-term memory and daily notes, all searchable and kept across restarts and app updates.
+- **Work on a schedule.** "Remind me in 30 minutes", "every morning at 8, send me the news".
+- **Look things up.** Web search (Brave, Perplexity, Exa, Tavily or Firecrawl) and page reading.
+- **Learn new skills.** 22 built in, partner skills from third parties, your own skills written in Markdown, and remote tools over MCP.
+- **Trade and pay on Solana (optional).** Swaps, transfers and DCA orders that you approve in your wallet app. Add a separate burner wallet and the agent can sign swaps and SOL or USDC transfers itself, within per-transaction and daily caps you set, and pay for paid APIs in USDC over x402. DCA orders always need your approval.
+- **Switch models any time.** Five providers. Change the model in Settings or with `/model` in chat, and turn extended thinking on with `/think`.
 
-SeekerClaw was selected as a winner of the Solana Mobile Hackathon, recognized for running a full AI agent on-device on the Solana Seeker. v2 builds on that foundation with autonomous USDC payments via the burner wallet — turning the on-device agent from a smart assistant into an actual economic agent on Solana.
+The app itself stays small: setup, a dashboard with the agent's status, logs, skills, settings and a 26-week activity heatmap.
 
-[Announcement →](https://x.com/RadiantsDAO/status/2049549148395798847)
+## Get started
 
-## Features
+**Install:** [Google Play](https://play.google.com/store/apps/details?id=com.seekerclaw.app), or the APK from [GitHub Releases](https://github.com/sepivip/SeekerClaw/releases/latest). On a Solana Seeker it is also in the Solana dApp Store app.
 
-| | Feature | What it does |
+**Set up:** Open the app → pick your AI provider (Claude, OpenAI, xAI Grok, or OpenRouter) → enter your API key or sign in + [Telegram bot token](https://t.me/BotFather) + name your agent. Or generate a QR code at [seekerclaw.xyz/setup](https://seekerclaw.xyz/setup) and scan it. The agent starts on the provider's default model. Discord and custom endpoints (DeepSeek, Ollama, LiteLLM, etc.) are set up in Settings afterwards.
+
+> **Step-by-step setup guide:** [How to set up SeekerClaw](https://x.com/SeekerClaw/status/2029197829068005849)
+
+> **Beta:** SeekerClaw is under active development. Expect rough edges. Issues and PRs welcome.
+
+## Important Safety Notice
+
+SeekerClaw gives an AI agent real capabilities on your phone — including wallet transactions, messaging, and device control. Please be aware:
+
+- **AI can make mistakes.** Large language models hallucinate, misinterpret instructions, and occasionally take unintended actions. Always verify before trusting critical outputs.
+- **Prompt injection is a real risk.** Malicious content from websites, messages, or files could manipulate the agent. SeekerClaw includes defenses, but no system is bulletproof.
+- **Wallet transactions are irreversible.** Swaps, transfers, and DCA orders on Solana cannot be undone. Main-wallet actions always need your approval in your wallet app — read the details before approving. With a burner configured, an action over your caps is refused rather than sent for approval: raise the cap in Settings, lower the amount, or, for a send, retry from the main wallet. (Under-cap burner actions sign automatically; see below.)
+- **Start with small amounts.** Don't connect a wallet with significant funds until you're comfortable with how the agent behaves.
+- **The burner wallet acts autonomously, within caps.** The burner wallet — a key *you import once* — can **trade (swaps, conversions, SOL and USDC transfers, limit orders)** without prompting you, as long as each transaction stays under your per-tx and daily caps. DCA orders are the exception: within your caps they still go to your main wallet for approval, and over your caps they're refused like any other trade. Other SPL token transfers always go to your main wallet. x402 GET requests also run without a prompt under cap; **x402 POST settlement always asks for confirmation** regardless of caps. Set caps you're comfortable with the agent spending, and only fund the burner with what you'd be okay losing if the agent makes a poor call. Your main wallet remains popup-protected.
+- **You are responsible for your agent's actions.** SeekerClaw is a tool, not financial advice. The developers are not liable for any losses.
+
+> **TL;DR:** Treat your agent like a capable but imperfect assistant. Verify important actions, secure your wallet, and don't trust it with more than you can afford to lose.
+
+## Limits
+
+- **The model runs in the cloud.** What the agent reads and remembers for a conversation is sent to the provider you choose. A custom endpoint on your own server keeps it under your control.
+- **Some phones stop background apps.** Samsung One UI and Xiaomi MIUI can kill background services. Allow the battery-optimization exemption the app asks for.
+- **Chat history resets on restart.** Memory files persist, and summaries plus saved task checkpoints carry the important parts across.
+- **Screen actions need the app open.** The camera, launching an app and main-wallet approvals ask you to bring SeekerClaw to the front first.
+- **Memory search is keyword-based.** No vector embeddings yet.
+
+## Under the hood
+
+For developers and the curious. Each section expands.
+
+<details>
+<summary><strong>Architecture: what runs where</strong></summary>
+
+<br>
+
+"Harness" means the code around a language model that makes it an agent: the loop that calls the model, runs the tools it asks for and feeds the results back, plus context management, memory, and the rules on what it may touch. SeekerClaw's harness began as a port of the [OpenClaw](https://github.com/openclaw/openclaw) gateway (parity baseline `2026.4.10`) and now follows it loosely. It keeps OpenClaw's workspace files (`SOUL.md`, `MEMORY.md`, daily notes) and skill format, re-implemented for Node 18 on a phone.
+
+```
+com.seekerclaw.app                     Kotlin + Jetpack Compose, ~47.1K lines
+├─ main process
+│   └─ UI: setup (QR or manual), dashboard, logs, skills, settings
+└─ :node process                       foreground service: specialUse, START_STICKY, partial wake lock
+    ├─ Node.js 18 (nodejs-mobile)      libnode.so loaded over JNI; there is no `node` binary on the device
+    │   └─ agent bundle                ~45.6K lines of JS in 93 files; the only npm dependency is `ws`
+    │        agent loop · 5 provider adapters · 64 tools · memory (SQL.js / WASM) · cron · skills
+    │        MCP client (Streamable HTTP) · Telegram long polling · Discord Gateway v10
+    ├─ Android Bridge                  127.0.0.1:8765, per-boot token: device APIs, burner signer, cap ledger
+    ├─ control server (Node)           127.0.0.1:8766: health, MCP reconcile, flush before Stop
+    └─ Watchdog                        checks Node every 30 s, restarts it after 2 missed checks
+```
+
+**One turn, end to end:**
+
+1. A message arrives from Telegram (HTTPS long polling, no SDK) or Discord (Gateway WebSocket). Only the owner's account gets through.
+2. The harness assembles the request: a system prompt with personality and identity (`SOUL.md`, `IDENTITY.md`), long-term memory and today's notes, device state (`PLATFORM.md`) and the available skills, plus the tool schemas.
+3. A provider adapter converts one internal message format to the provider's API (Anthropic Messages, OpenAI Responses or Chat Completions) and streams the reply over SSE.
+4. Tool calls run on the phone. The camera, location and wallet spends ask for a YES in chat first (60 s timeout), except burner-wallet spends under your caps. A turn takes up to 35 tool steps by default (10–100 in Settings), and identical repeated calls get a warning at 3 and are stopped at 5.
+5. The reply goes back to the chat. Memory, scheduled jobs and usage stats persist in the agent's workspace; the conversation itself is held in memory and summarized on idle, on `/new` and on Stop. Stop Agent runs a short flush handshake first, so pending summaries and database writes are saved.
+
+Settings changed in the app (provider, model, MCP servers, search provider, agent name) reach the agent on its next turn through JSON stores both processes read, with no restart and no lost session. New API keys and sign-ins apply after a restart.
+
+Node 18 is a hard limit: the runtime is nodejs-mobile v18.20.4, so there is no `node:sqlite` (SQL.js/WASM instead), and no standalone `node`, `npm` or `npx` on the device.
+
+</details>
+
+<details>
+<summary><strong>Agent bundle module map</strong></summary>
+
+<br>
+
+```
+app/src/main/assets/nodejs-project/
+├─ main.js                      boot, dependency wiring, heartbeat, cron timer
+├─ message-handler.js           inbound routing, owner gate, slash commands, auto-resume
+├─ ai.js                        system prompt, conversations, tool loop, confirmations, /think
+├─ providers/                   claude · openai (API key + ChatGPT sign-in) · xai (API key + Sign in with Grok) · openrouter · custom
+├─ tools/                       64 tool handlers in 13 modules, plus the shell_exec argv grammar and validator
+├─ http.js                      HTTPS transport, SSE stream reducer
+├─ reasoning-*.js               per-provider reasoning replay, recovery, hash-only logging
+├─ refusal-notice.js            a refusal or content-filter block becomes a notice, never silence
+├─ loop-detector.js             identical-call detection (warn at 3, stop at 5)
+├─ memory.js, database.js       memory files, SQL.js chunk index, ranked keyword search, API usage log
+├─ atomic-write.js              all-or-nothing saves (temp file, flush, rename)
+├─ cron.js                      scheduler, natural-language times, JSON persistence
+├─ skills.js                    SKILL.md loading, requirement gates, routing
+├─ mcp-client.js                MCP Streamable HTTP, SHA-256 tool-definition hashing (rug-pull detection)
+├─ channel.js                   one interface over telegram.js and discord.js
+├─ telegram-commands.js         single registry for the / menu and /help
+├─ web.js                       5 search providers, fetch, 15-minute cache
+├─ solana.js, jupiter/          Solana JSON-RPC, Jupiter swaps, DCA, limit orders (no @solana/web3.js)
+├─ wallet/, caps/, confirmation/, payment/   burner-or-main routing, cap preflight, confirmation policy, x402
+├─ security.js                  secret redaction, untrusted-content boundary markers
+├─ workspace-path.js            one realpath rule for every agent-facing file path
+├─ js-eval-guard.js, net-guard.js   js_eval module allowlist; socket guards for the internal ports
+├─ bridge.js                    Android Bridge client
+├─ internal-control-server.js   127.0.0.1:8766 control endpoints
+├─ runtime-state.js, agent-preferences.js, mcp-servers.js   live settings shared with the UI process
+├─ model-catalog.js             reads model-registry.json, the model list Kotlin also reads
+└─ config.js                    config load and validation, constants, logging
+```
+
+Kotlin side, under `app/src/main/java/com/seekerclaw/app/`: `service/SeekerClawService.kt` (foreground service), `service/NodeBridge.kt` (JNI start/stop), `bridge/AndroidBridge.kt` (device routes), `bridge/burner/` and `data/wallet/` (burner vault and signer), `data/caps/CapEnforcer.kt` (cap ledger), `config/ConfigManager.kt` (config handoff, workspace seeding), `util/BundleIntegrity.kt`.
+
+</details>
+
+<details>
+<summary><strong>Security model</strong></summary>
+
+<br>
+
+The working assumption is that the agent can be prompt-injected, so a guard that has to hold does not depend on the model behaving.
+
+- **Owner gate.** Only the owner's messages are processed. With no owner set, the first account to message the bot on the active channel claims it.
+- **Secrets.** API keys and tokens are encrypted under Android Keystore (AES-256-GCM). They reach Node through a `config.json` handoff that is deleted about 5 s after start, and the agent's file tools refuse to read it.
+- **Workspace confinement.** File tools, `js_eval`'s `fs` and `shell_exec` arguments pass one rule: resolve the real path (links included) and require it to be inside the workspace.
+- **`shell_exec`.** 34 allowlisted commands, each with its own flag allowlist, run with `execFile` and no shell: no pipes, redirection, chaining, variables or globs.
+- **`js_eval`.** A Node `vm` context with an allowlist of built-in modules (no `child_process`, `vm`, `worker_threads` or npm packages), a workspace-only `fs`, and the internal ports 8765/8766 refused. `vm` is not a security boundary, so treat this as a guardrail rather than isolation.
+- **Untrusted content.** Web, search and MCP results are wrapped in boundary markers. MCP tool descriptions are sanitized, and each tool definition is hashed (SHA-256) so a definition that changes between refreshes is blocked rather than silently swapped.
+- **Device actions.** The app has no `SEND_SMS` or `CALL_PHONE` permission. Texts and calls are notification drafts you send or dial yourself, and only when you ask in chat. The camera, location and main-wallet spends ask for a YES in chat first.
+- **Keys.** Your main wallet signs in your own wallet app over Mobile Wallet Adapter. The burner key is decrypted only inside the Kotlin vault, and Node gets back a signature, never the key. The vault refuses to sign without a live reservation in the Kotlin cap ledger, which only Kotlin writes.
+- **Bundle integrity.** Before every start, the agent's JS bundle on disk is checked against the APK's assets and repaired if it differs.
+
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+</details>
+
+<details>
+<summary><strong>Models and providers</strong></summary>
+
+<br>
+
+| Provider | Sign-in | Default |
 |---|---|---|
-| :robot: | **AI Engine** | Claude (API key or Pro/Max setup token), OpenAI (API key or ChatGPT sign-in), xAI Grok (API key or Sign in with Grok), OpenRouter, or any OpenAI-compatible gateway (Custom). Defaults: Opus 5.5, GPT-6.2 Sol, Grok 4.6. Multi-turn tool use, extended thinking on supported models |
-| :credit_card: | **Autonomous Wallet (trading + x402)** | A separate, app-stored burner wallet (you import a key once) lets the agent transact in USDC / SOL on Solana — within per-tx and daily caps you set in Settings. **Trading:** swaps, held-token conversions (incl. fee-free Token-2022 like PYUSD) back to USDC/SOL, SPL transfers, and DCA orders — signed silently under cap, main-wallet popup over cap. **Payments:** x402 v1 + v2 end-to-end including POST settlement (GET silent under cap, POST always confirmed), across 44 catalogued endpoints / 10 services (Stablecrypto Market Data, Tripadvisor, Rentcast, Perplexity, WolframAlpha, Reducto, CrushRewards, 2Captcha, Textbelt SMS, Purch). **OPT-IN** paid catalog — activates only when you explicitly ask to pay. Burner key encrypted under Android Keystore (AES-256-GCM); your main wallet stays user-controlled. |
-| :thought_balloon: | **Extended Thinking** | Toggle in Settings → AI Provider → Reasoning or via `/think` from chat. Every model in the picker except Haiku 4.5 can think (Fable 5.1 / 5, Opus 5.5 / 5, Sonnet 5.5 / 5, Haiku 5.5, GPT-6.2 Astra, GPT-6 Astra, GPT-6.2 Sol, GPT-6.1 Sol / Terra, GPT-6 Luna, Grok 4.6 / 4.5). Reasoning is preserved across `/resume` and tool-loop turns on Claude, OpenAI, OpenRouter and Custom; on xAI Grok the toggle sets the reasoning effort. |
-| :speech_balloon: | **Channels** | Telegram (full bot — reactions, file sharing, inline keyboards, **rich messages: tables / headings / math via Bot API 10.1, with automatic plain-text fallback**) or Discord (Gateway v10 — DMs, media, reply threading) |
-| :link: | **Solana Wallets** | **Main wallet:** swaps, DCA, transfers via Jupiter + MWA — you sign every action. **Burner wallet:** a key you import once, used for capped autonomous trading (swaps, conversions, SPL sends, DCA orders — silent under cap, main-wallet popup over cap) **and** x402 payments (GET silent under cap, POST always confirmed). See Autonomous Wallet below. |
-| :iphone: | **Device Control** | Battery, GPS, camera, contacts, apps, clipboard, TTS, plus text and call drafts: tap the notification, then press Send or Dial yourself |
-| :brain: | **Memory** | Persistent personality, daily notes, ranked keyword search, session summaries preserved across user-Stop |
-| :pause_button: | **Graceful Stop** | Tapping Stop Agent triggers a bounded flush handshake — pending session summaries and dirty SQL.js writes persist before the Node.js process exits. Last ~60s of activity survives a clean Stop. |
-| :alarm_clock: | **Scheduling** | Cron jobs with natural language ("remind me in 30 min") |
-| :globe_with_meridians: | **Web Intel** | Search (Brave / Perplexity / Exa / Tavily / Firecrawl), fetch, caching |
-| :gear: | **Live Settings** | Change provider, model, MCP servers, search provider, or agent name in Settings — or from chat with `/model`, `/provider`, `/think` — and changes take effect on the very next AI turn. No agent restart, no lost session. Backed by cross-process JSON stores read by both the UI process and the `:node` service. |
-| :key: | **Env Vars** | Plug arbitrary API keys into the agent via Settings → Env Vars (single add or `.env`-style bulk paste). Skills and tools read them at runtime via `process.env.KEY`; values masked from debug logs. Skills can gate on `requires.env` so missing keys block activation cleanly |
-| :bar_chart: | **Activity** | 26-week heatmap of your agent's API requests on the System screen — see when it's active, spot quiet days. Up to 13 months of daily history persisted on-device |
-| :electric_plug: | **Extensible** | 5 partner skills + custom skills + MCP remote tools |
+| Anthropic Claude | API key or Pro/Max setup token | Opus 5.5 |
+| OpenAI | API key or ChatGPT sign-in | GPT-6.2 Sol |
+| xAI Grok | API key or Sign in with Grok | Grok 4.6 |
+| OpenRouter | API key | `anthropic/claude-sonnet-4-6`, or any OpenRouter model ID |
+| Custom | any OpenAI-compatible endpoint (Chat Completions or Responses format, custom headers) | your configured model |
 
-## Autonomous Wallet
+Every provider streams, and tool use works on all of them. Prompt caching is used on Claude and OpenRouter.
 
-v2 made SeekerClaw the first on-device agent that can transact on the open web; **v2.1 lets it trade, too** — all within caps you control. Two wallets, two roles:
+**Extended thinking:** toggle in Settings → AI Provider → Reasoning or with `/think` in chat. Every model in the picker except Haiku 4.5 can think (Fable 5.1 / 5, Opus 5.5 / 5, Sonnet 5.5 / 5, Haiku 5.5, GPT-6.2 Astra, GPT-6 Astra, GPT-6.2 Sol, GPT-6.1 Sol / Terra, GPT-6 Luna, Grok 4.6 / 4.5). Reasoning is preserved across `/resume` and tool-loop turns on Claude, OpenAI, OpenRouter and Custom; on xAI Grok the toggle sets the reasoning effort.
 
-- **Main wallet (you sign):** Phantom or any MWA wallet. Every action goes through a wallet popup — and any trade over your caps, or when no burner is configured, routes here.
-- **Burner wallet (agent signs, within caps):** A Solana Ed25519 keypair *you import once* (from Phantom, Solflare, a hardware wallet, or `solana-keygen`) — encrypted at rest under Android Keystore (AES-256-GCM). **SeekerClaw does not generate keys.** Used for capped autonomous **trading** — swaps, held-token conversions, SPL sends, DCA orders — **and** x402 payments to paid APIs. You set per-tx and daily caps in USDC and SOL; the agent cannot exceed them.
+**Env vars:** add your own API keys in Settings → Env Vars (one at a time or as a pasted `.env` block). Skills and tools read them as `process.env.KEY`, values are masked in logs, and a skill can require a key with `requires.env`.
 
-**Capped trading is live.** `solana_swap`, `solana_send`, `solana_send_token`, `jupiter_trigger_create`, and `jupiter_dca_create` route through the burner when a trade is under your caps (signed silently) and fall back to a main-wallet popup when it's over cap or no burner is configured. Held-token conversions (e.g. PYUSD → USDC, no price oracle required, under a 1% price-impact limit) and Token-2022 balances are handled natively.
+</details>
 
-For payments, the agent uses three tools — `agent_pay`, `wallet_status`, `wallet_set_caps` — to fetch x402-protected endpoints and settle. GET requests under cap settle silently; POST requests always ask for confirmation. SSRF defense, DNS-rebinding protection, and an 18-error-code DIAGNOSTICS playbook are built in.
+<details>
+<summary><strong>Solana wallet, trading and x402 payments</strong></summary>
 
-**x402 v2 is live end-to-end.** `agent_pay` completes the full 402 → build USDC transfer → settle → retrieve response loop for v2 services including Tripadvisor, CoinGecko (via Stablecrypto Market Data), and Textbelt SMS POST. No "detect/build only" caveats — POST settlement works.
+<br>
 
-**Catalogued services (bundled paysh-catalog skill, OPT-IN):**
+Optional. Without a burner wallet, trades and transfers go through your own wallet app, and x402 payments are off. Two wallets, two roles:
 
-- Stablecrypto Market Data — 21 endpoints (CoinGecko + DefiLlama)
+- **Main wallet (you sign):** Phantom or any MWA wallet. Every action goes through a wallet popup. With no burner configured, every trade and transfer routes here. x402 payments need the burner: without one, `agent_pay` returns `burner_not_configured`.
+- **Burner wallet (agent signs, within caps):** A Solana Ed25519 keypair *you import once* (from Phantom, Solflare, a hardware wallet, or `solana-keygen`), encrypted at rest under Android Keystore (AES-256-GCM). **SeekerClaw does not generate keys.** You set per-tx and daily caps in USDC and SOL in Settings; every cap starts at 0, and the agent can lower caps from chat but never raise them.
+
+**Capped trading.** `solana_swap`, `solana_send`, `solana_send_token` and `jupiter_trigger_create` route through the burner when a trade is under your caps (signed without a prompt), and to a main-wallet popup when no burner is configured. `solana_send_token` uses the burner for USDC only; any other SPL token goes to a main-wallet popup. `jupiter_dca_create` goes to the main wallet even under your caps: Jupiter's create-order response doesn't name the DCA position account before signing, so the burner can't verify where its deposit lands. A trade over your caps is refused with `burner_cap_exceeded`, not moved to the main wallet automatically: the agent can retry a send from the main wallet, and otherwise suggests a smaller amount or a cap raise in Settings. Held-token conversions (e.g. PYUSD → USDC, under a 1% price-impact limit) and Token-2022 balances are handled natively.
+
+**x402 payments.** `agent_pay` runs the full 402 → build USDC transfer → settle → fetch response loop for x402 v1 and v2. GET requests under cap settle without a prompt; POST requests always ask. SSRF defense and DNS-rebinding protection are built in, and private-range addresses are refused.
+
+**Catalogued services (bundled `paysh-catalog` skill, opt-in):** 44 endpoints across 10 services.
+
+- Stablecrypto Market Data: 21 endpoints (CoinGecko + DefiLlama)
 - Tripadvisor (5), Rentcast (5), CrushRewards (4)
 - Perplexity (2), WolframAlpha (2), Reducto (2)
 - 2Captcha, Textbelt SMS, Purch (1 each)
 
-The catalog was built from a 72-service / 824-endpoint audit of the [pay.sh](https://pay.sh) ecosystem (BAT-706); 63 known-but-not-usable service entries are documented in `unsupported.json` with structured failure reasons. The catalog stays dormant unless you explicitly ask to pay ("pay", "x402", "paysh").
+The catalog comes from an audit of 72 services and 824 endpoints in the [pay.sh](https://pay.sh) ecosystem; 63 known-but-unusable entries are documented in `unsupported.json` with the reason. It stays dormant unless you explicitly ask to pay ("pay", "x402", "paysh").
 
-**Burner key security:** Imported Ed25519 seed stored under `filesDir/burner_keys/<id>`, encrypted with a Keystore-derived AES-256-GCM key. Signing happens inside the Kotlin vault — the Node.js process sends a transaction blob and gets back a signature; it never holds the raw key. Loopback bridge requires a per-boot auth token. `android:allowBackup=false` keeps burner keys out of cloud backups. `agent_pay` resolves DNS before any HTTP request and refuses private-range IPs.
+**Burner key handling:** The imported seed is stored under `filesDir/burner_keys/<id>`, encrypted with a Keystore-derived AES-256-GCM key. Signing happens inside the Kotlin vault: Node sends a transaction and gets back a signature, never the raw key. The loopback bridge requires a per-boot auth token, and `android:allowBackup=false` keeps the key out of cloud backups.
 
-**Opt out anytime:** Settings → Burner Wallet → Wipe Keys. The agent reverts to single-wallet mode with paysh-catalog dormant — zero behavior change vs v1.10.
-
-<details>
-<summary><strong>Architecture</strong></summary>
-
-<br>
-
-```mermaid
-graph LR
-    You["You (Telegram / Discord)"] -->|messages| Agent["SeekerClaw Agent"]
-    Agent -->|reasoning| AI["AI Provider (Claude / OpenAI / xAI Grok / OpenRouter / Custom)"]
-    Agent -->|swaps, balance| Solana["Solana / Jupiter"]
-    Agent -->|device access| Bridge["Android Bridge"]
-    Agent -->|search, fetch| Web["Web APIs"]
-    AI -->|tool calls| Agent
-```
-
-**On-device stack:**
-
-```
-Android App (Kotlin, Jetpack Compose)  ~37.5K lines, 93 files
- └─ Foreground Service (:node process)
-     └─ Node.js Runtime (nodejs-mobile)  ~41.6K lines, 81 JS files
-         ├─ ai.js                    — AI provider API, system prompt, conversations, /think
-         ├─ message-handler.js       — Inbound message routing, commands, auto-resume
-         ├─ providers/               — Claude, OpenAI (API key + Codex OAuth), xAI Grok (API key + Sign in with Grok), OpenRouter, Custom adapters
-         ├─ tools/                   — 64 tool handlers across 13 modules (incl. solana_send_token, agent_pay, wallet_status)
-         ├─ payment/x402.js          — x402 v1 + v2 payment protocol (detect / build / settle — v2 settle is live end-to-end)
-         ├─ wallet/dispatch.js       — Routes signing through burner (capped, silent) or main (popup)
-         ├─ caps/preflight.js        — Per-tx and daily cap preflight checks before any tx
-         ├─ confirmation/policy.js   — Confirmation gates (burner-silent vs main-confirm vs blocked)
-         ├─ reasoning-gating.js      — Per-provider reasoning echo policy (R1 strip, V4 echo, etc.)
-         ├─ reasoning-recovery.js    — Adaptive 3-step quarantine on 400 reasoning_content errors
-         ├─ reasoning-redact.js      — sha256 fingerprint-only logging for reasoning content
-         ├─ silent-reply.js          — [[SILENT_REPLY]] sentinel handling
-         ├─ loop-detector.js         — Identical-call loop detection (3 warn / 5 break)
-         ├─ http.js                  — HTTP/HTTPS transport, SSE streaming
-         ├─ task-store.js            — Persistent task checkpoints
-         ├─ solana.js                — Jupiter swaps, DCA, limit orders
-         ├─ telegram.js              — Bot, formatting, commands, repetition detector
-         ├─ telegram-commands.js     — Single-source registry for /commands menu + /help (drift-guarded)
-         ├─ discord.js               — Discord Gateway v10 client + REST sends
-         ├─ channel.js               — Channel router (telegram | discord)
-         ├─ memory.js                — Persistent memory + ranked search
-         ├─ skills.js                — Skill loading + semantic routing
-         ├─ cron.js                  — Job scheduling + natural language parsing
-         ├─ mcp-client.js            — MCP Streamable HTTP client (rug-pull detection)
-         ├─ mcp-servers.js           — MCP server config CrossProcessStore (BAT-514)
-         ├─ internal-control-server.js — Loopback control endpoints (/healthz, /mcp/reconcile, /shutdown/flush)
-         ├─ runtime-state.js         — Live provider/authType/model overlay (BAT-513)
-         ├─ agent-preferences.js     — searchProvider + agentName cross-process store (BAT-515)
-         ├─ model-catalog.js         — Shared model registry (BAT-517)
-         ├─ web.js                   — Search providers + fetch + caching
-         ├─ database.js              — SQL.js analytics + flushForShutdown (BAT-525)
-         ├─ security.js              — Prompt injection defense
-         ├─ bridge.js                — Android Bridge HTTP client (main process)
-         ├─ config.js                — Config loading + validation
-         └─ main.js                  — Orchestrator + heartbeat + cron timer
-```
+**Opt out anytime:** Settings → Burner Wallet → Wipe Keys. The agent goes back to single-wallet mode with `paysh-catalog` dormant.
 
 </details>
 
-## Quick Start
+<details>
+<summary><strong>Build from source</strong></summary>
 
-**Prerequisites:** Android Studio, JDK 17, Android SDK 36
+<br>
+
+Prerequisites: Android Studio, JDK 17, Android SDK 36.
 
 ```bash
 git clone https://github.com/sepivip/SeekerClaw.git
 cd SeekerClaw
 ./gradlew assembleDappStoreDebug
-adb install app/build/outputs/apk/dappStore/debug/app-dappStore-debug.apk
+adb install -r app/build/outputs/apk/dappStore/debug/app-dappStore-debug.apk
 ```
 
-Open the app → pick your AI provider (Claude, OpenAI, xAI Grok, or OpenRouter) → enter your API key or sign in + [Telegram bot token](https://t.me/BotFather) + name your agent — or generate a QR code at [seekerclaw.xyz/setup](https://seekerclaw.xyz/setup) and scan it. Done. The agent starts on the provider's default model; switch any time in Settings or with `/model`. For Discord, or custom gateways (DeepSeek, Ollama, LiteLLM, etc.), configure in Settings after setup.
+- The first build downloads the nodejs-mobile v18.20.4 Android binaries and checks their SHA-256.
+- The APK is arm64-v8a only.
+- `google-services.json` is optional; without it, Firebase Analytics becomes a no-op.
+- Two flavors: `dappStore` (APK) and `googlePlay` (AAB). Contributors run `scripts/pre-push-check.sh` before pushing; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-> **Step-by-step setup guide:** [How to set up SeekerClaw](https://x.com/SeekerClaw/status/2029197829068005849)
-
-> **Beta** — SeekerClaw is under active development. Expect rough edges and breaking changes. Issues and PRs welcome.
+</details>
 
 ## Partner Skills
 
-SeekerClaw also ships 22 bundled skills out of the box — including the v2 additions `burner-wallet` and `paysh-catalog`, plus calculator, weather, news, research, summarize, translate, reminders, todo, github, crypto-prices, and more. The five partner skills below come from third parties; the [partner skills catalog](https://seekerclaw.xyz/partner-skills) has the details.
+SeekerClaw ships 22 bundled skills, including `burner-wallet` and `paysh-catalog`, plus calculator, weather, news, research, summarize, translate, reminders, todo, github, crypto-prices and more. The five partner skills below come from third parties; the [partner skills catalog](https://seekerclaw.xyz/partner-skills) has the details.
 
 Install via Telegram: send your agent the install link and it handles the rest.
 
@@ -196,18 +280,9 @@ Install via Telegram: send your agent the install link and it handles the rest.
 
 > **Build your own:** Skills are Markdown files with YAML frontmatter. See [SKILL-FORMAT.md](SKILL-FORMAT.md) for the spec.
 
-## Important Safety Notice
+## Award
 
-SeekerClaw gives an AI agent real capabilities on your phone — including wallet transactions, messaging, and device control. Please be aware:
-
-- **AI can make mistakes.** Large language models hallucinate, misinterpret instructions, and occasionally take unintended actions. Always verify before trusting critical outputs.
-- **Prompt injection is a real risk.** Malicious content from websites, messages, or files could manipulate the agent. SeekerClaw includes defenses, but no system is bulletproof.
-- **Wallet transactions are irreversible.** Swaps, transfers, and DCA orders on Solana cannot be undone. Main-wallet actions and any transaction over your caps require your confirmation — read the details before approving. (Under-cap burner actions sign automatically; see below.)
-- **Start with small amounts.** Don't connect a wallet with significant funds until you're comfortable with how the agent behaves.
-- **The burner wallet acts autonomously, within caps.** v2.1's burner wallet — a key *you import once* — can **trade (swaps, conversions, transfers, limit/DCA orders)** without prompting you, as long as each transaction stays under your per-tx and daily caps. x402 GET requests also run silently under cap; **x402 POST settlement always asks for confirmation** regardless of caps. Set caps you're comfortable with the agent spending, and only fund the burner with what you'd be okay losing if the agent makes a poor call. Your main wallet remains popup-protected.
-- **You are responsible for your agent's actions.** SeekerClaw is a tool, not financial advice. The developers are not liable for any losses.
-
-> **TL;DR:** Treat your agent like a capable but imperfect assistant. Verify important actions, secure your wallet, and don't trust it with more than you can afford to lose.
+**Winner, Solana Mobile Hackathon** · April 2026. SeekerClaw was selected for running a full AI agent on-device on the Solana Seeker. [Announcement →](https://x.com/RadiantsDAO/status/2049549148395798847)
 
 ## Community
 
