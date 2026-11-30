@@ -57,7 +57,7 @@ Works on any Android 14+ phone (arm64). SeekerClaw was built on the Solana Seeke
 - **Work on a schedule.** "Remind me in 30 minutes", "every morning at 8, send me the news".
 - **Look things up.** Web search (Brave, Perplexity, Exa, Tavily or Firecrawl) and page reading.
 - **Learn new skills.** 22 built in, partner skills from third parties, your own skills written in Markdown, and remote tools over MCP.
-- **Trade and pay on Solana (optional).** Swaps, transfers and DCA orders that you approve in your wallet app, or a separate burner wallet that the agent signs with, within per-transaction and daily caps you set. It can also pay for paid APIs in USDC over x402.
+- **Trade and pay on Solana (optional).** Swaps, transfers and DCA orders that you approve in your wallet app, or a separate burner wallet that the agent signs with, within per-transaction and daily caps you set. With the burner, it can also pay for paid APIs in USDC over x402.
 - **Switch models any time.** Five providers. Change the model in Settings or with `/model` in chat, and turn extended thinking on with `/think`.
 
 The app itself stays small: setup, a dashboard with the agent's status, logs, skills, settings and a 26-week activity heatmap.
@@ -219,9 +219,9 @@ Every provider streams, and tool use works on all of them. Prompt caching is use
 
 <br>
 
-Optional. Without a burner wallet, every wallet action goes through your own wallet app. Two wallets, two roles:
+Optional. Without a burner wallet, trades and transfers go through your own wallet app, and x402 payments are off. Two wallets, two roles:
 
-- **Main wallet (you sign):** Phantom or any MWA wallet. Every action goes through a wallet popup. With no burner configured, every wallet action routes here.
+- **Main wallet (you sign):** Phantom or any MWA wallet. Every action goes through a wallet popup. With no burner configured, every trade and transfer routes here. x402 payments need the burner: without one, `agent_pay` returns `burner_not_configured`.
 - **Burner wallet (agent signs, within caps):** A Solana Ed25519 keypair *you import once* (from Phantom, Solflare, a hardware wallet, or `solana-keygen`), encrypted at rest under Android Keystore (AES-256-GCM). **SeekerClaw does not generate keys.** You set per-tx and daily caps in USDC and SOL in Settings; every cap starts at 0, and the agent can lower caps from chat but never raise them.
 
 **Capped trading.** `solana_swap`, `solana_send`, `solana_send_token`, `jupiter_trigger_create` and `jupiter_dca_create` route through the burner when a trade is under your caps (signed without a prompt), and to a main-wallet popup when no burner is configured. A trade over your caps is refused with `burner_cap_exceeded`, not moved to the main wallet automatically: the agent can retry a send from the main wallet, and otherwise suggests a smaller amount or a cap raise in Settings. Held-token conversions (e.g. PYUSD → USDC, under a 1% price-impact limit) and Token-2022 balances are handled natively.
