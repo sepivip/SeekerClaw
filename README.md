@@ -78,7 +78,7 @@ SeekerClaw gives an AI agent real capabilities on your phone — including walle
 
 - **AI can make mistakes.** Large language models hallucinate, misinterpret instructions, and occasionally take unintended actions. Always verify before trusting critical outputs.
 - **Prompt injection is a real risk.** Malicious content from websites, messages, or files could manipulate the agent. SeekerClaw includes defenses, but no system is bulletproof.
-- **Wallet transactions are irreversible.** Swaps, transfers, and DCA orders on Solana cannot be undone. Main-wallet actions and any transaction over your caps require your confirmation — read the details before approving. (Under-cap burner actions sign automatically; see below.)
+- **Wallet transactions are irreversible.** Swaps, transfers, and DCA orders on Solana cannot be undone. Main-wallet actions always need your approval in your wallet app — read the details before approving. With a burner configured, an action over your caps is refused rather than sent for approval: raise the cap in Settings, lower the amount, or, for a send, retry from the main wallet. (Under-cap burner actions sign automatically; see below.)
 - **Start with small amounts.** Don't connect a wallet with significant funds until you're comfortable with how the agent behaves.
 - **The burner wallet acts autonomously, within caps.** The burner wallet — a key *you import once* — can **trade (swaps, conversions, transfers, limit/DCA orders)** without prompting you, as long as each transaction stays under your per-tx and daily caps. x402 GET requests also run without a prompt under cap; **x402 POST settlement always asks for confirmation** regardless of caps. Set caps you're comfortable with the agent spending, and only fund the burner with what you'd be okay losing if the agent makes a poor call. Your main wallet remains popup-protected.
 - **You are responsible for your agent's actions.** SeekerClaw is a tool, not financial advice. The developers are not liable for any losses.
@@ -221,10 +221,10 @@ Every provider streams, and tool use works on all of them. Prompt caching is use
 
 Optional. Without a burner wallet, every wallet action goes through your own wallet app. Two wallets, two roles:
 
-- **Main wallet (you sign):** Phantom or any MWA wallet. Every action goes through a wallet popup, and any trade over your caps, or made when no burner is configured, routes here.
+- **Main wallet (you sign):** Phantom or any MWA wallet. Every action goes through a wallet popup. With no burner configured, every wallet action routes here.
 - **Burner wallet (agent signs, within caps):** A Solana Ed25519 keypair *you import once* (from Phantom, Solflare, a hardware wallet, or `solana-keygen`), encrypted at rest under Android Keystore (AES-256-GCM). **SeekerClaw does not generate keys.** You set per-tx and daily caps in USDC and SOL in Settings; every cap starts at 0, and the agent can lower caps from chat but never raise them.
 
-**Capped trading.** `solana_swap`, `solana_send`, `solana_send_token`, `jupiter_trigger_create` and `jupiter_dca_create` route through the burner when a trade is under your caps (signed without a prompt) and fall back to a main-wallet popup when it's over cap or no burner is configured. Held-token conversions (e.g. PYUSD → USDC, under a 1% price-impact limit) and Token-2022 balances are handled natively.
+**Capped trading.** `solana_swap`, `solana_send`, `solana_send_token`, `jupiter_trigger_create` and `jupiter_dca_create` route through the burner when a trade is under your caps (signed without a prompt), and to a main-wallet popup when no burner is configured. A trade over your caps is refused with `burner_cap_exceeded`, not moved to the main wallet automatically: the agent can retry a send from the main wallet, and otherwise suggests a smaller amount or a cap raise in Settings. Held-token conversions (e.g. PYUSD → USDC, under a 1% price-impact limit) and Token-2022 balances are handled natively.
 
 **x402 payments.** `agent_pay` runs the full 402 → build USDC transfer → settle → fetch response loop for x402 v1 and v2. GET requests under cap settle without a prompt; POST requests always ask. SSRF defense and DNS-rebinding protection are built in, and private-range addresses are refused.
 
