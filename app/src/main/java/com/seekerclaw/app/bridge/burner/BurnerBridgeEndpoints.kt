@@ -335,7 +335,9 @@ class BurnerBridgeEndpoints internal constructor(
                 }
                 // null → omit both (no else clause).
             }
-            // A non-ok ledger reports "0" caps and spend; `ledger` says why.
+            // An unreadable, missing or unavailable record reports "0" caps and spend; a record in
+            // a lifecycle state (lifecycle_incomplete, retired) reports its real values. Either way
+            // `ledger` says why spending is stopped, and Node checks it first.
             body["capPerTxSol"] = status.capPerTxSol
             body["capPerTxUsdc"] = status.capPerTxUsdc
             body["capDailySol"] = status.capDailySol
