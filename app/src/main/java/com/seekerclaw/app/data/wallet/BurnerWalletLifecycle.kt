@@ -168,8 +168,13 @@ class BurnerWalletLifecycle internal constructor(
      */
     fun wipe(seen: SeenRecord? = null): Result = fenced { wipeLocked(seen) }
 
-    /** The record generation a screen displayed when the user started an operation. */
-    data class SeenRecord(val generation: String?)
+    /**
+     * The record a screen displayed when the user started an operation: its generation and
+     * lifecycle stage (both null when no readable record was shown). Both are compared, because an
+     * import keeps one generation while it moves from `importing` to `active` (the key changes in
+     * between).
+     */
+    data class SeenRecord(val generation: String?, val lifecycle: String?)
 
     private fun wipeLocked(seen: SeenRecord? = null): Result {
         // The key's identity is read while the key still decrypts and recorded in the `wiping`
@@ -183,7 +188,7 @@ class BurnerWalletLifecycle internal constructor(
         var gen = ""
         val step1 = ledger.transaction(clock) { read, _ ->
             val s = (read as? Read.Present)?.state
-            if (seen != null && s?.generation != seen.generation) {
+            if (seen != null && (s?.generation != seen.generation || s?.lifecycle != seen.lifecycle)) {
                 return@transaction Step(Change.None, Result.Refused(Reasons.STALE))
             }
             if (s != null && s.lifecycle == Lifecycle.WIPING) {

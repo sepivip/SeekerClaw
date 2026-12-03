@@ -151,19 +151,35 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
     var lastFetchedPubkey by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(refreshKey) {
-        val pk = withContext(Dispatchers.IO) {
-            try {
-                keyVault.getPubkey(BURNER_ID)
-            } catch (_: Exception) {
-                null
-            }
-        }
-        val s = withContext(Dispatchers.IO) {
-            try {
+        // BAT-1735: a coherent snapshot. The record is read before and after the key, so the
+        // address shown and the record a wipe is bound to (SeenRecord) belong together; if a
+        // lifecycle op changed the record in between, read again. A record that never holds
+        // still shows "status unavailable", which offers no destructive action.
+        val (pk, s) = withContext(Dispatchers.IO) {
+            fun readStatus() = try {
                 capEnforcer.status()
             } catch (_: Exception) {
                 null
             }
+            var snapshot: Pair<String?, CapEnforcer.CapStatus?>? = null
+            repeat(3) {
+                if (snapshot != null) return@repeat
+                val before = readStatus()
+                val key = try {
+                    keyVault.getPubkey(BURNER_ID)
+                } catch (_: Exception) {
+                    null
+                }
+                val after = readStatus()
+                if (before != null && after != null &&
+                    before.generation == after.generation &&
+                    before.lifecycle == after.lifecycle &&
+                    before.recordPresent == after.recordPresent
+                ) {
+                    snapshot = key to after
+                }
+            }
+            snapshot ?: (null to null)
         }
         pubkey = pk
         status = s
@@ -230,7 +246,7 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
             }
             // The wipe carries the record this screen showed; a record that changed since
             // (an import finished before the refresh) refuses with `stale`.
-            val seen = BurnerWalletLifecycle.SeenRecord(status?.generation)
+            val seen = BurnerWalletLifecycle.SeenRecord(status?.generation, status?.lifecycle)
             val onWipe = { runOp("Burner wiped") { lifecycle.wipe(seen) } }
 
             if (!loaded) {
