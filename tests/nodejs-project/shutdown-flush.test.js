@@ -423,6 +423,15 @@ test('BAT-1155 blocker-1: controlled Stop calls finishStop ONLY on positive dura
     }
 
     const RETRY = /\bstopWithDurability\s*\(\s*appCtx\s*,\s*attempt\s*\+\s*1\b/;
+    // Every re-entry must forward the CALLER's onStopped (a Restart's continuation): dropping it
+    // (null / {}) would make a retry that later turns durable stop without ever restarting.
+    const retryCalls = fn.match(/\bstopWithDurability\s*\([^)]*\)/g) || [];
+    assert.ok(retryCalls.length >= 2,
+        `both durability retry sites (keep-alive + exhausted) must re-enter stopWithDurability; found ${retryCalls.length}`);
+    for (const call of retryCalls) {
+        assert.ok(/^stopWithDurability\s*\(\s*appCtx\s*,\s*attempt\s*\+\s*1\s*,\s*onStopped\s*\)$/.test(call),
+            `every durability retry must forward the caller's onStopped unchanged; found "${call.replace(/\s+/g, ' ')}"`);
+    }
     const POST = /\bpostDurabilityStuckNotice\s*\(/;
     const CLEAR = /\bclearDurabilityStuckNotice\s*\(/;
     const RESUME = /\bunquiesceUntilConfirmed\s*\(/;
@@ -450,9 +459,19 @@ test('BAT-1155 blocker-1: controlled Stop calls finishStop ONLY on positive dura
     }
     assert.ok(inner.some((a) => RETRY.test(a.body)),
         'the exhausted arm must keep the service alive and surface the stuck notice while the fence is uncleared and retries remain');
-    const fenceArm = inner.find((a) => a.cond === 'fenceCleared');
-    assert.ok(fenceArm && RESUME.test(fenceArm.body), 'the first resume path must be gated on a durably cleared fence');
-    assert.ok(inner.indexOf(fenceArm) === 0, 'the fence-cleared resume arm must be checked first');
+    // Identify the sub-arms by their GUARDS, not only by what their bodies do: the retry must be
+    // gated on the remaining attempt budget, and the only resume paths are the durably-cleared
+    // fence (checked first) and the budget-exhausted last resort (the final else).
+    assert.deepStrictEqual(inner.map((a) => a.cond).map((c) => c.replace(/\s+/g, '')),
+        ['fenceCleared', 'attempt<MAX_STOP_ATTEMPTS', 'else'],
+        `the exhausted arm must branch fenceCleared -> resume, attempt < MAX_STOP_ATTEMPTS -> retry, else -> last-resort resume; found [${inner.map((a) => a.cond).join(' | ')}]`);
+    const [fenceArm, budgetArm, lastResortArm] = inner;
+    assert.ok(RETRY.test(budgetArm.body) && !RESUME.test(budgetArm.body),
+        'the attempt-budget arm (attempt < MAX_STOP_ATTEMPTS) must be the one that stays stopped and retries');
+    for (const arm of [fenceArm, lastResortArm]) {
+        assert.ok(RESUME.test(arm.body) && !RETRY.test(arm.body),
+            `"${arm.cond}" must resume :node, not retry — only the attempt-budget arm retries`);
+    }
 });
 
 test('main.js wires flushForShutdown into internal-control-server.start', () => {
@@ -489,7 +508,8 @@ test('SeekerClawService calls Node flush before stopping NodeBridge', () => {
         for (let m = r.exec(body); m; m = r.exec(body)) out.push(m.index);
         return out;
     };
-    const stops = indicesOf(/\bNodeBridge\.stop\s*\(/);
+    // Masking turns comments into spaces, so `\s*` also tolerates `NodeBridge /* x */ .stop()`.
+    const stops = indicesOf(/\bNodeBridge\s*\.\s*stop\s*\(/);
     const kills = indicesOf(/\bkillProcess\s*\(/);
     assert.ok(stops.length >= 1, 'onDestroy must still call NodeBridge.stop()');
     assert.ok(kills.length >= 1, 'onDestroy must still kill the :node process');
