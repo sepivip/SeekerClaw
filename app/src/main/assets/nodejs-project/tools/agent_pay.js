@@ -57,6 +57,7 @@ const { androidBridgeCall } = require('../bridge');
 const { getWallet } = require('../wallet');
 const { detectProtocol } = require('../payment');
 const { wouldReserve } = require('../caps/preflight');
+const { classifyBurnerStatus, isBridgeLedgerError, isStatusBlockReason, ledgerMessage } = require('../wallet/ledger-state');
 // R-pr373-r2-1: redact secret-shaped values before logging upstream
 // response bodies. The 402 challenge body SHOULD only contain public
 // protocol fields (payTo, asset, amount, facilitator pubkey), but a
@@ -556,7 +557,12 @@ const tools = [
             'distinction before invoking; suggest they pick a service costing more than the cap to actually exercise rejection. ' +
             'GET runs silently when under cap. POST always asks for user confirmation (side-effect-aware: ' +
             'POST can send SMS, post content, or trigger other paid actions). ' +
-            'Refuses if no burner is configured (Settings → Burner Wallet to set up).',
+            'Refuses if no burner is configured (Settings → Burner Wallet to set up). ' +
+            'BAT-1735: also refuses, before any network request, while the burner\'s spending record is stopped — ' +
+            '`ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable` or ' +
+            '`bridge_unreachable`; `ledger_busy`, `storage_failure` or `wallet_reset` can come back later, at reserve or sign ' +
+            '(after the first, unpaid request to the URL; nothing was paid). Relay the `reason` (the repair step in Settings → Burner Wallet, ' +
+            'or try again). agent_pay is burner-only: there is no main-wallet alternative.',
         input_schema: {
             type: 'object',
             properties: {
@@ -658,10 +664,23 @@ async function _handle(input /* , chatId */) {
     // "agent_pay refuses cleanly when no burner is configured AND makes no
     // outbound network call to the URL" — we check the bridge first so a
     // misconfigured agent never touches DNS for an attacker-supplied host.
+    //
+    // BAT-1735 (contract v2.2 §2): the spending record (ledger) is checked
+    // BEFORE `configured`. A failed status read or a ledger that is not
+    // ok/retired stops here with its own code + repair step — still before DNS
+    // or any merchant request. agent_pay stays burner-only: no main fallback.
     let status;
     try { status = await androidBridgeCall('/burner/status', {}, 5000); }
     catch (_) { status = null; }
-    if (!status || status.error || !status.configured) {
+    const ls = classifyBurnerStatus(status);
+    if (ls.blockReason) {
+        log(`[agent_pay] burner spending stopped (${ls.blockReason}) — refusing without HTTP fetch`, 'WARN');
+        return {
+            error: ls.blockReason,
+            message: `agent_pay: ${ledgerMessage(ls.blockReason, ls.spendBlockedUntilMs)}`,
+        };
+    }
+    if (!ls.configured) {
         log('[agent_pay] burner not configured — refusing without HTTP fetch', 'WARN');
         return {
             error: 'burner_not_configured',
@@ -809,7 +828,14 @@ async function _handle(input /* , chatId */) {
 
     // 7. Cap preflight (USDC per-tx + daily). Bridge is canonical writer; we
     // just fail fast if the cap obviously won't fit.
+    //
+    // BAT-1735: the spending record can stop between the step-1b preflight and
+    // here (noted race). A ledger stop keeps its own code + repair step rather
+    // than reading as a cap shortfall; /burner/reserve refuses it regardless.
     const perTx = await wouldReserve('burner.pertx.usdc', demandAtomic);
+    if (!perTx.wouldAllow && isStatusBlockReason(perTx.reason)) {
+        return { error: perTx.reason, reason: ledgerMessage(perTx.reason, perTx.spendBlockedUntilMs) };
+    }
     if (!perTx.wouldAllow) {
         return {
             error: 'burner_cap_exceeded',
@@ -817,6 +843,9 @@ async function _handle(input /* , chatId */) {
         };
     }
     const daily = await wouldReserve('burner.daily.usdc', demandAtomic);
+    if (!daily.wouldAllow && isStatusBlockReason(daily.reason)) {
+        return { error: daily.reason, reason: ledgerMessage(daily.reason, daily.spendBlockedUntilMs) };
+    }
     if (!daily.wouldAllow) {
         return {
             error: 'burner_cap_exceeded',
@@ -831,8 +860,14 @@ async function _handle(input /* , chatId */) {
         ttlMs: RESERVE_TTL_MS,
     }, 5000);
     if (!reserveRes || reserveRes.error || !reserveRes.reservationId) {
+        const reserveErr = reserveRes && reserveRes.error ? reserveRes.error : 'reserve_failed';
+        // BAT-1735: ledger_busy / storage_failure → try again; ledger_unreadable /
+        // lifecycle_incomplete / record_missing / recovery_hold → repair step.
+        if (isBridgeLedgerError(reserveErr)) {
+            return { error: reserveErr, reason: ledgerMessage(reserveErr, reserveRes && reserveRes.spendBlockedUntilMs) };
+        }
         return {
-            error: reserveRes && reserveRes.error ? reserveRes.error : 'reserve_failed',
+            error: reserveErr,
             reason: reserveRes && reserveRes.reason ? reserveRes.reason : 'cap reservation failed',
         };
     }
@@ -945,9 +980,14 @@ async function _handle(input /* , chatId */) {
         const signed = await burner.signer().signTransaction(txBase64, signOpts);
         if (!signed || signed.error) {
             await _release(reservationId, signed && signed.error ? signed.error : 'sign_failed');
+            const signErr = signed && signed.error ? signed.error : 'sign_failed';
             return {
-                error: signed && signed.error ? signed.error : 'sign_failed',
-                reason: signed && signed.reason ? signed.reason : 'signing failed',
+                error: signErr,
+                // BAT-1735: wallet_reset / reservation_already_signed / ledger_busy /
+                // storage_failure / ledger_unreadable carry a repair / try-again message.
+                reason: isBridgeLedgerError(signErr)
+                    ? ledgerMessage(signErr)
+                    : (signed && signed.reason ? signed.reason : 'signing failed'),
                 // BAT-1039: agent_pay signs the x402 tx directly via BurnerSigner
                 // (not through dispatch.js), so forward the burner-policy class
                 // inline — a SECURITY reject must reach the AI tool loop's
@@ -1005,10 +1045,16 @@ async function _handle(input /* , chatId */) {
 
     // 11. Commit on success — anchor the spend in the daily ledger.
     try {
-        await androidBridgeCall('/burner/commit', {
+        const commitRes = await androidBridgeCall('/burner/commit', {
             reservationId,
             signature: settled.signature || null,
         }, 5000);
+        // BAT-1735: a refusal (ledger_busy / storage_failure / ledger_unreadable)
+        // arrives as a body, not a throw. The payment already settled, so the
+        // result is unchanged; the refusal is logged.
+        if (commitRes && commitRes.error) {
+            log(`[agent_pay] commit after settle refused: ${commitRes.error}`, 'WARN');
+        }
     } catch (e) {
         // Commit failure is logged but doesn't unwind a successful payment.
         // The TTL sweep will release the reservation eventually.
@@ -1190,7 +1236,10 @@ async function _checkBurnerUsdcBalance(burnerPubkey58, demandAtomic) {
 async function _release(reservationId, reason) {
     if (!reservationId) return;
     try {
-        await androidBridgeCall('/burner/release', { reservationId, reason: String(reason || 'released') }, 5000);
+        const res = await androidBridgeCall('/burner/release', { reservationId, reason: String(reason || 'released') }, 5000);
+        if (res && res.error) {
+            log(`[agent_pay] release(${reservationId}) refused: ${res.error}`, 'WARN'); // BAT-1735
+        }
     } catch (e) {
         log(`[agent_pay] release(${reservationId}) failed: ${e.message}`, 'WARN');
     }

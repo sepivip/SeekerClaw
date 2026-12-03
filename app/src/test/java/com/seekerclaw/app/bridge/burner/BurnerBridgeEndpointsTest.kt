@@ -186,18 +186,21 @@ class BurnerBridgeEndpointsTest {
     //
     // Why the tests live HERE and not in CapEnforcerTest: CapEnforcer.lookupReservation
     // has its own lookup-shape tests in CapEnforcerTest. THIS file's tests
-    // cover the bridge integration: that handleSignTransactionInternal
-    // actually CALLS the lookup before signing, and that the error codes
-    // surface correctly through the ErrorCodes vocabulary.
+    // cover the bridge integration: that the signing path actually runs the
+    // reservation fence before signing, and that the error codes surface
+    // correctly through the ErrorCodes vocabulary. BAT-1735: the fence is now
+    // CapEnforcer.markSigned (a durable mark) and the production handler
+    // decodes the transaction BEFORE marking, so these tests enter through
+    // handleSignTransactionDecoded (android.util.Base64 is stubbed in JVM tests).
     // ─────────────────────────────────────────────────────────────────────────
 
     @Test
     fun `sign-transaction with unknown reservationId returns reservation_not_found`() = runBlocking {
         val (ep, _, recorder) = TestEndpointBuilder.buildWithRealCapEnforcer()
         // Pre-fix bug: this would have signed for arbitrary input.
-        val res = ep.handleSignTransactionInternal(
-            txB64 = "AAA=",
+        val res = ep.handleSignTransactionDecoded(
             reservationId = "totally-fake-id",
+            txBytes = ByteArray(8),
         )
         assertEquals("must reject pre-sign with 400", 400, res.httpStatus)
         assertEquals(BurnerBridgeEndpoints.ErrorCodes.RESERVATION_NOT_FOUND, res.body["error"])
@@ -216,9 +219,9 @@ class BurnerBridgeEndpointsTest {
         // Advance the clock past the TTL — the lookup must see Expired.
         TestEndpointBuilder.advanceTestClock(70_000)
 
-        val res = ep.handleSignTransactionInternal(
-            txB64 = "AAA=",
+        val res = ep.handleSignTransactionDecoded(
             reservationId = resId,
+            txBytes = ByteArray(8),
         )
         assertEquals(400, res.httpStatus)
         assertEquals(BurnerBridgeEndpoints.ErrorCodes.RESERVATION_EXPIRED, res.body["error"])
@@ -236,9 +239,9 @@ class BurnerBridgeEndpointsTest {
         // Commit it — disposed-id ring now records this id as finalized.
         enforcer.commit(resId, signature = null)
 
-        val res = ep.handleSignTransactionInternal(
-            txB64 = "AAA=",
+        val res = ep.handleSignTransactionDecoded(
             reservationId = resId,
+            txBytes = ByteArray(8),
         )
         assertEquals(400, res.httpStatus)
         assertEquals(
@@ -259,9 +262,9 @@ class BurnerBridgeEndpointsTest {
         // Release it — disposed-id ring records this id as finalized too.
         enforcer.release(resId, "test-release")
 
-        val res = ep.handleSignTransactionInternal(
-            txB64 = "AAA=",
+        val res = ep.handleSignTransactionDecoded(
             reservationId = resId,
+            txBytes = ByteArray(8),
         )
         assertEquals(400, res.httpStatus)
         assertEquals(
@@ -500,22 +503,18 @@ class BurnerBridgeEndpointsTest {
     ): Pair<BurnerBridgeEndpoints, CapEnforcer> {
         val (ep, enforcer, _) = TestEndpointBuilder.buildWithRealCapEnforcer(initialCaps = initial)
         if (settingsValue != null) {
-            assertTrue(runBlocking { enforcer.setCaps(settingsValue, settingsValue, settingsValue, settingsValue) })
+            assertEquals(CapEnforcer.CapsResult.Saved, runBlocking { enforcer.setCaps(settingsValue, settingsValue, settingsValue, settingsValue) })
         }
         return ep to enforcer
     }
 
     @Test
-    fun `burner-caps refuses a raise of each cap over a set, zero, unset, blank or malformed cap, naming the field`() {
-        val blank = com.seekerclaw.app.data.caps.BurnerCapsState(capPerTxSol = "", capPerTxUsdc = "", capDailySol = "", capDailyUsdc = "")
-        val malformed = com.seekerclaw.app.data.caps.BurnerCapsState(capPerTxSol = "abc", capPerTxUsdc = "1e9", capDailySol = "-", capDailyUsdc = "0x10")
+    fun `burner-caps refuses a raise of each cap over a set, zero or unset cap, naming the field`() {
         // (case, Settings value or null, initial store state, the raising request value)
         val cases = listOf(
             Triple("over a set value", "1000" to com.seekerclaw.app.data.caps.BurnerCapsState(), "1001"),
             Triple("over a Settings zero", "0" to com.seekerclaw.app.data.caps.BurnerCapsState(), "1"),
             Triple("over an unset (fresh) cap", null to com.seekerclaw.app.data.caps.BurnerCapsState(), "1"),
-            Triple("over a blank cap", null to blank, "1"),
-            Triple("over a malformed cap", null to malformed, "1"),
         )
         for ((name, setup, raise) in cases) {
             for (field in capFields) {
@@ -523,6 +522,23 @@ class BurnerBridgeEndpointsTest {
                 val before = capsOf(enforcer)
                 assertRaiseRefused(capsRequest(ep, mapOf(field to raise)), listOf(field), "$name / $field")
                 assertEquals("$name / $field: nothing changed", before, capsOf(enforcer))
+            }
+        }
+    }
+
+    @Test
+    fun `burner-caps writes nothing over a blank or malformed ledger`() {
+        // BAT-1735 §B: a ledger with a blank or malformed amount is unreadable — no write at all
+        // (before, a malformed cap silently read as 0 and any positive value was a "raise").
+        val blank = com.seekerclaw.app.data.caps.BurnerCapsState(capPerTxSol = "", capPerTxUsdc = "", capDailySol = "", capDailyUsdc = "")
+        val malformed = com.seekerclaw.app.data.caps.BurnerCapsState(capPerTxSol = "abc", capPerTxUsdc = "1e9", capDailySol = "-", capDailyUsdc = "0x10")
+        for ((name, initial) in listOf("blank" to blank, "malformed" to malformed)) {
+            for (field in capFields) {
+                val (ep, enforcer) = capsEndpoint(null, initial)
+                val res = capsRequest(ep, mapOf(field to "0"))
+                assertEquals("$name / $field: status", 400, res.httpStatus)
+                assertEquals("$name / $field: code", BurnerBridgeEndpoints.ErrorCodes.LEDGER_UNREADABLE, res.body["error"])
+                assertEquals("$name / $field: still unreadable", CapEnforcer.LedgerStatus.UNREADABLE, enforcer.status().ledger)
             }
         }
     }
@@ -565,7 +581,7 @@ class BurnerBridgeEndpointsTest {
         assertEquals(200, capsRequest(ep, all).httpStatus)
         assertEquals(all, capsOf(enforcer))
         // Settings can still raise after the agent lowered.
-        assertTrue(runBlocking { enforcer.setCaps("5000", "5000", "5000", "5000") })
+        assertEquals(CapEnforcer.CapsResult.Saved, runBlocking { enforcer.setCaps("5000", "5000", "5000", "5000") })
         assertEquals(allCaps("5000"), capsOf(enforcer))
     }
 
@@ -669,6 +685,15 @@ private object TestEndpointBuilder {
             fileName = com.seekerclaw.app.data.caps.BurnerCapsState.FILE_NAME,
             serializer = com.seekerclaw.app.data.caps.BurnerCapsState.serializer(),
             initial = initialCaps,
+        )
+        // BAT-1735: the record exists on disk from the burner's first import. A state with no
+        // lifecycle is stored as an active record; an invalid one stays invalid (unreadable).
+        capStore.writeVerified(
+            if (initialCaps.lifecycle == null) {
+                initialCaps.copy(generation = "gen-test", lifecycle = com.seekerclaw.app.data.caps.BurnerCapsState.Lifecycle.ACTIVE)
+            } else {
+                initialCaps
+            },
         )
         val ledger = com.seekerclaw.app.data.caps.ReservationLedger(capStore)
         val enforcer = com.seekerclaw.app.data.caps.CapEnforcer(

@@ -109,9 +109,23 @@ async function check(label, fn) {
 
     await check("getWalletState routes Solana write tools through routeFor (uncapped → main, underCap=true)", async () => {
         // BONK send isn't in (SOL, USDC) so principal=null → routing='main', underCap=true.
+        // BAT-1735 (Codex, PR #477): only on a usable ledger; the empty default reply has no
+        // `ledger`, which now stops the spend (pinned below).
+        const prev = bridgeResponder;
+        bridgeResponder = async (endpoint) => (endpoint === '/burner/status' ? { ledger: 'ok', configured: false } : {});
+        try {
+            const s = await getWalletState('solana_send', { to: 'X', amount: '1', token: 'BONK' });
+            assert.strictEqual(s.routingDecision, 'main');
+            assert.strictEqual(s.underCap, true);
+        } finally { bridgeResponder = prev; }
+    });
+
+    await check("getWalletState: uncapped spend on an untyped status reply → stopped, not main (BAT-1735)", async () => {
         const s = await getWalletState('solana_send', { to: 'X', amount: '1', token: 'BONK' });
-        assert.strictEqual(s.routingDecision, 'main');
-        assert.strictEqual(s.underCap, true);
+        assert.strictEqual(s.ledgerBlockReason, 'ledger_unavailable');
+        assert.strictEqual(s.routingDecision, 'burner');
+        assert.strictEqual(s.routeReason, 'ledger_unavailable');
+        assert.strictEqual(s.underCap, false);
     });
 
     await check("getWalletState looks up Jupiter cancel ownership", async () => {
@@ -209,6 +223,7 @@ async function check(label, fn) {
         bridgeResponder = async (endpoint /* , body */) => {
             if (endpoint === '/burner/status') {
                 return {
+                    ledger: 'ok',
                     configured: true,
                     pubkey: 'TestBurnerPubkey11111111111111111111111111',
                     capPerTxSol: '500000000',

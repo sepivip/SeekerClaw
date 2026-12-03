@@ -36,7 +36,7 @@ require.cache[bridgePath] = {
     exports: {
         androidBridgeCall: async (endpoint, body) => {
             bridgeCalls.push({ endpoint, body });
-            if (endpoint === '/burner/status') return { configured: false };
+            if (endpoint === '/burner/status') return { ledger: 'ok', configured: false };
             return {};
         },
     },

@@ -834,6 +834,7 @@ class SeekerClawService : Service() {
             applicationContext,
         )
         var cachedCapEnforcer: com.seekerclaw.app.data.caps.CapEnforcer? = null
+        var lastSweepSkip: String? = null
         scope.launch {
             while (isActive) {
                 try {
@@ -853,7 +854,22 @@ class SeekerClawService : Service() {
                             ?: com.seekerclaw.app.data.caps.CapEnforcer
                                 .get(applicationContext)
                                 .also { cachedCapEnforcer = it }
-                        enforcer.sweepStale()
+                        // BAT-1735: typed outcome. A busy lock or an unconfirmed write is retried
+                        // on the next tick; a mid-lifecycle ledger is left to Settings (quietly).
+                        when (val r = enforcer.sweepStale()) {
+                            is com.seekerclaw.app.data.caps.CapEnforcer.SweepResult.Failed -> LogCollector.append(
+                                "[Service] Burner cap sweep not applied (${r.code}); retrying in 30s",
+                                LogLevel.WARN,
+                            )
+                            // One DEBUG line per change of reason, not one every 30 s.
+                            is com.seekerclaw.app.data.caps.CapEnforcer.SweepResult.Skipped -> {
+                                if (r.why != lastSweepSkip) {
+                                    LogCollector.append("[Service] Burner cap sweep skipped: ${r.why}", LogLevel.DEBUG)
+                                }
+                                lastSweepSkip = r.why
+                            }
+                            is com.seekerclaw.app.data.caps.CapEnforcer.SweepResult.Swept -> lastSweepSkip = null
+                        }
                     }
                 } catch (e: Exception) {
                     // Sweep failures should never bring the service down.

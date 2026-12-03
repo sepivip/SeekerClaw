@@ -112,6 +112,34 @@ class EncryptedPrefsKeyVault(
                 File(parent, id).toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS,
             )
         }
+        /**
+         * BAT-1735 (Codex G3): a tri-state lstat of the key file. [KeyFileState.ABSENT] only when
+         * the directory or the file is CONFIRMED missing; an I/O error, a link, or anything that
+         * is not a regular file is [KeyFileState.UNKNOWN], which routing treats as unavailable,
+         * never as "no burner". No decrypt, no directory creation.
+         */
+        internal fun keyFileStateAt(filesDir: File, id: String): KeyFileState {
+            if (!ID_REGEX.matches(id)) return KeyFileState.UNKNOWN
+            val parent = File(filesDir, DIR_NAME).toPath()
+            val nofollow = java.nio.file.LinkOption.NOFOLLOW_LINKS
+            val attrs = java.nio.file.attribute.BasicFileAttributes::class.java
+            val dirAttrs = try {
+                java.nio.file.Files.readAttributes(parent, attrs, nofollow)
+            } catch (_: java.nio.file.NoSuchFileException) {
+                return KeyFileState.ABSENT
+            } catch (_: Exception) {
+                return KeyFileState.UNKNOWN
+            }
+            if (!dirAttrs.isDirectory) return KeyFileState.UNKNOWN
+            val fileAttrs = try {
+                java.nio.file.Files.readAttributes(parent.resolve(id), attrs, nofollow)
+            } catch (_: java.nio.file.NoSuchFileException) {
+                return KeyFileState.ABSENT
+            } catch (_: Exception) {
+                return KeyFileState.UNKNOWN
+            }
+            return if (fileAttrs.isRegularFile) KeyFileState.PRESENT else KeyFileState.UNKNOWN
+        }
     }
 
     private fun root() = context.applicationContext.filesDir.toPath()
@@ -192,11 +220,22 @@ class EncryptedPrefsKeyVault(
         // to take ByteArray would close this gap (bigger refactor — touches
         // every other API key/token caller). Tracked for follow-up.
         val encoded = encodeForVault(expanded64)
+        val expectedPubkey = expanded64.copyOfRange(32, 64)
         try {
             val enc = KeystoreHelper.encrypt(encoded)
             // BAT-1409 P1-J: staged in filesDir/.kwrite, renamed into place, never written
-            // through a link; durable because a stored key must survive a crash.
-            SafeFs.writeAtomic(root(), file.toPath(), enc, durable = true)
+            // through a link. BAT-1735: a VERIFIED write (atomic rename, checked directory fsync,
+            // byte read-back), then a read-back of the decrypted pubkey: the import only reaches
+            // `active` once the stored key is proven to be this key.
+            SafeFs.writeAtomicVerified(root(), file.toPath(), enc)
+            val back = loadKey(id) ?: throw IllegalStateException("stored key does not decrypt")
+            try {
+                if (back.size != 64 || !back.copyOfRange(32, 64).contentEquals(expectedPubkey)) {
+                    throw IllegalStateException("stored key read-back mismatch")
+                }
+            } finally {
+                Arrays.fill(back, 0.toByte())
+            }
         } catch (e: Exception) {
             Log.e(TAG, "store($id) failed: ${e.message}", e)
             // BAT-582 R1: surface the actual failure class. The key has
@@ -285,39 +324,67 @@ class EncryptedPrefsKeyVault(
         }
     }
 
+    /**
+     * BAT-1735 v2.2 §1: a CHECKED wipe. Overwrite (best-effort), unlink with a checked directory
+     * fsync ([SafeFs.deleteChecked]), then confirm by lstat that the key file is gone. Throws
+     * [SigningException] `wipe_unconfirmed` unless removal is confirmed, so the wipe sequence
+     * stays in `wiping` instead of deleting the spending record while a key may remain.
+     * A key that is already absent is success. Callers hold the vault lock.
+     */
     override suspend fun wipe(id: String) {
-        val file = fileForOrNull(id) ?: return
-        if (SafeFs.existsNoFollow(file.toPath())) {
-            try {
-                // Overwrite then delete — defense-in-depth against undeleted
-                // sectors. The file content is ciphertext + GCM tag, so this
-                // is moderately paranoid; do it anyway.
-                // BAT-1409 P1-J: only a regular file is overwritten, opened with NOFOLLOW, so
-                // a link here can never zero its target.
-                val p = file.toPath()
-                if (java.nio.file.Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                    val len = file.length().toInt().coerceAtLeast(0)
-                    if (len > 0) {
-                        java.nio.file.Files.newOutputStream(
-                            p,
-                            java.nio.file.StandardOpenOption.WRITE,
-                            java.nio.file.LinkOption.NOFOLLOW_LINKS,
-                        ).use { it.write(ByteArray(len)) }
+        val filesDir = context.applicationContext.filesDir
+        val p = File(File(filesDir, DIR_NAME), id).toPath()
+        when (keyFileStateAt(filesDir, id)) {
+            KeyFileState.ABSENT -> {
+                // "Finish wipe" after an unlink whose directory fsync failed: the entry is gone
+                // from view but may not be durable. Re-run the checked delete (missing target is
+                // fine; it fsyncs the directory) before the caller deletes the spending record.
+                if (SafeFs.isRealDir(p.parent)) {
+                    try {
+                        SafeFs.deleteChecked(root(), p)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "wipe($id) absence not confirmed durable: ${e.javaClass.simpleName}")
+                        throw SigningException("wipe_unconfirmed", "Key removal not confirmed durable")
                     }
                 }
-            } catch (_: Exception) {
-                // Best-effort; the delete below is the actual erase.
+                return
             }
-            try {
-                file.delete()
-            } catch (e: Exception) {
-                Log.w(TAG, "wipe($id) delete failed: ${e.message}")
-            }
+            KeyFileState.UNKNOWN -> throw SigningException("wipe_unconfirmed", "Key file state unknown")
+            KeyFileState.PRESENT -> Unit
         }
-        // Tmp leftover from a failed store() — clean it up too.
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        if (tmp.exists()) {
-            try { tmp.delete() } catch (_: Exception) {}
+        try {
+            // Overwrite then delete — defense-in-depth against undeleted sectors. Only a regular
+            // file is overwritten, opened with NOFOLLOW, so a link can never zero its target.
+            if (java.nio.file.Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                val len = java.nio.file.Files.size(p).toInt().coerceAtLeast(0)
+                if (len > 0) {
+                    java.nio.file.Files.newOutputStream(
+                        p,
+                        java.nio.file.StandardOpenOption.WRITE,
+                        java.nio.file.LinkOption.NOFOLLOW_LINKS,
+                    ).use { it.write(ByteArray(len)) }
+                }
+            }
+        } catch (e: Exception) {
+            // Best-effort; the checked delete below is the actual erase.
+            Log.w(TAG, "wipe($id) overwrite failed: ${e.javaClass.simpleName}")
+        }
+        try {
+            SafeFs.deleteChecked(root(), p)
+        } catch (e: Exception) {
+            Log.w(TAG, "wipe($id) delete not confirmed: ${e.javaClass.simpleName}")
+            throw SigningException("wipe_unconfirmed", "Key removal not confirmed")
+        }
+        if (keyFileStateAt(filesDir, id) != KeyFileState.ABSENT) {
+            throw SigningException("wipe_unconfirmed", "Key file still present")
+        }
+        // A `<id>.tmp` from a pre-BAT-1409 store() — best-effort cleanup only.
+        try {
+            java.nio.file.Files.deleteIfExists(File(File(filesDir, DIR_NAME), "$id.tmp").toPath())
+        } catch (_: Exception) {
         }
     }
 }
+
+/** BAT-1735: the burner key file as seen by lstat. See [EncryptedPrefsKeyVault.keyFileStateAt]. */
+enum class KeyFileState { PRESENT, ABSENT, UNKNOWN }

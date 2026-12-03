@@ -334,6 +334,7 @@ function _burnerOn(opts = {}) {
         if (typeof _resetBurnerPubkeyCache === 'function') _resetBurnerPubkeyCache();
     } catch (_) { /* may not be loaded yet in early test setup */ }
     bridgeResponses['/burner/status'] = {
+        ledger: 'ok',
         configured: true,
         pubkey: opts.pubkey || '11111111111111111111111111111112',
         balanceSol: '1000000000',
@@ -348,7 +349,7 @@ function _burnerOn(opts = {}) {
     };
 }
 function _burnerOff() {
-    bridgeResponses['/burner/status'] = { configured: false };
+    bridgeResponses['/burner/status'] = { ledger: 'ok', configured: false };
 }
 
 (async () => {
