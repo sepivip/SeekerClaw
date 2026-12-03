@@ -26,7 +26,10 @@
 // | solana_send/swap/Jup-create  | false  | n/a     | n/a      | confirm     |
 // | solana_send/swap/Jup-create  | true   | burner  | true     | none        |
 // | solana_send/swap/Jup-create  | true   | burner  | false    | block (raise cap in Settings or use main) |
-// | solana_send/swap/Jup-create  | true   | main    | n/a      | confirm     |
+// | solana_send/swap/Jup-create  | true   | main    | n/a      | confirm (card names "Main wallet") |
+// | solana_send/swap/Jup-create  | ledger not ok/retired (BAT-1735) | | block with the repair step;
+// |                              |   only explicit main (send_token source="main"; send source="main" +
+// |                              |   _allowMainFallback) confirms, naming "Main wallet"            |
 // | jupiter_*_cancel             | any    | per creator-role                | |
 // |   creatorRole=burner         |        |                                  | none |
 // |   creatorRole=main|unknown   |        |                                  | confirm |
@@ -38,6 +41,7 @@
 'use strict';
 
 const { CAP_RAISE_HINT } = require('../wallet/cap-hint');
+const { blockReasonFromWalletState, ledgerMessage, isGenuineOverCap } = require('../wallet/ledger-state');
 
 // Mirror of the v1.0 static CONFIRM_REQUIRED set in config.js (line 681 at the
 // time of the Phase 1 snapshot). Phase 4 REMOVES the constant from config.js,
@@ -70,7 +74,14 @@ const V1_STATIC_CONFIRM = new Set([
 //   the V2 handler turns into a main route.
 // Swaps, DCA and V1 limit orders route by cap again in their handler, so a YES there would only be
 // refused afterwards (wallet/dispatch.js) — they are told to lower the amount instead.
+//
+// BAT-1735: offered for a GENUINE over-cap only. Any other routing reason (a ledger stop, invalid
+// cap values) gets no main-wallet hint. A ws without routeReason (hand-built states) keeps the
+// pre-BAT-1735 hint; getWalletState always sets routeReason.
 function _overCapRetryHint(toolName, ws) {
+    if (ws && ws.routeReason !== undefined && !isGenuineOverCap(ws.routeReason)) {
+        return '';
+    }
     if (toolName === 'jupiter_trigger_create' && ws && ws.triggerV2 === true) {
         return 'Or retry with _allowMainFallback: true to use the main wallet (popup required).';
     }
@@ -91,6 +102,24 @@ const SOLANA_WRITE_TOOLS = new Set([
     'jupiter_trigger_create',
     'jupiter_dca_create',
 ]);
+
+// BAT-1735: the only main-wallet selections a stopped burner ledger leaves open. Both are explicit
+// in the call itself; nothing here is inferred from the routing outcome.
+//   - solana_send_token with source="main" (wallet/index.js routes it main at the gate);
+//   - solana_send with source="main" AND _allowMainFallback (the pair the over-cap gate requires).
+// _allowMainFallback alone is NOT a selection (Trigger V2, swaps, DCA, a source-less send).
+function _isExplicitMainSelection(toolName, a) {
+    if (toolName === 'solana_send_token') return a.source === 'main';
+    if (toolName === 'solana_send') return a.source === 'main' && a._allowMainFallback === true;
+    return false;
+}
+
+// BAT-1735: a confirmation that will sign with the main wallet says so. `wallet` is rendered as its
+// own line on the per-tool card (tools/index.js formatConfirmationMessage), so the recipient /
+// amount details stay visible.
+function _mainWalletConfirm() {
+    return { policy: 'confirm', wallet: 'main' };
+}
 
 // Jupiter cancel tools route by creator-role (ownership-gated).
 const JUPITER_CANCEL_TOOLS = new Set([
@@ -431,6 +460,18 @@ function getConfirmationPolicy(toolName, args, walletState) {
                     };
                 }
             }
+            // BAT-1735: a stopped burner ledger (or an unknown one) blocks
+            // BEFORE the configured check — the handler would refuse, so the
+            // user is never asked to confirm it. agent_pay is burner-only:
+            // there is no main-wallet alternative to offer.
+            const apLedgerBlock = blockReasonFromWalletState(ws);
+            if (apLedgerBlock) {
+                return {
+                    policy: 'block',
+                    reason: apLedgerBlock,
+                    message: `agent_pay: ${ledgerMessage(apLedgerBlock, ws.spendBlockedUntilMs)}`,
+                };
+            }
             // R-pr370-fix-20: fail-fast at gate when no burner. POST
             // deterministically rejects with burner_not_configured at the
             // handler — prompting the user to confirm an action that
@@ -476,7 +517,36 @@ function getConfirmationPolicy(toolName, args, walletState) {
 
     // Solana write tools — burner routing + cap-aware policy.
     if (SOLANA_WRITE_TOOLS.has(toolName)) {
-        // Burner not configured → fall through to v1.0 static behavior (always confirm).
+        // BAT-1735 (contract v2.2 §2): the ledger outranks `configured`. A
+        // ledger that is not ok/retired — or unknown, or a failed status read —
+        // STOPS the burner spend here, ahead of the !burnerConfigured branch
+        // (mid-Wipe / mid-Import `configured` is false, which pre-fix confirmed
+        // a main-wallet route). Only an explicit main selection still confirms,
+        // with a card that names "Main wallet". No automatic substitution.
+        const ledgerBlock = blockReasonFromWalletState(ws);
+        if (ledgerBlock) {
+            // These args never touch the burner (uncapped asset): the tool's
+            // pre-existing main route is unchanged. Swaps are excluded from the
+            // wallet label — a held-token conversion (BAT-1057) is decided in
+            // the handler and may use the burner, which then refuses there.
+            if (ws.routingDecision === 'main' && ws.routeReason === 'no_capped_principal') {
+                return toolName === 'solana_swap' ? { policy: 'confirm' } : _mainWalletConfirm();
+            }
+            if (_isExplicitMainSelection(toolName, a)) {
+                return _mainWalletConfirm();
+            }
+            const needsPair = toolName === 'solana_send' && a.source === 'main'
+                ? ' (source="main" needs _allowMainFallback: true while burner spending is stopped.)'
+                : '';
+            return {
+                policy: 'block',
+                reason: ledgerBlock,
+                message: `${ledgerMessage(ledgerBlock, ws.spendBlockedUntilMs)}${needsPair}`,
+            };
+        }
+
+        // Burner not configured (ledger ok, no key) or retired → fall through
+        // to v1.0 static behavior (always confirm).
         if (!burnerConfigured) {
             return { policy: 'confirm' };
         }
@@ -488,9 +558,13 @@ function getConfirmationPolicy(toolName, args, walletState) {
         }
 
         if (routing === 'main') {
-            // User-explicit fallback or principal exceeded burner cap and the
-            // tool requested main fallback → MWA popup.
-            return { policy: 'confirm' };
+            // User-explicit main selection or an uncapped asset → MWA popup.
+            // BAT-1735: the card names the wallet. A swap with an uncapped input
+            // may still be a burner conversion (BAT-1057), so it stays unlabeled.
+            if (toolName === 'solana_swap' && ws.routeReason !== 'explicit_main') {
+                return { policy: 'confirm' };
+            }
+            return _mainWalletConfirm();
         }
 
         // routing === 'burner'
@@ -501,12 +575,14 @@ function getConfirmationPolicy(toolName, args, walletState) {
         // fallback by passing _allowMainFallback: true (then this branch
         // re-enters with routing='main' and returns confirm).
         if (a._allowMainFallback === true) {
-            return { policy: 'confirm' };
+            // BAT-1735: an over-cap retry on the main wallet names the wallet on the card.
+            return { policy: 'confirm', wallet: 'main' };
         }
+        const retryHint = _overCapRetryHint(toolName, ws);
         return {
             policy: 'block',
             reason: 'burner_cap_exceeded',
-            message: `Burner cap exceeded. ${CAP_RAISE_HINT} ${_overCapRetryHint(toolName, ws)}`,
+            message: `Burner cap exceeded. ${CAP_RAISE_HINT}${retryHint ? ` ${retryHint}` : ''}`,
         };
     }
 

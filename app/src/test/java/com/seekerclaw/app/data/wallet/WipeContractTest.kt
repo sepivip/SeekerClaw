@@ -4,8 +4,10 @@ import com.seekerclaw.app.data.caps.BurnerCapsState
 import com.seekerclaw.app.data.caps.CapEnforcer
 import com.seekerclaw.app.data.caps.ReservationLedger
 import com.seekerclaw.app.util.CrossProcessStore
+import com.seekerclaw.app.util.SidecarFileLock
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -14,40 +16,23 @@ import java.io.File
 
 /**
  * Pure JVM tests that pin the wipe contract for the burner wallet
- * (BAT-582 R1, PR #364 review).
+ * (BAT-582 R1, PR #364 review; driven through the production sequence since BAT-1735).
  *
- * **Contract under test:** after [wipeBurner] semantics run (zero caps
- * + delete caps file), the device state must be indistinguishable from
- * "burner never configured":
+ * **Contract under test:** after [BurnerWalletLifecycle.wipe] the device state must be
+ * indistinguishable from "burner never configured":
  *
  *   1. `burner_keys/burner` is absent.
  *   2. `burner_caps.json` is absent.
- *   3. The periodic-sweep gate ([EncryptedPrefsKeyVault.isConfigured])
- *      returns false.
- *   4. A future reseed of caps via [CapEnforcer.setCaps] starts from
- *      the [BurnerCapsState] defaults (zeros), not from any leftover
- *      pre-wipe state.
+ *   3. The periodic-sweep gate ([EncryptedPrefsKeyVault.isConfigured]) returns false.
+ *   4. A fresh store reads the [BurnerCapsState] defaults, not leftover pre-wipe state.
  *
- * **Why this test is here:** the previous gate proxy
- * (`burner_caps.json.exists()`) was wrong — wipe zeroed caps but left
- * the file on disk, so the sweep ran forever on a wiped wallet,
- * burning CPU + flash + holding CapEnforcer machinery alive. The
- * gate now uses [EncryptedPrefsKeyVault.isConfigured] (the key file)
- * AND the wipe flow deletes the caps file too (defense-in-depth).
- * This test pins both halves so a future refactor can't reintroduce
- * the leak.
+ * BAT-1735 adds the order: the spending record is deleted only AFTER key removal is confirmed.
+ * A wipe whose key removal can't be confirmed stays `wiping` (nothing signs) with the record
+ * still present.
  *
- * **Test strategy:** we don't drive [BurnerWalletScreen]'s wipeBurner
- * directly because that's a private Composable-file suspend fun with a
- * Context dependency. Instead we replicate the contract steps
- * (KeyVault.wipe + setCaps zeros + delete caps file) against a real
- * tmp filesDir, then assert the post-state. Any future changes to
- * wipeBurner that drop one of the steps will fail this test.
- *
- * The Android Keystore part of EncryptedPrefsKeyVault.store is bypassed
- * in JVM tests — we plant the key file directly so wipe has something
- * to delete. This is the same pattern used in [EncryptedPrefsKeyVaultTest]
- * for testing storage-boundary contracts without Robolectric.
+ * The Android Keystore is not available in JVM tests: [FileKeyVault] stands in for
+ * [EncryptedPrefsKeyVault] at the same path (`burner_keys/burner`), and the lifecycle reads the
+ * key's presence with the production lstat helper ([EncryptedPrefsKeyVault.keyFileStateAt]).
  */
 class WipeContractTest {
 
@@ -66,12 +51,13 @@ class WipeContractTest {
         workDir.deleteRecursively()
     }
 
+    private val keyFile: File get() = File(File(workDir, "burner_keys"), "burner")
+    private val capsFile: File get() = File(workDir, BurnerCapsState.FILE_NAME)
+
     /** Plant a fake encrypted key file at the path `EncryptedPrefsKeyVault` would write. */
     private fun plantKeyFile(): File {
-        val burnerKeysDir = File(workDir, "burner_keys").apply { mkdirs() }
-        return File(burnerKeysDir, "burner").apply {
-            writeBytes(ByteArray(80) { it.toByte() })  // dummy ciphertext
-        }
+        File(workDir, "burner_keys").mkdirs()
+        return keyFile.apply { writeBytes(ByteArray(80) { it.toByte() }) }
     }
 
     private fun makeCapsStore(): CrossProcessStore<BurnerCapsState> = CrossProcessStore(
@@ -81,174 +67,122 @@ class WipeContractTest {
         initial = BurnerCapsState(),
     )
 
-    private fun makeEnforcer(): CapEnforcer {
-        val store = makeCapsStore()
-        val ledger = ReservationLedger(store)
-        return CapEnforcer(ledger = ledger, clock = { 1_700_000_000_000L })
+    /** A KeyVault over the planted file. [failWipe] makes key removal unconfirmed. */
+    private inner class FileKeyVault(var failWipe: Boolean = false) : KeyVault {
+        override suspend fun store(id: String, expanded64: ByteArray) {
+            File(workDir, "burner_keys").mkdirs()
+            keyFile.writeBytes(expanded64.copyOf())
+            java.util.Arrays.fill(expanded64, 0)
+        }
+        override suspend fun signTransaction(id: String, txBytes: ByteArray, allowPartiallySigned: Boolean): ByteArray =
+            throw NotImplementedError()
+        override suspend fun getPubkey(id: String): String? = if (keyFile.exists()) "FakePubkey" else null
+        override suspend fun wipe(id: String) {
+            if (failWipe) throw SigningException("wipe_unconfirmed", "test: removal not confirmed")
+            keyFile.delete()
+        }
     }
 
-    /**
-     * Replicate the wipe contract steps from
-     * [com.seekerclaw.app.ui.settings.wallet.wipeBurner]:
-     *   1. Delete the encrypted key file.
-     *   2. Zero caps via setCaps (defense-in-depth for in-process refs).
-     *   3. Delete the caps file (post-wipe = indistinguishable from
-     *      never-configured).
-     */
-    private suspend fun wipeContract(enforcer: CapEnforcer, keyFile: File) {
-        // Step 1: key file delete (mimics EncryptedPrefsKeyVault.wipe).
-        if (keyFile.exists()) keyFile.delete()
-        // Step 2: zero caps in any live in-process CapEnforcer.
-        enforcer.setCaps("0", "0", "0", "0")
-        // Step 3: delete the caps file itself.
-        val capsFile = File(workDir, BurnerCapsState.FILE_NAME)
-        if (capsFile.exists()) capsFile.delete()
-        val tmp = File(capsFile.parentFile, "${capsFile.name}.tmp")
-        if (tmp.exists()) tmp.delete()
+    private class Setup(val enforcer: CapEnforcer, val lifecycle: BurnerWalletLifecycle, val vault: KeyVault)
+
+    /** An imported burner (active record) with non-default caps. */
+    private fun configured(vault: FileKeyVault = FileKeyVault()): Setup = runBlocking {
+        plantKeyFile()
+        val store = makeCapsStore()
+        store.writeVerified(BurnerCapsState(generation = "gen-test", lifecycle = BurnerCapsState.Lifecycle.ACTIVE))
+        val ledger = ReservationLedger(store)
+        val keyState = { EncryptedPrefsKeyVault.keyFileStateAt(workDir, "burner") }
+        val enforcer = CapEnforcer(ledger = ledger, clock = { 1_700_000_000_000L }, keyFileState = keyState)
+        assertEquals(CapEnforcer.CapsResult.Saved, enforcer.setCaps("100000000", "5000000", "500000000", "50000000"))
+        val lifecycle = BurnerWalletLifecycle(
+            ledger = ledger,
+            keyVault = vault,
+            vaultLock = SidecarFileLock({ workDir }, BurnerWalletLifecycle.VAULT_LOCK_NAME),
+            keyFileState = keyState,
+            clock = { 1_700_000_000_000L },
+        )
+        Setup(enforcer, lifecycle, vault)
     }
 
     // --- The tests ---
 
     @Test
-    fun `post-wipe both key file AND caps file are absent`() = runBlocking {
-        val enforcer = makeEnforcer()
-        val keyFile = plantKeyFile()
-        // Seed caps to non-default values so we can prove they don't
-        // survive wipe.
-        enforcer.setCaps("100000000", "5000000", "500000000", "50000000")
-        val capsFile = File(workDir, BurnerCapsState.FILE_NAME)
+    fun `post-wipe both key file AND caps file are absent`() {
+        val s = configured()
         assertTrue("setup: key file should exist", keyFile.exists())
         assertTrue("setup: caps file should exist", capsFile.exists())
 
-        wipeContract(enforcer, keyFile)
+        assertEquals(BurnerWalletLifecycle.Result.Ok, s.lifecycle.wipe())
 
         assertFalse("post-wipe: key file must be deleted", keyFile.exists())
         assertFalse("post-wipe: caps file must be deleted", capsFile.exists())
     }
 
     @Test
-    fun `post-wipe a fresh CapEnforcer reads BurnerCapsState defaults`() = runBlocking {
-        val enforcer = makeEnforcer()
-        val keyFile = plantKeyFile()
-        enforcer.setCaps("100000000", "5000000", "500000000", "50000000")
+    fun `post-wipe a fresh CapEnforcer reads BurnerCapsState defaults`() {
+        val s = configured()
+        assertEquals(BurnerWalletLifecycle.Result.Ok, s.lifecycle.wipe())
 
-        wipeContract(enforcer, keyFile)
-
-        // A NEW CapEnforcer (simulating service restart or new process)
-        // must see fresh defaults — not the zeroed-cap state we wrote
-        // mid-wipe. This is the contract that "wipe = full reset, not
-        // 'configured-but-disabled'."
-        val freshStore = makeCapsStore()
-        val freshState = freshStore.read()
-        val defaults = BurnerCapsState()
-        assertTrue(
-            "post-wipe fresh state must equal BurnerCapsState() defaults; was $freshState",
-            freshState == defaults,
-        )
+        // A NEW store (service restart or the other process) sees fresh defaults — not the
+        // pre-wipe caps. "Wipe = full reset, not configured-but-disabled."
+        val freshState = makeCapsStore().read()
+        assertEquals(BurnerCapsState(), freshState)
+        // And the status is the genuine "no burner" state.
+        assertEquals(CapEnforcer.LedgerStatus.OK, s.enforcer.status().ledger)
     }
 
     @Test
-    fun `EncryptedPrefsKeyVault isConfigured returns false post-wipe`() = runBlocking {
-        // The sweep gate's correctness predicate. If isConfigured returns
-        // true after wipe, the service runs sweepStale forever on an
-        // empty pending queue — that's the bug the R1 fix addresses.
-        val enforcer = makeEnforcer()
-        val keyFile = plantKeyFile()
-        enforcer.setCaps("100000000", "5000000", "500000000", "50000000")
+    fun `EncryptedPrefsKeyVault isConfigured returns false post-wipe`() {
+        // The sweep gate's correctness predicate: true after wipe would run the sweep forever.
+        val s = configured()
+        assertTrue("setup: gate true", EncryptedPrefsKeyVault.isConfiguredAt(workDir, "burner"))
 
-        // Pre-wipe: gate should be true (key file exists).
-        assertTrue("setup: planted key file should exist", keyFile.exists())
+        assertEquals(BurnerWalletLifecycle.Result.Ok, s.lifecycle.wipe())
 
-        wipeContract(enforcer, keyFile)
-
-        // Post-wipe: the gate must be false.
-        assertFalse(
-            "post-wipe: key file should be gone (sweep gate should be false)",
-            keyFile.exists(),
-        )
+        assertFalse("post-wipe: sweep gate must be false", EncryptedPrefsKeyVault.isConfiguredAt(workDir, "burner"))
     }
 
     @Test
-    fun `wipe is idempotent — running twice produces same end state`() = runBlocking {
-        val enforcer = makeEnforcer()
-        val keyFile = plantKeyFile()
-        enforcer.setCaps("100000000", "5000000", "500000000", "50000000")
-        val capsFile = File(workDir, BurnerCapsState.FILE_NAME)
-
-        wipeContract(enforcer, keyFile)
-        // Second wipe must not throw and must not resurrect any files.
-        wipeContract(enforcer, keyFile)
-
+    fun `wipe is idempotent — running twice produces same end state`() {
+        val s = configured()
+        assertEquals(BurnerWalletLifecycle.Result.Ok, s.lifecycle.wipe())
+        // A second wipe must not throw and must not resurrect any file.
+        assertEquals(BurnerWalletLifecycle.Result.Ok, s.lifecycle.wipe())
         assertFalse(keyFile.exists())
-        // setCaps in step 2 of wipeContract creates a fresh capsFile;
-        // step 3 deletes it. After two passes we should still see no
-        // residue.
         assertFalse(capsFile.exists())
     }
 
     /**
-     * Regression pin for the R1 bug: the OLD wipe flow (zero caps but
-     * leave the file on disk) is explicitly broken under the new
-     * contract. This test simulates the pre-fix behavior and asserts
-     * that it would FAIL the contract — i.e. the caps file would still
-     * exist post-wipe, which would cause SeekerClawService's old
-     * file-existence proxy to keep allocating CapEnforcer + running
-     * sweepStale forever.
-     *
-     * If a future refactor reintroduces the bug (drops step 3 from
-     * wipeContract), the contract tests above will fail because the
-     * caps file survives. This test pins WHY the file-survival case
-     * is the bug we're guarding against.
+     * The R1 bug was a caps file surviving the wipe. BAT-1735 keeps the record on purpose when
+     * key removal can't be confirmed: the record is the fence (`wiping`, nothing signs), and it
+     * is deleted only after a later "Finish wipe" confirms the key is gone.
      */
     @Test
-    fun `pre-fix wipe (no caps-file delete) leaves caps file behind — the R1 bug`() = runBlocking {
-        val enforcer = makeEnforcer()
-        val keyFile = plantKeyFile()
-        enforcer.setCaps("100000000", "5000000", "500000000", "50000000")
-        val capsFile = File(workDir, BurnerCapsState.FILE_NAME)
+    fun `an unconfirmed key removal keeps the record in wiping until Finish wipe`() {
+        val vault = FileKeyVault(failWipe = true)
+        val s = configured(vault)
 
-        // Simulate the BUGGY pre-fix wipe: only steps 1 + 2.
-        if (keyFile.exists()) keyFile.delete()
-        enforcer.setCaps("0", "0", "0", "0")
-        // (NO delete of capsFile here — that's the bug.)
+        val r = s.lifecycle.wipe()
+        assertEquals(BurnerWalletLifecycle.Result.Failed("key", "wipe_unconfirmed"), r)
+        assertTrue("the record stays while the key may remain", capsFile.exists())
+        assertEquals(CapEnforcer.LedgerStatus.LIFECYCLE_INCOMPLETE, s.enforcer.status().ledger)
+        assertEquals(BurnerCapsState.Lifecycle.WIPING, s.enforcer.status().lifecycle)
 
-        // Bug evidence: caps file is still there.
-        assertTrue(
-            "pre-fix bug evidence: caps file survives the buggy wipe",
-            capsFile.exists(),
-        )
-        // Bug consequence: service's old `capsFile.exists()` gate would
-        // still pass even though the wallet has been wiped, so the
-        // periodic sweep would keep running CapEnforcer.sweepStale on
-        // a wiped wallet's empty queue. The new gate
-        // (EncryptedPrefsKeyVault.isConfigured -> burner_keys/burner)
-        // correctly returns false here because we deleted the key file.
-        assertFalse(
-            "new gate (key file existence) correctly reports unconfigured " +
-                "even though caps file survives the buggy wipe",
-            keyFile.exists(),
-        )
+        vault.failWipe = false
+        assertEquals("Finish wipe", BurnerWalletLifecycle.Result.Ok, s.lifecycle.wipe())
+        assertFalse(keyFile.exists())
+        assertFalse(capsFile.exists())
     }
 
     @Test
-    fun `pre-wipe with non-default caps proves wipe actually clears them`() = runBlocking {
-        // Sanity check: prove the test setup WOULD fail without the
-        // wipe (otherwise the assertions above could be passing on a
-        // never-configured fixture). Seed non-default caps, verify
-        // they're persisted, THEN wipe and verify defaults.
-        val enforcer = makeEnforcer()
-        val keyFile = plantKeyFile()
-        enforcer.setCaps("123456789", "987654321", "111111111", "222222222")
+    fun `pre-wipe with non-default caps proves wipe actually clears them`() {
+        // Sanity: the fixture is really configured, so the assertions above are not passing on a
+        // never-configured setup.
+        val s = configured()
+        assertEquals("100000000", makeCapsStore().read().capPerTxSol)
 
-        val midState = makeCapsStore().read()
-        assertTrue("setup must have non-default caps; was $midState", midState.capPerTxSol == "123456789")
+        assertEquals(BurnerWalletLifecycle.Result.Ok, s.lifecycle.wipe())
 
-        wipeContract(enforcer, keyFile)
-
-        val postState = makeCapsStore().read()
-        assertTrue(
-            "post-wipe state must be defaults, was $postState",
-            postState == BurnerCapsState(),
-        )
+        assertEquals(BurnerCapsState(), makeCapsStore().read())
     }
 }

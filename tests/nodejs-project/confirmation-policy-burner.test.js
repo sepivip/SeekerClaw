@@ -32,8 +32,8 @@ function expect(toolName, args, walletState, expectedPolicy, label) {
 
 // ── wallet_status — always "none" ──────────────────────────────────────────
 expect('wallet_status', {}, {}, 'none', 'wallet_status, no state');
-expect('wallet_status', {}, { burnerConfigured: true }, 'none', 'wallet_status, burner configured');
-expect('wallet_status', {}, { burnerConfigured: false }, 'none', 'wallet_status, burner unconfigured');
+expect('wallet_status', {}, { ledger: 'ok', burnerConfigured: true }, 'none', 'wallet_status, burner configured');
+expect('wallet_status', {}, { ledger: 'ok', burnerConfigured: false }, 'none', 'wallet_status, burner unconfigured');
 
 // ── wallet_set_caps — lower/keep confirms with a diff; a visible raise blocks ─
 // BAT-1409 P1-I: raising caps is Settings-only. A raise the gate can see from the
@@ -42,7 +42,7 @@ expect('wallet_status', {}, { burnerConfigured: false }, 'none', 'wallet_status,
     const r = expect(
         'wallet_set_caps',
         { per_tx_sol: '0.10' },
-        { burnerConfigured: true, burnerCaps: { capPerTxSol: '50000000' } },
+        { ledger: 'ok', burnerConfigured: true, burnerCaps: { capPerTxSol: '50000000' } },
         'block',
         'wallet_set_caps, raise per_tx_sol'
     );
@@ -55,7 +55,7 @@ expect('wallet_status', {}, { burnerConfigured: false }, 'none', 'wallet_status,
     const r = expect(
         'wallet_set_caps',
         { per_tx_sol: '0.02' },
-        { burnerConfigured: true, burnerCaps: { capPerTxSol: '50000000' } },
+        { ledger: 'ok', burnerConfigured: true, burnerCaps: { capPerTxSol: '50000000' } },
         'confirm',
         'wallet_set_caps, lower per_tx_sol'
     );
@@ -70,25 +70,25 @@ expect('wallet_status', {}, { burnerConfigured: false }, 'none', 'wallet_status,
 expect(
     'wallet_set_caps',
     { daily_usdc: '5' },
-    { burnerConfigured: true, burnerCaps: { capDailyUsdc: '20000000' } },
+    { ledger: 'ok', burnerConfigured: true, burnerCaps: { capDailyUsdc: '20000000' } },
     'confirm',
     'wallet_set_caps, lower daily_usdc'
 );
 expect(
     'wallet_set_caps',
     { daily_usdc: '20' },
-    { burnerConfigured: true, burnerCaps: { capDailyUsdc: '20000000' } },
+    { ledger: 'ok', burnerConfigured: true, burnerCaps: { capDailyUsdc: '20000000' } },
     'confirm',
     'wallet_set_caps, equal daily_usdc'
 );
 // Any positive value over a 0/blank cap is a raise; integer (not text) comparison.
-expect('wallet_set_caps', { daily_sol: '0.001' }, { burnerConfigured: true, burnerCaps: { capDailySol: '0' } }, 'block', 'raise over a zero cap');
-expect('wallet_set_caps', { per_tx_usdc: '10' }, { burnerConfigured: true, burnerCaps: { capPerTxUsdc: '9000000' } }, 'block', 'raise 9 → 10 USDC');
+expect('wallet_set_caps', { daily_sol: '0.001' }, { ledger: 'ok', burnerConfigured: true, burnerCaps: { capDailySol: '0' } }, 'block', 'raise over a zero cap');
+expect('wallet_set_caps', { per_tx_usdc: '10' }, { ledger: 'ok', burnerConfigured: true, burnerCaps: { capPerTxUsdc: '9000000' } }, 'block', 'raise 9 → 10 USDC');
 // Unknown current caps raise nothing at the gate (the bridge still refuses a raise).
-expect('wallet_set_caps', { per_tx_sol: '5' }, { burnerConfigured: true }, 'confirm', 'no known caps → confirm, bridge decides');
+expect('wallet_set_caps', { per_tx_sol: '5' }, { ledger: 'ok', burnerConfigured: true }, 'confirm', 'no known caps → confirm, bridge decides');
 // One raising field blocks the whole request.
 expect('wallet_set_caps', { per_tx_sol: '0.01', daily_sol: '9' },
-    { burnerConfigured: true, burnerCaps: { capPerTxSol: '50000000', capDailySol: '1000000000' } }, 'block', 'mixed lower+raise');
+    { ledger: 'ok', burnerConfigured: true, burnerCaps: { capPerTxSol: '50000000', capDailySol: '1000000000' } }, 'block', 'mixed lower+raise');
 
 // ── solana_send routing matrix ─────────────────────────────────────────────
 
@@ -96,7 +96,7 @@ expect('wallet_set_caps', { per_tx_sol: '0.01', daily_sol: '9' },
 expect(
     'solana_send',
     { to: 'X', amount: '0.001' },
-    { burnerConfigured: false },
+    { ledger: 'ok', burnerConfigured: false },
     'confirm',
     'solana_send, burner unconfigured'
 );
@@ -105,7 +105,7 @@ expect(
 expect(
     'solana_send',
     { to: 'X', amount: '0.001' },
-    { burnerConfigured: true, routingDecision: 'burner', underCap: true },
+    { ledger: 'ok', burnerConfigured: true, routingDecision: 'burner', underCap: true },
     'none',
     'solana_send, burner under cap'
 );
@@ -115,7 +115,7 @@ expect(
     const r = expect(
         'solana_send',
         { to: 'X', amount: '10' },
-        { burnerConfigured: true, routingDecision: 'burner', underCap: false },
+        { ledger: 'ok', burnerConfigured: true, routingDecision: 'burner', underCap: false },
         'block',
         'solana_send, burner over cap, no fallback'
     );
@@ -127,7 +127,7 @@ expect(
 expect(
     'solana_send',
     { to: 'X', amount: '10', _allowMainFallback: true },
-    { burnerConfigured: true, routingDecision: 'burner', underCap: false },
+    { ledger: 'ok', burnerConfigured: true, routingDecision: 'burner', underCap: false },
     'confirm',
     'solana_send, burner over cap + _allowMainFallback'
 );
@@ -136,17 +136,17 @@ expect(
 expect(
     'solana_send',
     { to: 'X', amount: '10' },
-    { burnerConfigured: true, routingDecision: 'main', underCap: true },
+    { ledger: 'ok', burnerConfigured: true, routingDecision: 'main', underCap: true },
     'confirm',
     'solana_send, routing=main'
 );
 
 // ── solana_swap, jupiter_trigger_create, jupiter_dca_create — same matrix ──
 for (const tool of ['solana_swap', 'jupiter_trigger_create', 'jupiter_dca_create']) {
-    expect(tool, {}, { burnerConfigured: true, routingDecision: 'burner', underCap: true }, 'none', `${tool}, burner under cap`);
-    expect(tool, {}, { burnerConfigured: true, routingDecision: 'burner', underCap: false }, 'block', `${tool}, burner over cap`);
-    expect(tool, {}, { burnerConfigured: true, routingDecision: 'main',   underCap: true }, 'confirm', `${tool}, main routing`);
-    expect(tool, {}, { burnerConfigured: false }, 'confirm', `${tool}, no burner`);
+    expect(tool, {}, { ledger: 'ok', burnerConfigured: true, routingDecision: 'burner', underCap: true }, 'none', `${tool}, burner under cap`);
+    expect(tool, {}, { ledger: 'ok', burnerConfigured: true, routingDecision: 'burner', underCap: false }, 'block', `${tool}, burner over cap`);
+    expect(tool, {}, { ledger: 'ok', burnerConfigured: true, routingDecision: 'main',   underCap: true }, 'confirm', `${tool}, main routing`);
+    expect(tool, {}, { ledger: 'ok', burnerConfigured: false }, 'confirm', `${tool}, no burner`);
 }
 
 // ── agent_pay ──────────────────────────────────────────────────────────────
@@ -155,7 +155,7 @@ for (const tool of ['solana_swap', 'jupiter_trigger_create', 'jupiter_dca_create
 expect(
     'agent_pay',
     { url: 'https://pay.sh/x', max_usdc: '0.10' },
-    { burnerConfigured: true },
+    { ledger: 'ok', burnerConfigured: true },
     'none',
     'agent_pay, max_usdc provided'
 );
@@ -164,7 +164,7 @@ expect(
     const r = expect(
         'agent_pay',
         { url: 'https://pay.sh/x' },
-        { burnerConfigured: true },
+        { ledger: 'ok', burnerConfigured: true },
         'block',
         'agent_pay, max_usdc missing'
     );
@@ -184,7 +184,7 @@ expect('jupiter_dca_cancel', { orderId: 'Y' }, { creatorRole: 'main' }, 'confirm
 expect(
     'solana_send',
     { to: 'X', amount: '0.001' },
-    { burnerConfigured: true /* no routingDecision */ },
+    { ledger: 'ok', burnerConfigured: true /* no routingDecision */ },
     'confirm',
     'solana_send, burner configured but no routing decision (defensive)'
 );
@@ -194,8 +194,8 @@ expect(
 //    solana_swap handler, AFTER getConfirmationPolicy runs; solana_swap is
 //    unconditionally in V1_STATIC_CONFIRM, so a conversion can never get a
 //    no-confirm fast path (Codex BAT-1057 v2 #1).
-expect('solana_swap', { inputToken: 'PYUSD', outputToken: 'USDC', amount: 0.5 }, { burnerConfigured: true }, 'confirm', 'BAT-1057 PYUSD→USDC conversion still confirms (burner on)');
-expect('solana_swap', { inputToken: 'PYUSD', outputToken: 'SOL', amount: 0.5 }, { burnerConfigured: true }, 'confirm', 'BAT-1057 PYUSD→SOL conversion still confirms');
+expect('solana_swap', { inputToken: 'PYUSD', outputToken: 'USDC', amount: 0.5 }, { ledger: 'ok', burnerConfigured: true }, 'confirm', 'BAT-1057 PYUSD→USDC conversion still confirms (burner on)');
+expect('solana_swap', { inputToken: 'PYUSD', outputToken: 'SOL', amount: 0.5 }, { ledger: 'ok', burnerConfigured: true }, 'confirm', 'BAT-1057 PYUSD→SOL conversion still confirms');
 
 // ── Over-cap block: the retry hint must name a retry that reaches the main wallet ──
 // SAB-AUDIT-v48: the block used to tell every tool to "retry with _allowMainFallback: true". That
@@ -204,7 +204,7 @@ expect('solana_swap', { inputToken: 'PYUSD', outputToken: 'SOL', amount: 0.5 }, 
 // orders route by cap again in their handler, so a YES there was refused afterwards
 // (wallet/dispatch.js). A hint that leads to "YES, then refused" must not come back.
 {
-    const overCap = { burnerConfigured: true, routingDecision: 'burner', underCap: false };
+    const overCap = { ledger: 'ok', burnerConfigured: true, routingDecision: 'burner', underCap: false };
     const msg = (tool, extra = {}) => normalizePolicy(getConfirmationPolicy(tool, {}, { ...overCap, ...extra })).message || '';
     assert.ok(/source: "main"/.test(msg('solana_send_token')) && !/_allowMainFallback/.test(msg('solana_send_token')),
         'solana_send_token over cap → retry with source: "main"');

@@ -9,6 +9,40 @@ const {
 
 const { androidBridgeCall } = require('../bridge');
 const { CAP_RAISE_HINT } = require('../wallet/cap-hint');
+const { classifyBurnerStatus, ledgerMessage, isGenuineOverCap } = require('../wallet/ledger-state');
+
+// BAT-1735 (contract v2.2 §2): a burner route stopped by the spending record (ledger) — or by a
+// failed status read — returns its own code and repair step. It is never re-routed to the main
+// wallet and the message never mentions the main wallet.
+function _ledgerStop(routingHint) {
+    if (!routingHint || routingHint.ledgerBlocked !== true) return null;
+    return {
+        error: routingHint.reason,
+        reason: routingHint.message || ledgerMessage(routingHint.reason, routingHint.spendBlockedUntilMs),
+    };
+}
+
+// BAT-1735: resolve the burner pubkey for a burner-routed spend. When it is not available the
+// spend STOPS (pre-fix several handlers silently fell back to the main wallet's address). The
+// fresh status read is classified ledger-first, so a Wipe / Import that started after routing
+// reports its repair step.
+async function _burnerPubkeyOrStop(timeoutMs = 5000) {
+    let bs = null;
+    try { bs = await androidBridgeCall('/burner/status', {}, timeoutMs); } catch (_) { bs = null; }
+    const ls = classifyBurnerStatus(bs);
+    if (ls.blockReason) {
+        return { stop: { error: ls.blockReason, reason: ledgerMessage(ls.blockReason, ls.spendBlockedUntilMs) } };
+    }
+    if (!ls.configured || !bs.pubkey) {
+        return {
+            stop: {
+                error: 'burner_not_configured',
+                reason: 'The burner wallet is no longer available (it was removed or is being changed in Settings → Burner Wallet), so nothing was sent.',
+            },
+        };
+    }
+    return { pubkey: bs.pubkey };
+}
 
 // BAT-1037: native-SOL-only denomination guard (pure, dependency-free module
 // so it is unit-testable without config). See tools/solana-send-guard.js.
@@ -168,7 +202,7 @@ const tools = [
     },
     {
         name: 'solana_send',
-        description: 'Send **native SOL only** to a Solana address. This tool does NOT send SPL tokens (USDC, BONK, PYUSD, …) and does NOT take a fiat amount — do not supply ANY denomination field (`token` / `mint` / `asset` / `symbol` / `currency` / `coin` / `denom`); pass only `to` + `amount` (in SOL). For an SPL token transfer (USDC, BONK, any classic SPL mint) use the `solana_send_token` tool instead. For a USD amount, call `solana_price` to get SOL/USD and compute the SOL amount yourself (solana_price does not convert non-USD currencies). **Routing (BAT-582)**: by default (source="auto" or omitted) routes by cap — under burner per-tx + daily SOL caps -> signs silently from the **Burner wallet** (no popup); burner not configured -> prompts the **Main wallet** for approval (MWA popup); over cap -> refused (`burner_cap_exceeded`). Use `source="main"` when the user EXPLICITLY says "from main" / "from my main wallet" — forces the MWA popup (over the burner cap, also pass `_allowMainFallback: true` or the gate refuses it). Use `source="burner"` to force burner (rare; usually unnecessary). Show the recipient + amount; do NOT run your own yes/no confirmation or Telegram Confirm/Cancel buttons — the system confirmation gate asks the user for YES when policy requires it.',
+        description: 'Send **native SOL only** to a Solana address. This tool does NOT send SPL tokens (USDC, BONK, PYUSD, …) and does NOT take a fiat amount — do not supply ANY denomination field (`token` / `mint` / `asset` / `symbol` / `currency` / `coin` / `denom`); pass only `to` + `amount` (in SOL). For an SPL token transfer (USDC, BONK, any classic SPL mint) use the `solana_send_token` tool instead. For a USD amount, call `solana_price` to get SOL/USD and compute the SOL amount yourself (solana_price does not convert non-USD currencies). **Routing (BAT-582)**: by default (source="auto" or omitted) routes by cap — under burner per-tx + daily SOL caps -> signs silently from the **Burner wallet** (no popup); burner not configured -> prompts the **Main wallet** for approval (MWA popup); over cap -> refused (`burner_cap_exceeded`). Use `source="main"` when the user EXPLICITLY says "from main" / "from my main wallet" — forces the MWA popup (over the burner cap, also pass `_allowMainFallback: true` or the gate refuses it). Use `source="burner"` to force burner (rare; usually unnecessary). **Burner spending stopped (BAT-1735)**: if the burner spending record is not usable the call is refused with `ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable`, `bridge_unreachable` or `ledger_busy` — relay the `reason` (it is the repair step: Settings → Burner Wallet, or try again / wait until 00:00 UTC). These are NOT over-cap: never suggest the main wallet for them; only a user who EXPLICITLY asked for main may use `source="main"` + `_allowMainFallback: true`, and the confirmation then names the Main wallet. Show the recipient + amount; do NOT run your own yes/no confirmation or Telegram Confirm/Cancel buttons — the system confirmation gate asks the user for YES when policy requires it.',
         input_schema: {
             type: 'object',
             properties: {
@@ -181,7 +215,7 @@ const tools = [
     },
     {
         name: 'solana_send_token',
-        description: 'Send an SPL token (USDC, USDT, BONK, any classic SPL mint) from the Burner OR Main wallet. Use this for ANY non-SOL token transfer — `solana_send` is native-SOL only. Provide the token `mint` (base58) and `amount` as a decimal STRING in token units (e.g. "1.5"). Token-2022 mints are refused for every source, main included (token_2022_send_unsupported): the user sends those from their own wallet app — do not retry with source="main". **Routing (BAT-582 caps)**: source="auto" (default) — USDC under the burner per-tx + daily cap signs silently from the **Burner** (no popup); ANY non-USDC token prompts the **Main wallet** (MWA popup); USDC over the cap is refused (`burner_cap_exceeded`) — retry with source="main". Use source="main" to force MWA. Use source="burner" to force the burner (USDC only — other tokens are rejected). The recipient\'s associated token account is created automatically if missing (the sending wallet pays the ~0.002 SOL rent). Show the recipient + amount; do NOT run your own yes/no confirmation or Telegram Confirm/Cancel buttons — the system confirmation gate asks the user for YES when policy requires it.',
+        description: 'Send an SPL token (USDC, USDT, BONK, any classic SPL mint) from the Burner OR Main wallet. Use this for ANY non-SOL token transfer — `solana_send` is native-SOL only. Provide the token `mint` (base58) and `amount` as a decimal STRING in token units (e.g. "1.5"). Token-2022 mints are refused for every source, main included (token_2022_send_unsupported): the user sends those from their own wallet app — do not retry with source="main". **Routing (BAT-582 caps)**: source="auto" (default) — USDC under the burner per-tx + daily cap signs silently from the **Burner** (no popup); ANY non-USDC token prompts the **Main wallet** (MWA popup); USDC over the cap is refused (`burner_cap_exceeded`) — retry with source="main". Use source="main" to force MWA. Use source="burner" to force the burner (USDC only — other tokens are rejected). **Burner spending stopped (BAT-1735)**: if the burner spending record is not usable the call is refused with `ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable`, `bridge_unreachable` or `ledger_busy` — relay the `reason` (it is the repair step: Settings → Burner Wallet, or try again / wait until 00:00 UTC). These are NOT over-cap: never suggest the main wallet for them; only a user who EXPLICITLY asks for main may use source="main" (the confirmation names the Main wallet). The recipient\'s associated token account is created automatically if missing (the sending wallet pays the ~0.002 SOL rent). Show the recipient + amount; do NOT run your own yes/no confirmation or Telegram Confirm/Cancel buttons — the system confirmation gate asks the user for YES when policy requires it.',
         input_schema: {
             type: 'object',
             properties: {
@@ -224,7 +258,7 @@ const tools = [
     },
     {
         name: 'solana_swap',
-        description: 'Swap tokens using Jupiter Ultra (gasless, no SOL needed for fees). **Routing (BAT-582)**: under burner per-tx + daily caps for the input asset -> silent burner sign; burner not configured -> Main wallet popup; over cap -> refused (`burner_cap_exceeded`): lower the amount, or the user raises caps in Settings → Burner Wallet. **Conversions (BAT-1057)**: the burner can also convert a token it already HOLDS (incl. fee-free Token-2022 like PYUSD) back to USDC/SOL from the burner (after ONE confirmation from the system gate — spending a non-cap token is never silent), with the order\'s minimum output held to the burner USDC/SOL caps and a 1% price-impact limit; fee-bearing/unverifiable Token-2022 or high-impact conversions are refused with guidance to use the main wallet app. **Slippage (BAT-1061)**: a burner swap that signs but fails on-chain with a transient slippage/price-check error (0x1771) is auto-re-quoted + retried internally (bounded); if it still returns error:"execute_failed" with retryable:true, the market moved — ask the user to retry via a FRESH solana_quote (show it, then call solana_swap — the system gate handles approval per policy) before calling solana_swap again, do NOT call it a burner/Token-2022 limitation or route to main. **Conversion quote flakiness (BAT-1062)**: error:"conversion_quote_unverifiable" with retryable:true means Jupiter returned routes without a readable price-impact/minOut (intermittent, NOT high impact) — also auto-re-quoted internally; if still returned, ask the user to retry, do NOT route to main. (A genuine readable >1% impact stays terminal → main wallet.) Always show the quote first; do NOT run your own yes/no confirmation or Telegram Confirm/Cancel buttons — the system confirmation gate asks the user for YES when policy requires it.',
+        description: 'Swap tokens using Jupiter Ultra (gasless, no SOL needed for fees). **Routing (BAT-582)**: under burner per-tx + daily caps for the input asset -> silent burner sign; burner not configured -> Main wallet popup; over cap -> refused (`burner_cap_exceeded`): lower the amount, or the user raises caps in Settings → Burner Wallet. **Burner spending stopped (BAT-1735)**: if the burner spending record is not usable the call is refused with `ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable`, `bridge_unreachable` or `ledger_busy` — relay the `reason` (it is the repair step: Settings → Burner Wallet, or try again / wait until 00:00 UTC). These are NOT over-cap: never suggest the main wallet or `_allowMainFallback` for them. **Conversions (BAT-1057)**: the burner can also convert a token it already HOLDS (incl. fee-free Token-2022 like PYUSD) back to USDC/SOL from the burner (after ONE confirmation from the system gate — spending a non-cap token is never silent), with the order\'s minimum output held to the burner USDC/SOL caps and a 1% price-impact limit; fee-bearing/unverifiable Token-2022 or high-impact conversions are refused with guidance to use the main wallet app. **Slippage (BAT-1061)**: a burner swap that signs but fails on-chain with a transient slippage/price-check error (0x1771) is auto-re-quoted + retried internally (bounded); if it still returns error:"execute_failed" with retryable:true, the market moved — ask the user to retry via a FRESH solana_quote (show it, then call solana_swap — the system gate handles approval per policy) before calling solana_swap again, do NOT call it a burner/Token-2022 limitation or route to main. **Conversion quote flakiness (BAT-1062)**: error:"conversion_quote_unverifiable" with retryable:true means Jupiter returned routes without a readable price-impact/minOut (intermittent, NOT high impact) — also auto-re-quoted internally; if still returned, ask the user to retry, do NOT route to main. (A genuine readable >1% impact stays terminal → main wallet.) Always show the quote first; do NOT run your own yes/no confirmation or Telegram Confirm/Cancel buttons — the system confirmation gate asks the user for YES when policy requires it.',
         input_schema: {
             type: 'object',
             properties: {
@@ -285,8 +319,8 @@ const tools = [
         return {
             name: 'jupiter_trigger_create',
             description: v2Enabled
-                ? 'Create a trigger (limit) order on Jupiter (V2 API). Requires Jupiter API key (get free at portal.jup.ag). Order executes automatically when the USD price reaches `triggerPriceUsd`. **Routing (BAT-582)**: under burner caps -> silent burner sign; burner not configured -> Main wallet popup; over cap -> refused unless you retry with `_allowMainFallback: true` (Main wallet popup).'
-                : 'Create a trigger (limit) order on Jupiter (V1 API). Requires Jupiter API key (get free at portal.jup.ag). Order executes automatically when the output/input price ratio reaches `triggerPrice`. Use for: buy at lower price (limit buy) or sell at higher price (limit sell). **Routing (BAT-582)**: under burner caps -> silent burner sign; burner not configured -> Main wallet popup; over cap -> refused (`burner_cap_exceeded`): lower the amount, or the user raises caps in Settings → Burner Wallet.',
+                ? 'Create a trigger (limit) order on Jupiter (V2 API). Requires Jupiter API key (get free at portal.jup.ag). Order executes automatically when the USD price reaches `triggerPriceUsd`. **Routing (BAT-582)**: under burner caps -> silent burner sign; burner not configured -> Main wallet popup; over cap -> refused unless you retry with `_allowMainFallback: true` (Main wallet popup). **Burner spending stopped (BAT-1735)**: if the burner spending record is not usable the call is refused with `ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable`, `bridge_unreachable` or `ledger_busy` — relay the `reason` (it is the repair step: Settings → Burner Wallet, or try again / wait until 00:00 UTC). These are NOT over-cap: never suggest the main wallet or `_allowMainFallback` for them.'
+                : 'Create a trigger (limit) order on Jupiter (V1 API). Requires Jupiter API key (get free at portal.jup.ag). Order executes automatically when the output/input price ratio reaches `triggerPrice`. Use for: buy at lower price (limit buy) or sell at higher price (limit sell). **Routing (BAT-582)**: under burner caps -> silent burner sign; burner not configured -> Main wallet popup; over cap -> refused (`burner_cap_exceeded`): lower the amount, or the user raises caps in Settings → Burner Wallet. **Burner spending stopped (BAT-1735)**: if the burner spending record is not usable the call is refused with `ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable`, `bridge_unreachable` or `ledger_busy` — relay the `reason` (it is the repair step: Settings → Burner Wallet, or try again / wait until 00:00 UTC). These are NOT over-cap: never suggest the main wallet or `_allowMainFallback` for them.',
             input_schema: v2Enabled ? v2Schema : v1Schema,
         };
     })(),
@@ -315,7 +349,7 @@ const tools = [
     },
     {
         name: 'jupiter_dca_create',
-        description: 'Create a recurring DCA (Dollar Cost Averaging) order on Jupiter. Automatically buys tokens on a schedule to average out price. Perfect for building positions over time. Requires Jupiter API key. **Signing**: the order is always signed by the **Main wallet** (MWA popup) — the burner never signs DCA orders. With a burner configured, the total committed amount (amountPerCycle x cycles) is still checked against the burner caps, and over the cap the request is refused (`burner_cap_exceeded`): lower the amount, or the user raises caps in Settings → Burner Wallet.',
+        description: 'Create a recurring DCA (Dollar Cost Averaging) order on Jupiter. Automatically buys tokens on a schedule to average out price. Perfect for building positions over time. Requires Jupiter API key. **Signing**: the order is always signed by the **Main wallet** (MWA popup) — the burner never signs DCA orders. With a burner configured, the total committed amount (amountPerCycle x cycles) is still checked against the burner caps, and over the cap the request is refused (`burner_cap_exceeded`): lower the amount, or the user raises caps in Settings → Burner Wallet. Because the cap must be checked, DCA is also refused while the burner\'s spending record is stopped (`ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable`, `bridge_unreachable`) — relay the `reason` (the repair step); do not retry it some other way.',
         input_schema: {
             type: 'object',
             properties: {
@@ -611,8 +645,18 @@ async function _jupiterTriggerCreateV2(input, _chatId) {
         //   - Otherwise: refuse immediately with the same shape dispatch.js
         //     would return, but before any Jupiter or burner-bridge state
         //     is touched.
+        //
+        // BAT-1735: a ledger stop (spending record not ok, or a failed status
+        // read) is NOT an over-cap: it refuses _allowMainFallback and its
+        // message carries the repair step, never a main-wallet hint.
+        const v2LedgerStop = _ledgerStop(routingHint);
+        if (v2LedgerStop) {
+            log(`[Jupiter Trigger V2] burner spending stopped (${routingHint.reason}) — refusing before side effects`, 'WARN');
+            return { ...v2LedgerStop, capName: routingHint.capName };
+        }
         if (routingHint.routingDecision === 'burner' && routingHint.underCap === false) {
-            if (input._allowMainFallback === true) {
+            const genuineOverCap = isGenuineOverCap(routingHint.reason);
+            if (input._allowMainFallback === true && genuineOverCap) {
                 routingHint.routingDecision = 'main';
                 log(`[Jupiter Trigger V2] over-cap (${routingHint.reason || 'unknown'}) — _allowMainFallback set, flipping route to main BEFORE side effects`, 'INFO');
             } else {
@@ -620,30 +664,26 @@ async function _jupiterTriggerCreateV2(input, _chatId) {
                     error: 'burner_over_cap',
                     reason:
                         `Burner over cap (${routingHint.reason || 'unknown'}). ` +
-                        `${CAP_RAISE_HINT} Or retry with _allowMainFallback: true to use the main wallet (popup required).`,
+                        (genuineOverCap
+                            ? `${CAP_RAISE_HINT} Or retry with _allowMainFallback: true to use the main wallet (popup required).`
+                            : `${CAP_RAISE_HINT}`),
                     capName: routingHint.capName,
                 };
             }
         }
 
         // 4. Resolve wallet address — burner pubkey if routing=burner, MWA pubkey otherwise.
-        // If burner routing was chosen but the burner pubkey is unavailable
-        // (bridge unreachable, not configured, etc.), we MUST also flip the
-        // routing decision to 'main' before proceeding. Otherwise routeAndSign
-        // would re-evaluate routing as 'burner' and attempt to sign a tx
-        // whose fee payer is the MWA wallet — cap state and signer mismatch.
+        // BAT-1735: if burner routing was chosen but the burner pubkey is
+        // unavailable (status failed, ledger stopped, burner removed), the
+        // spend STOPS. Pre-fix it silently flipped to the main wallet.
         let walletAddress;
         if (routingHint.routingDecision === 'burner') {
-            try {
-                const burnerStatus = await androidBridgeCall('/burner/status', {}, 5000);
-                if (burnerStatus && !burnerStatus.error && burnerStatus.configured && burnerStatus.pubkey) {
-                    walletAddress = burnerStatus.pubkey;
-                }
-            } catch (_) { /* fall through */ }
-            if (!walletAddress) {
-                log('[Jupiter Trigger V2] burner routing chosen but pubkey unavailable — falling back to main wallet', 'WARN');
-                routingHint.routingDecision = 'main';
+            const bp = await _burnerPubkeyOrStop();
+            if (bp.stop) {
+                log(`[Jupiter Trigger V2] burner routing chosen but pubkey unavailable (${bp.stop.error}) — stopping, not falling back to main`, 'WARN');
+                return { ...bp.stop, capName: routingHint.capName };
             }
+            walletAddress = bp.pubkey;
         }
         if (!walletAddress) {
             try { walletAddress = getConnectedWalletAddress(); }
@@ -1118,16 +1158,12 @@ async function _jupiterTriggerCancelV2(input, _chatId) {
         // 2. Resolve wallet address per creator role.
         let walletAddress;
         if (creatorRole === 'burner') {
-            try {
-                const burnerStatus = await androidBridgeCall('/burner/status', {}, 5000);
-                if (burnerStatus && !burnerStatus.error && burnerStatus.configured && burnerStatus.pubkey) {
-                    walletAddress = burnerStatus.pubkey;
-                }
-            } catch (_) { /* fall through */ }
-            if (!walletAddress) {
-                log('[Jupiter Trigger V2] burner-owned cancel but burner pubkey unavailable — falling back to MWA', 'WARN');
-                creatorRole = 'main';
-            }
+            // BAT-1735 (G3): a burner-owned order is cancelled by the burner or not at all. A failed
+            // status read or a stopped spending record stops here with its repair step; the main
+            // wallet is not the order's maker, so falling back to it never helped.
+            const bp = await _burnerPubkeyOrStop();
+            if (bp.stop) return bp.stop;
+            walletAddress = bp.pubkey;
         }
         if (!walletAddress) {
             try { walletAddress = getConnectedWalletAddress(); }
@@ -1371,10 +1407,17 @@ const handlers = {
         // tunnel into a broken tx build.
         if (sourcePref === 'auto' && from === null) {
             let burnerAvailable = false;
+            let bs = null;
             try {
-                const bs = await androidBridgeCall('/burner/status', {}, 3000);
-                burnerAvailable = !!(bs && !bs.error && bs.configured && bs.pubkey);
-            } catch (_) { /* treat as unavailable */ }
+                bs = await androidBridgeCall('/burner/status', {}, 3000);
+            } catch (_) { bs = null; }
+            // BAT-1735: ledger first — a stopped spending record reports its
+            // repair step instead of "no burner is configured".
+            const preLs = classifyBurnerStatus(bs);
+            if (preLs.blockReason) {
+                return { error: preLs.blockReason, reason: ledgerMessage(preLs.blockReason, preLs.spendBlockedUntilMs) };
+            }
+            burnerAvailable = !!(preLs.configured && bs && bs.pubkey);
             if (!burnerAvailable) {
                 return {
                     error: 'main_wallet_not_connected',
@@ -1406,6 +1449,8 @@ const handlers = {
         } else if (sourcePref === 'burner') {
             // Explicit burner — still subject to cap math (over-cap → reject).
             routingHint = await routeFor('solana_send', input);
+            const sendLedgerStop = _ledgerStop(routingHint);
+            if (sendLedgerStop) return sendLedgerStop; // BAT-1735
             if (routingHint.routingDecision !== 'burner') {
                 return {
                     error: 'over_burner_cap',
@@ -1415,18 +1460,19 @@ const handlers = {
         } else {
             // 'auto' (default): existing behavior — cap-based routing.
             routingHint = await routeFor('solana_send', input);
+            // BAT-1735: a ledger stop never falls through to main.
+            const autoLedgerStop = _ledgerStop(routingHint);
+            if (autoLedgerStop) return autoLedgerStop;
         }
 
         let sourceAddress = from;
         if (routingHint.routingDecision === 'burner') {
-            // Pull the burner pubkey from /burner/status. If burner is
-            // configured but somehow has no pubkey, fall back to main.
-            try {
-                const burnerStatus = await androidBridgeCall('/burner/status', {}, 5000);
-                if (burnerStatus && !burnerStatus.error && burnerStatus.configured && burnerStatus.pubkey) {
-                    sourceAddress = burnerStatus.pubkey;
-                }
-            } catch (_) { /* fall back to main */ }
+            // Pull the burner pubkey from /burner/status. BAT-1735: if it is
+            // unavailable the send STOPS (pre-fix it kept the main address as
+            // fee payer on a burner route).
+            const bp = await _burnerPubkeyOrStop();
+            if (bp.stop) return bp.stop;
+            sourceAddress = bp.pubkey;
         }
         if (!sourceAddress) {
             return { error: 'No source wallet available — connect a wallet (Settings > Solana Wallet) or configure a burner (Settings > Burner Wallet).' };
@@ -1600,6 +1646,9 @@ const handlers = {
         } else if (sourcePref === 'burner') {
             if (!isUsdc) return { error: 'unsupported_cap_asset', reason: 'source="burner" only supports USDC autonomously. For other tokens omit source (routes to main) or use source="main".' };
             routingHint = await routeFor('solana_send_token', input);
+            // BAT-1735: pass the ledger stop through (its own code + repair step).
+            const tokLedgerStop = _ledgerStop(routingHint);
+            if (tokLedgerStop) return tokLedgerStop;
             if (routingHint.routingDecision !== 'burner') {
                 return { error: 'burner_not_configured', reason: 'source="burner" requested but no burner is configured. Set one up in Settings > Burner Wallet, or use source="main".' };
             }
@@ -1611,6 +1660,9 @@ const handlers = {
                 routingHint = { routingDecision: 'main', underCap: true };
             } else {
                 routingHint = await routeFor('solana_send_token', input);
+                // BAT-1735: a ledger stop is not an over-cap — no main hint.
+                const autoTokLedgerStop = _ledgerStop(routingHint);
+                if (autoTokLedgerStop) return autoTokLedgerStop;
                 if (routingHint.routingDecision === 'burner' && !routingHint.underCap) {
                     return { error: 'over_burner_cap', reason: 'Amount exceeds the burner USDC cap. Use source="main" to send this amount from your main wallet (MWA).' };
                 }
@@ -1622,11 +1674,10 @@ const handlers = {
         try { mainWallet = getConnectedWalletAddress(); } catch (_) { mainWallet = null; }
         let sourceAddress = mainWallet;
         if (routingHint.routingDecision === 'burner') {
-            try {
-                const bs = await androidBridgeCall('/burner/status', {}, 5000);
-                sourceAddress = (bs && !bs.error && bs.configured && bs.pubkey) ? bs.pubkey : null;
-            } catch (_) { sourceAddress = null; }
-            if (!sourceAddress) return { error: 'burner_not_configured', reason: 'Burner routing selected but no burner pubkey is available. Configure a burner in Settings > Burner Wallet.' };
+            // BAT-1735: ledger-first classification of the fresh status read.
+            const bp = await _burnerPubkeyOrStop();
+            if (bp.stop) return bp.stop;
+            sourceAddress = bp.pubkey;
         } else if (!sourceAddress) {
             return { error: 'main_wallet_not_connected', reason: 'Main wallet is not connected. Tap the Wallet button to authorize MWA, then retry (or set up a burner for USDC).' };
         }
@@ -1855,6 +1906,10 @@ const handlers = {
         // is the only routing-aware step before sign + execute.
         const { routeFor } = require('../caps/preflight');
         const routingHint = await routeFor('solana_swap', input);
+        // BAT-1735: a ledger stop ends the swap here — no Jupiter order is
+        // fetched and nothing is re-routed to the main wallet.
+        const swapLedgerStop = _ledgerStop(routingHint);
+        if (swapLedgerStop) return swapLedgerStop;
 
         let userPublicKey;
         try {
@@ -1863,12 +1918,11 @@ const handlers = {
             userPublicKey = null;
         }
         if (routingHint.routingDecision === 'burner') {
-            try {
-                const burnerStatus = await androidBridgeCall('/burner/status', {}, 5000);
-                if (burnerStatus && !burnerStatus.error && burnerStatus.configured && burnerStatus.pubkey) {
-                    userPublicKey = burnerStatus.pubkey;
-                }
-            } catch (_) { /* fall back to main */ }
+            // BAT-1735: an unavailable burner pubkey on a burner route STOPS
+            // (pre-fix the main address became the taker of a burner-routed order).
+            const bp = await _burnerPubkeyOrStop();
+            if (bp.stop) return bp.stop;
+            userPublicKey = bp.pubkey;
         }
         if (!userPublicKey) {
             return { error: 'No source wallet available — connect a wallet or configure a burner.' };
@@ -1908,9 +1962,20 @@ const handlers = {
             if (routingHint.routingDecision !== 'burner'
                 && !_isCapAssetAddr_1057(inputToken.address)
                 && _isCapAssetAddr_1057(outputToken.address)) {
+                let convClassified = false;
                 try {
                     const bs = await androidBridgeCall('/burner/status', {}, 5000);
-                    if (bs && !bs.error && bs.configured && bs.pubkey) {
+                    // BAT-1735: the held token may live in the burner. With its spending
+                    // record stopped, the conversion stops with the repair step — the main
+                    // wallet does not hold the token.
+                    const convLs = classifyBurnerStatus(bs);
+                    convClassified = true;
+                    // G3: a stopped record OR a failed status read stops; only a confirmed
+                    // no-burner state (ledger ok, no key) continues as an ordinary main swap.
+                    if (convLs.blockReason) {
+                        return { error: convLs.blockReason, reason: ledgerMessage(convLs.blockReason, convLs.spendBlockedUntilMs) };
+                    }
+                    if (convLs.configured && bs.pubkey) {
                         // Codex v2 #6: fee-bearing / unparseable Token-2022 input → refuse
                         // (main can't hold the token either, so this is a hard stop).
                         const t2022 = require('../wallet/token2022-mint');
@@ -1930,8 +1995,13 @@ const handlers = {
                         log(`[Jupiter Ultra] BAT-1057 conversion candidate: ${inputToken.symbol}→${outputToken.symbol} via burner (input ${feeInfo.standard}, fee 0)`, 'INFO');
                     }
                 } catch (convErr) {
-                    log(`[Jupiter Ultra] conversion classification skipped: ${convErr.message}`, 'DEBUG');
-                    // fall through — treated as a normal (main) swap, unchanged
+                    // BAT-1735 (G3): an error here means we could not establish that no burner
+                    // holds the token, so the swap stops instead of becoming a main-wallet swap.
+                    log(`[Jupiter Ultra] conversion classification failed: ${convErr.message}`, 'WARN');
+                    if (!convClassified) {
+                        return { error: 'bridge_unreachable', reason: ledgerMessage('bridge_unreachable') };
+                    }
+                    return { error: `Couldn't check ${inputToken.symbol}'s token settings before converting it from the burner, so nothing was sent. Try again in a moment.` };
                 }
             }
             const isNativeSOL = inputToken.address === SOL_NATIVE_MINT;
@@ -2541,16 +2611,19 @@ const handlers = {
             // Burner-routed → burner pubkey (autonomous). Main-routed → MWA wallet.
             const { routeFor: _routeForTrigger } = require('../caps/preflight');
             const routingHint = await _routeForTrigger('jupiter_trigger_create', input);
+            // BAT-1735: a ledger stop ends the order before any Jupiter call;
+            // the V1 path's later force-main fallbacks can't be reached from it.
+            const v1LedgerStop = _ledgerStop(routingHint);
+            if (v1LedgerStop) return v1LedgerStop;
 
             // 2. Get wallet address — burner pubkey if routing=burner, MWA pubkey otherwise.
             let walletAddress;
             if (routingHint.routingDecision === 'burner') {
-                try {
-                    const burnerStatus = await androidBridgeCall('/burner/status', {}, 5000);
-                    if (burnerStatus && !burnerStatus.error && burnerStatus.configured && burnerStatus.pubkey) {
-                        walletAddress = burnerStatus.pubkey;
-                    }
-                } catch (_) { /* fall through to MWA */ }
+                // BAT-1735: an unavailable burner pubkey on a burner route STOPS
+                // (pre-fix the MWA address became the maker of a burner-routed order).
+                const bp = await _burnerPubkeyOrStop();
+                if (bp.stop) return bp.stop;
+                walletAddress = bp.pubkey;
             }
             if (!walletAddress) {
                 try {
@@ -2921,16 +2994,12 @@ const handlers = {
             // 2. Get wallet address — burner pubkey (creator was burner) or MWA pubkey.
             let walletAddress;
             if (creatorRole === 'burner') {
-                try {
-                    const burnerStatus = await androidBridgeCall('/burner/status', {}, 5000);
-                    if (burnerStatus && !burnerStatus.error && burnerStatus.configured && burnerStatus.pubkey) {
-                        walletAddress = burnerStatus.pubkey;
-                    }
-                } catch (_) { /* fall through to MWA path */ }
-                if (!walletAddress) {
-                    log('[Jupiter Trigger] burner-owned cancel but burner pubkey unavailable — falling back to MWA path', 'WARN');
-                    creatorRole = 'main';
-                }
+                // BAT-1735 (G3): a burner-owned order is cancelled by the burner or not at all. A failed
+                // status read or a stopped spending record stops here with its repair step; the main
+                // wallet is not the order's maker, so falling back to it never helped.
+                const bp = await _burnerPubkeyOrStop();
+                if (bp.stop) return bp.stop;
+                walletAddress = bp.pubkey;
             }
             if (!walletAddress) {
                 try {
@@ -3101,16 +3170,20 @@ const handlers = {
             // BAT-582 Phase 5: routing decision determines maker/payer.
             const { routeFor: _routeForDca } = require('../caps/preflight');
             const dcaRoutingHint = await _routeForDca('jupiter_dca_create', input);
+            // BAT-1735: DCA is always signed by the main wallet, but it is
+            // cap-checked by design — an unevaluable cap (ledger stop) fails
+            // closed here too, not only at the confirmation gate.
+            const dcaLedgerStop = _ledgerStop(dcaRoutingHint);
+            if (dcaLedgerStop) return dcaLedgerStop;
 
             // 2. Get wallet address — burner pubkey if routing=burner, MWA pubkey otherwise.
             let walletAddress;
             if (dcaRoutingHint.routingDecision === 'burner') {
-                try {
-                    const burnerStatus = await androidBridgeCall('/burner/status', {}, 5000);
-                    if (burnerStatus && !burnerStatus.error && burnerStatus.configured && burnerStatus.pubkey) {
-                        walletAddress = burnerStatus.pubkey;
-                    }
-                } catch (_) { /* fall through to MWA */ }
+                // BAT-1735 (G3): a burner route whose pubkey can't be read now STOPS; pre-fix it
+                // fell through to the main wallet's address.
+                const bp = await _burnerPubkeyOrStop();
+                if (bp.stop) return bp.stop;
+                walletAddress = bp.pubkey;
             }
             if (!walletAddress) {
                 try {
@@ -3437,16 +3510,12 @@ const handlers = {
             // 2. Get wallet address — burner pubkey if creator was burner.
             let walletAddress;
             if (creatorRole === 'burner') {
-                try {
-                    const burnerStatus = await androidBridgeCall('/burner/status', {}, 5000);
-                    if (burnerStatus && !burnerStatus.error && burnerStatus.configured && burnerStatus.pubkey) {
-                        walletAddress = burnerStatus.pubkey;
-                    }
-                } catch (_) { /* fall through to MWA path */ }
-                if (!walletAddress) {
-                    log('[Jupiter DCA] burner-owned cancel but burner pubkey unavailable — falling back to MWA path', 'WARN');
-                    creatorRole = 'main';
-                }
+                // BAT-1735 (G3): a burner-owned order is cancelled by the burner or not at all. A failed
+                // status read or a stopped spending record stops here with its repair step; the main
+                // wallet is not the order's maker, so falling back to it never helped.
+                const bp = await _burnerPubkeyOrStop();
+                if (bp.stop) return bp.stop;
+                walletAddress = bp.pubkey;
             }
             if (!walletAddress) {
                 try {

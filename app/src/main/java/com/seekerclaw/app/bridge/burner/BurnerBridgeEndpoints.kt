@@ -4,7 +4,6 @@ import android.content.Context
 import android.util.Log
 import com.seekerclaw.app.config.ConfigManager
 import com.seekerclaw.app.data.caps.CapEnforcer
-import com.seekerclaw.app.data.caps.ReservationLedger
 import com.seekerclaw.app.data.wallet.EncryptedPrefsKeyVault
 import com.seekerclaw.app.data.wallet.KeyVault
 import com.seekerclaw.app.data.wallet.SigningException
@@ -130,6 +129,17 @@ class BurnerBridgeEndpoints internal constructor(
         // invalid_key_format — caller should retry / check device storage,
         // not re-paste their key.
         const val STORAGE_FAILURE = "storage_failure"
+
+        // BAT-1735: the ledger transaction and the wallet lifecycle.
+        const val LEDGER_UNREADABLE = "ledger_unreadable"
+        const val LEDGER_UNAVAILABLE = "ledger_unavailable"
+        const val LEDGER_BUSY = "ledger_busy"
+        const val LIFECYCLE_INCOMPLETE = "lifecycle_incomplete"
+        const val RECORD_MISSING = "record_missing"
+        const val RECOVERY_HOLD = "recovery_hold"
+        const val RESERVATION_ALREADY_SIGNED = "reservation_already_signed"
+        const val WALLET_RESET = "wallet_reset"
+        const val CAP_WRITE_FAILED = "cap_write_failed"
     }
 
     /**
@@ -168,6 +178,9 @@ class BurnerBridgeEndpoints internal constructor(
         "activeRpc",
         // BAT-1409 P1-I: the cap fields a refused /config/burner-caps write would have raised.
         "fields",
+        // BAT-1735: ledger state, checked by Node BEFORE `configured`; and the recovery hold's end.
+        "ledger",
+        "spendBlockedUntilMs",
     )
 
     /**
@@ -237,20 +250,31 @@ class BurnerBridgeEndpoints internal constructor(
                 Log.w(TAG, "/burner/status getPubkey failed: ${e.message}")
                 null
             }
-            // BAT-1001 PR-B sweep nit: wrap capEnforcer.status() for
-            // parity with getPubkey above. If the caps store file is
-            // corrupt or unreadable, return null + body fields fall
-            // back to "0" — better than 500-ing the entire endpoint
-            // (which kills every chat turn that calls wallet_status).
-            val status = try {
-                capEnforcer.status()
-            } catch (e: Exception) {
-                Log.w(TAG, "/burner/status capEnforcer.status failed: ${e.message}")
-                null
-            }
+            // BAT-1735: status() never throws. A corrupt, missing-with-key, mid-lifecycle or
+            // unclassifiable ledger is reported in `ledger`, which Node checks BEFORE
+            // `configured` (`configured` is only "the key decrypts", and is false mid-wipe).
+            // Only `ok` and `retired` may route; anything else stops a burner spend without
+            // switching wallets (contract v2.2 §2, Codex G3).
+            val status = capEnforcer.status()
             val configured = pubkey != null
+            // A key file that is present (or can't be checked) but does not decrypt — e.g. a
+            // transient Keystore failure — is not the genuine no-burner state: reporting
+            // `ok` + `configured:false` would route the spend to the main wallet (G3).
+            val ledger = if (
+                !configured &&
+                status.ledger == CapEnforcer.LedgerStatus.OK &&
+                capEnforcer.keyFileStateNow() != com.seekerclaw.app.data.wallet.KeyFileState.ABSENT
+            ) {
+                CapEnforcer.LedgerStatus.UNAVAILABLE
+            } else {
+                status.ledger
+            }
             val body = LinkedHashMap<String, Any?>()
             body["configured"] = configured
+            body["ledger"] = ledger
+            if (status.ledger == CapEnforcer.LedgerStatus.RECOVERY_HOLD) {
+                body["spendBlockedUntilMs"] = status.spendBlockedUntilMs
+            }
             if (configured) body["pubkey"] = pubkey
             // BAT-1001 PR-B: atomic-string-or-omit live balance contract.
             // Pre-fix (BAT-582 R2) intentionally omitted balanceSol /
@@ -303,15 +327,13 @@ class BurnerBridgeEndpoints internal constructor(
                 }
                 // null → omit both (no else clause).
             }
-            // status may be null if capEnforcer.status() threw above.
-            // Fall back to "0" defaults so the endpoint still returns
-            // a valid shape rather than 500-ing for every consumer.
-            body["capPerTxSol"] = status?.capPerTxSol ?: "0"
-            body["capPerTxUsdc"] = status?.capPerTxUsdc ?: "0"
-            body["capDailySol"] = status?.capDailySol ?: "0"
-            body["capDailyUsdc"] = status?.capDailyUsdc ?: "0"
-            body["spentTodaySol"] = status?.spentTodaySol ?: "0"
-            body["spentTodayUsdc"] = status?.spentTodayUsdc ?: "0"
+            // A non-ok ledger reports "0" caps and spend; `ledger` says why.
+            body["capPerTxSol"] = status.capPerTxSol
+            body["capPerTxUsdc"] = status.capPerTxUsdc
+            body["capDailySol"] = status.capDailySol
+            body["capDailyUsdc"] = status.capDailyUsdc
+            body["spentTodaySol"] = status.spentTodaySol
+            body["spentTodayUsdc"] = status.spentTodayUsdc
             body["network"] = "mainnet"
             // BAT-1013 foundation patch (BAT-1000 follow-up): surface whether
             // Helius is the active RPC so the Node-side system prompt can tell
@@ -354,7 +376,7 @@ class BurnerBridgeEndpoints internal constructor(
                 is CapEnforcer.ReserveResult.Ok ->
                     EndpointResult(200, mapOf("reservationId" to r.reservationId))
                 is CapEnforcer.ReserveResult.Rejected ->
-                    errorResp(400, codeForRejection(r.reason), r.reason)
+                    errorResp(httpForReason(r.reason), codeForRejection(r.reason), r.reason)
             }
         }
     }
@@ -377,116 +399,121 @@ class BurnerBridgeEndpoints internal constructor(
      * is [handleSignTransaction] which trims params off a JSONObject;
      * pure-JVM tests can't easily build that, so they call this directly).
      *
-     * BAT-582 R2 (CRITICAL): verifies the reservation is real, fresh, and
-     * still pending BEFORE producing a signature. Previously the endpoint
-     * accepted any non-empty reservationId and signed unconditionally —
-     * completely bypassing the cap state machine (any caller could pass
-     * `reservationId: "x"` and get a signed tx for an arbitrary amount).
-     * The cap reservation IS the authorization to sign; signing without
-     * verifying it is a security gap.
+     * BAT-582 R2 (CRITICAL): no signature without a live reservation. BAT-1735 replaces the
+     * plain lookup (which a concurrent sweep could invalidate before signing) with the durable
+     * mark + handoff fences in [signTransactionInner].
      *
-     * Note: this method does NOT commit the reservation. Per contract,
-     * the caller (Node-side burner-signer) handles commit/release after
-     * broadcasting. The reservation stays pending; the periodic 60s
-     * sweep auto-releases it if the caller crashes between sign and commit.
+     * This method does NOT commit the reservation. The Node caller commits or releases after
+     * broadcasting.
      */
     @androidx.annotation.VisibleForTesting
     internal fun handleSignTransactionInternal(txB64: String, reservationId: String, allowPartiallySigned: Boolean = false): EndpointResult {
         if (txB64.isEmpty() || reservationId.isEmpty()) {
             return invalidInput("txBase64 and reservationId required")
         }
-
-        // BAT-582 R2: validate the reservation BEFORE base64-decoding the
-        // tx and BEFORE invoking the KeyVault. Two reasons:
-        //   1. fail fast — an invalid reservation means we'll reject
-        //      regardless of tx shape, so spending parse cycles is waste;
-        //   2. the security boundary is "no signature without a verified
-        //      reservation"; by ordering the lookup first we make that
-        //      property obvious in the code path.
-        val lookupErr = validateReservationOrError(reservationId)
-        if (lookupErr != null) return lookupErr
-
-        val txBytes = try {
+        // Decode before marking, so a malformed request never marks a reservation signed.
+        val txBytes: ByteArray = try {
             android.util.Base64.decode(txB64, android.util.Base64.NO_WRAP)
         } catch (_: Exception) {
-            return invalidInput("txBase64 is not valid base64")
-        }
+            null
+        } ?: return invalidInput("txBase64 is not valid base64")
 
         return signTransactionInner(reservationId, txBytes, allowPartiallySigned)
     }
 
     /**
-     * BAT-582 R2: signing-only inner step, isolated for unit testability.
-     * The pure-JVM unit test environment stubs `android.util.Base64`
-     * (returnDefaultValues=true → returns null), so a happy-path test
-     * that goes through [handleSignTransactionInternal] cannot reach
-     * KeyVault.signTransaction. This entry skips the Base64 decode by
-     * accepting raw bytes — tests pass a fixed buffer to verify the
-     * gated KeyVault invocation actually fires.
+     * BAT-1735 — the signing step, behind two fences (contract v2/v2.1 §B, v2.2 §1, Codex G2):
      *
-     * Production callers route through [handleSignTransactionInternal]
-     * which performs the decode + the validation gate. Direct callers
-     * to this method MUST have already validated the reservation.
+     * 1. **Mark** ([CapEnforcer.markSigned]): one verified ledger write that requires a live,
+     *    unsigned reservation of the current generation in an `active` wallet, and records it
+     *    as signed BEFORE any key is loaded. Anything but `Marked` returns no bytes.
+     * 2. **Sign** ([KeyVault.signTransaction], no lock held). If it throws, the mark is taken
+     *    back ([CapEnforcer.unmark]): Kotlin knows it produced no bytes.
+     * 3. **Handoff** ([CapEnforcer.handoff]): under the ledger lock, the wallet must still be
+     *    `active` under the SAME generation and the reservation still pending, signed and
+     *    unexpired. Otherwise the signed bytes are zeroed and not returned; the signed hold is
+     *    kept. A pass is the authorization point: a later Wipe cannot retract these bytes, and a
+     *    sign paused before the check returns nothing once the generation changed.
+     *
+     * Exposed for unit tests (pure-JVM tests can't run android.util.Base64).
      */
     @androidx.annotation.VisibleForTesting
-    internal fun signTransactionInner(@Suppress("UNUSED_PARAMETER") reservationId: String, txBytes: ByteArray, allowPartiallySigned: Boolean = false): EndpointResult {
+    internal fun signTransactionInner(reservationId: String, txBytes: ByteArray, allowPartiallySigned: Boolean = false): EndpointResult {
         return runBlocking {
-            try {
-                val signed = keyVault.signTransaction(BURNER_ID, txBytes, allowPartiallySigned)
-                val signedB64 = android.util.Base64.encodeToString(signed, android.util.Base64.NO_WRAP)
-                EndpointResult(200, mapOf("signedTxBase64" to signedB64))
+            val generation = when (val m = capEnforcer.markSigned(reservationId)) {
+                is CapEnforcer.MarkResult.Marked -> m.generation
+                CapEnforcer.MarkResult.NotFound ->
+                    return@runBlocking errorResp(400, ErrorCodes.RESERVATION_NOT_FOUND, "reservation not found")
+                CapEnforcer.MarkResult.NotPending ->
+                    return@runBlocking errorResp(400, ErrorCodes.RESERVATION_NOT_PENDING, "reservation already committed or released")
+                CapEnforcer.MarkResult.Expired ->
+                    return@runBlocking errorResp(400, ErrorCodes.RESERVATION_EXPIRED, "reservation expired")
+                CapEnforcer.MarkResult.AlreadySigned ->
+                    return@runBlocking errorResp(400, ErrorCodes.RESERVATION_ALREADY_SIGNED, "reservation already signed one transaction")
+                CapEnforcer.MarkResult.WalletReset ->
+                    return@runBlocking errorResp(500, ErrorCodes.WALLET_RESET, "burner wallet was wiped or replaced")
+                is CapEnforcer.MarkResult.Failed ->
+                    return@runBlocking errorResp(500, codeForRejection(m.code), "ledger not available for signing")
+            }
+
+            beforeSignForTest?.invoke(reservationId)
+            val signed = try {
+                keyVault.signTransaction(BURNER_ID, txBytes, allowPartiallySigned)
             } catch (e: SigningException) {
-                errorResp(400, e.code, e.message ?: e.code)
+                unmarkAfterFailedSign(reservationId)
+                return@runBlocking errorResp(400, e.code, e.message ?: e.code)
             } catch (e: Exception) {
-                Log.w(TAG, "/burner/sign-transaction failed: ${e.message}")
-                errorResp(500, ErrorCodes.SIGN_FAILED, "sign failed")
+                Log.w(TAG, "/burner/sign-transaction failed: ${e.javaClass.simpleName}")
+                unmarkAfterFailedSign(reservationId)
+                return@runBlocking errorResp(500, ErrorCodes.SIGN_FAILED, "sign failed")
+            }
+            beforeHandoffForTest?.invoke(reservationId)
+
+            when (val h = capEnforcer.handoff(reservationId, generation)) {
+                CapEnforcer.HandoffResult.Ok -> {
+                    val signedB64 = android.util.Base64.encodeToString(signed, android.util.Base64.NO_WRAP)
+                    EndpointResult(200, mapOf("signedTxBase64" to signedB64))
+                }
+                CapEnforcer.HandoffResult.WalletReset -> {
+                    java.util.Arrays.fill(signed, 0.toByte())
+                    errorResp(500, ErrorCodes.WALLET_RESET, "burner wallet was wiped or replaced")
+                }
+                CapEnforcer.HandoffResult.Expired -> {
+                    java.util.Arrays.fill(signed, 0.toByte())
+                    errorResp(400, ErrorCodes.RESERVATION_EXPIRED, "reservation expired")
+                }
+                is CapEnforcer.HandoffResult.Failed -> {
+                    java.util.Arrays.fill(signed, 0.toByte())
+                    errorResp(500, codeForRejection(h.code), "ledger not available for handoff")
+                }
             }
         }
     }
 
+    private suspend fun unmarkAfterFailedSign(reservationId: String) {
+        if (!capEnforcer.unmark(reservationId)) {
+            // The hold stays marked signed: a safe over-count, never an under-count.
+            Log.w(TAG, "/burner/sign-transaction: unmark after a failed sign not confirmed")
+        }
+    }
+
     /**
-     * BAT-582 R2: end-to-end test entry point for the happy path. Combines
-     * the validation gate with [signTransactionInner], skipping the Base64
-     * decode that's stubbed in pure-JVM unit tests. Production callers go
-     * through [handleSignTransactionInternal]; this exists ONLY so that
-     * BurnerBridgeEndpointsTest can prove "validation passed → KeyVault
-     * was actually invoked" — a property we cannot verify through the
-     * Base64 path under returnDefaultValues=true.
+     * BAT-582 R2: end-to-end test entry point for the happy path, skipping the Base64 decode
+     * that's stubbed in pure-JVM unit tests. Production callers go through
+     * [handleSignTransactionInternal].
      */
     @androidx.annotation.VisibleForTesting
     internal fun handleSignTransactionDecoded(reservationId: String, txBytes: ByteArray): EndpointResult {
         if (reservationId.isEmpty()) return invalidInput("reservationId required")
-        val lookupErr = validateReservationOrError(reservationId)
-        if (lookupErr != null) return lookupErr
         return signTransactionInner(reservationId, txBytes)
     }
 
-    /**
-     * BAT-582 R2: shared reservation validation for endpoints that mutate
-     * or rely on the cap state machine (sign-transaction, commit). Returns
-     * an error EndpointResult if the reservation is not safe to act on,
-     * or null when the reservation is pending+fresh.
-     *
-     *  - NotFound    → 400 reservation_not_found  (id never seen / aged out)
-     *  - Expired     → 400 reservation_expired    (caller waited past TTL)
-     *  - NotPending  → 400 reservation_not_pending (already committed/released)
-     *  - Pending     → null                       (caller may proceed)
-     *
-     * Stable error codes feed into the agent-side Diagnostics flow; see
-     * DIAGNOSTICS.md → "burner: reservation expired" / "burner: reservation
-     * not found" / "burner: reservation not pending" sections.
-     */
-    private fun validateReservationOrError(reservationId: String): EndpointResult? {
-        return when (capEnforcer.lookupReservation(reservationId)) {
-            is CapEnforcer.LookupResult.NotFound ->
-                errorResp(400, ErrorCodes.RESERVATION_NOT_FOUND, "reservation not found")
-            is CapEnforcer.LookupResult.Expired ->
-                errorResp(400, ErrorCodes.RESERVATION_EXPIRED, "reservation expired")
-            is CapEnforcer.LookupResult.NotPending ->
-                errorResp(400, ErrorCodes.RESERVATION_NOT_PENDING, "reservation already committed or released")
-            is CapEnforcer.LookupResult.Pending -> null
-        }
-    }
+    /** Test seams (Codex G2 pins): run after the mark, and after the KeyVault returned. */
+    @Volatile
+    internal var beforeSignForTest: ((String) -> Unit)? = null
+
+    @Volatile
+    internal var beforeHandoffForTest: ((String) -> Unit)? = null
 
     /**
      * Atomic reserve+sign+broadcast+commit (or release) for paths that
@@ -494,13 +521,12 @@ class BurnerBridgeEndpoints internal constructor(
      *
      * **TODO when wiring this in (BAT-582 follow-up / Phase 6):** before
      * producing a signature for the optional caller-supplied
-     * `reservationId`, route through [validateReservationOrError] (the
-     * same gate that BAT-582 R2 added to /burner/sign-transaction) — a
-     * caller-supplied id MUST exist + be unexpired + still be pending or
-     * the cap state machine is bypassed. If the caller does NOT supply
-     * a reservationId, this endpoint reserves atomically itself (mutex
-     * already serialized inside [CapEnforcer.reserve]) and skips the
-     * external lookup. Either way: never sign without a verified
+     * `reservationId`, sign through [signTransactionInner] (the BAT-1735
+     * mark + handoff fences) — a caller-supplied id MUST be live, unsigned
+     * and of the current wallet generation or the cap state machine is
+     * bypassed. If the caller does NOT supply a reservationId, this
+     * endpoint reserves itself ([CapEnforcer.reserve], one ledger
+     * transaction) first. Either way: never sign without a marked
      * reservation in hand.
      */
     private fun handleSignAndSend(params: JSONObject): EndpointResult {
@@ -538,38 +564,29 @@ class BurnerBridgeEndpoints internal constructor(
         if (reservationId.isEmpty()) {
             return invalidInput("reservationId required")
         }
-        // BAT-582 R2 same-class sweep: validate the reservation before
-        // committing. Three outcomes:
-        //   - Pending → commit and return ok=true.
-        //   - NotPending (already committed/released) → idempotent ok=true
-        //     (per contract: a second commit is a no-op; the underlying
-        //     ledger.commit treats it that way too).
-        //   - NotFound → reject with reservation_not_found. A commit for
-        //     an id that was never reserved is a state-machine bug; we
-        //     refuse rather than silently no-op so the caller sees the
-        //     mistake.
-        //   - Expired → release-and-error. The reservation aged out;
-        //     committing it would let the caller bypass the TTL gate.
-        //     Return reservation_expired (the periodic sweep will GC it).
-        return runBlocking {
-            when (capEnforcer.lookupReservation(reservationId)) {
-                is CapEnforcer.LookupResult.NotFound ->
-                    errorResp(400, ErrorCodes.RESERVATION_NOT_FOUND, "reservation not found")
-                is CapEnforcer.LookupResult.Expired ->
-                    errorResp(400, ErrorCodes.RESERVATION_EXPIRED, "reservation expired")
-                is CapEnforcer.LookupResult.NotPending -> {
-                    // Idempotent: already committed/released. Existing
-                    // double-commit test in CapEnforcerTest depends on this
-                    // returning ok rather than erroring — second commit
-                    // must not double-count nor surface a spurious failure
-                    // to the caller after a retry.
-                    EndpointResult(200, mapOf("ok" to true))
-                }
-                is CapEnforcer.LookupResult.Pending -> {
-                    capEnforcer.commit(reservationId, signature)
-                    EndpointResult(200, mapOf("ok" to true))
-                }
-            }
+        return handleCommitInternal(reservationId, signature)
+    }
+
+    /**
+     * `/burner/commit` core (exposed for tests). One ledger transaction decides and applies:
+     *   - pending, unexpired → counted, 200 ok
+     *   - already committed/released in this process → idempotent 200 ok, nothing written
+     *   - never seen → 400 reservation_not_found
+     *   - expired → 400 reservation_expired (BAT-1735 Part 2 counts it instead)
+     *   - lock not acquired / unreadable ledger / write not confirmed → 500 with the typed code;
+     *     the hold stays pending and still counts.
+     */
+    @androidx.annotation.VisibleForTesting
+    internal fun handleCommitInternal(reservationId: String, signature: String? = null): EndpointResult = runBlocking {
+        when (val r = capEnforcer.commit(reservationId, signature)) {
+            CapEnforcer.CommitResult.Committed, CapEnforcer.CommitResult.AlreadyDisposed ->
+                EndpointResult(200, mapOf("ok" to true))
+            CapEnforcer.CommitResult.NotFound ->
+                errorResp(400, ErrorCodes.RESERVATION_NOT_FOUND, "reservation not found")
+            CapEnforcer.CommitResult.Expired ->
+                errorResp(400, ErrorCodes.RESERVATION_EXPIRED, "reservation expired")
+            is CapEnforcer.CommitResult.Failed ->
+                errorResp(500, codeForRejection(r.code), "commit not confirmed")
         }
     }
 
@@ -579,18 +596,20 @@ class BurnerBridgeEndpoints internal constructor(
         if (reservationId.isEmpty()) {
             return invalidInput("reservationId required")
         }
-        // BAT-582 R2 same-class sweep: release MUST stay idempotent (per
-        // spec). The simplest robust validation is a UUID-shape check on
-        // the input — anything else is unsafe to log or hash for the
-        // disposed ring. Beyond that, release is intentionally permissive:
-        // a "release nothing" call should return ok=true, since the
-        // caller's intent ("forget this reservation") is already satisfied.
-        // CapEnforcer.release tolerates unknown ids without error and
-        // records the id in the disposed ring so a later commit/sign
-        // sees NotPending instead of NotFound.
-        return runBlocking {
-            capEnforcer.release(reservationId, reason)
-            EndpointResult(200, mapOf("ok" to true))
+        return handleReleaseInternal(reservationId, reason)
+    }
+
+    /**
+     * `/burner/release` core (exposed for tests). Idempotent: an id with nothing pending is ok.
+     * A failure to confirm the write is a typed 500; the hold stays pending (and counts).
+     */
+    @androidx.annotation.VisibleForTesting
+    internal fun handleReleaseInternal(reservationId: String, reason: String = "released"): EndpointResult = runBlocking {
+        when (val r = capEnforcer.release(reservationId, reason)) {
+            CapEnforcer.ReleaseResult.Released, CapEnforcer.ReleaseResult.Gone ->
+                EndpointResult(200, mapOf("ok" to true))
+            is CapEnforcer.ReleaseResult.Failed ->
+                errorResp(500, codeForRejection(r.code), "release not confirmed")
         }
     }
 
@@ -625,9 +644,11 @@ class BurnerBridgeEndpoints internal constructor(
         }
         return runBlocking {
             when (val r = capEnforcer.setCapsNoRaise(capPerTxSol, capPerTxUsdc, capDailySol, capDailyUsdc)) {
-                null -> errorResp(400, ErrorCodes.INVALID_INPUT, "cap value invalid")
-                ReservationLedger.NoRaiseResult.Applied -> EndpointResult(200, mapOf("ok" to true))
-                is ReservationLedger.NoRaiseResult.Raised -> EndpointResult(
+                CapEnforcer.CapsResult.Invalid -> errorResp(400, ErrorCodes.INVALID_INPUT, "cap value invalid")
+                CapEnforcer.CapsResult.Saved -> EndpointResult(200, mapOf("ok" to true))
+                is CapEnforcer.CapsResult.Refused ->
+                    errorResp(httpForReason(r.reason), codeForRejection(r.reason), r.reason)
+                is CapEnforcer.CapsResult.Raised -> EndpointResult(
                     409,
                     mapOf(
                         "error" to ErrorCodes.CAP_RAISE_SETTINGS_ONLY,
@@ -635,7 +656,11 @@ class BurnerBridgeEndpoints internal constructor(
                         "fields" to r.fields,
                     ),
                 )
-                ReservationLedger.NoRaiseResult.Failed -> errorResp(500, "cap_write_failed", "Failed to persist caps")
+                is CapEnforcer.CapsResult.Failed -> errorResp(
+                    500,
+                    if (r.code == CapEnforcer.Reasons.STORAGE_FAILURE) ErrorCodes.CAP_WRITE_FAILED else ErrorCodes.LEDGER_BUSY,
+                    "Failed to persist caps",
+                )
             }
         }
     }
@@ -699,10 +724,26 @@ class BurnerBridgeEndpoints internal constructor(
         EndpointResult(http, mapOf("error" to code, "reason" to reason))
 
     private fun codeForRejection(reason: String): String = when (reason) {
-        "burner_not_configured" -> ErrorCodes.BURNER_NOT_CONFIGURED
-        "over_per_tx_cap" -> ErrorCodes.OVER_PER_TX_CAP
-        "over_daily_cap" -> ErrorCodes.OVER_DAILY_CAP
+        CapEnforcer.Reasons.BURNER_NOT_CONFIGURED -> ErrorCodes.BURNER_NOT_CONFIGURED
+        CapEnforcer.Reasons.OVER_PER_TX_CAP -> ErrorCodes.OVER_PER_TX_CAP
+        CapEnforcer.Reasons.OVER_DAILY_CAP -> ErrorCodes.OVER_DAILY_CAP
+        CapEnforcer.Reasons.LEDGER_UNREADABLE -> ErrorCodes.LEDGER_UNREADABLE
+        CapEnforcer.Reasons.LEDGER_UNAVAILABLE -> ErrorCodes.LEDGER_UNAVAILABLE
+        CapEnforcer.Reasons.LIFECYCLE_INCOMPLETE -> ErrorCodes.LIFECYCLE_INCOMPLETE
+        CapEnforcer.Reasons.RECORD_MISSING -> ErrorCodes.RECORD_MISSING
+        CapEnforcer.Reasons.RECOVERY_HOLD -> ErrorCodes.RECOVERY_HOLD
+        // A process-local fault (main thread) is reported as busy: the caller retries.
+        CapEnforcer.Reasons.LEDGER_BUSY, CapEnforcer.Reasons.MAIN_THREAD -> ErrorCodes.LEDGER_BUSY
+        CapEnforcer.Reasons.STORAGE_FAILURE -> ErrorCodes.STORAGE_FAILURE
         else -> ErrorCodes.INVALID_INPUT
+    }
+
+    /** BAT-1735: transient or storage faults are 500; a refusal by state or by caps is 400. */
+    private fun httpForReason(reason: String): Int = when (reason) {
+        CapEnforcer.Reasons.LEDGER_BUSY,
+        CapEnforcer.Reasons.MAIN_THREAD,
+        CapEnforcer.Reasons.STORAGE_FAILURE -> 500
+        else -> 400
     }
 
     /**

@@ -1,56 +1,78 @@
 package com.seekerclaw.app.data.caps
 
 import android.content.Context
+import com.seekerclaw.app.data.caps.BurnerCapsState.Lifecycle
+import com.seekerclaw.app.data.caps.ReservationLedger.Change
+import com.seekerclaw.app.data.caps.ReservationLedger.Read
+import com.seekerclaw.app.data.caps.ReservationLedger.Step
+import com.seekerclaw.app.data.caps.ReservationLedger.TxResult
+import com.seekerclaw.app.data.wallet.EncryptedPrefsKeyVault
+import com.seekerclaw.app.data.wallet.KeyFileState
 import com.seekerclaw.app.util.CrossProcessStore
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.math.BigInteger
 import java.util.UUID
 
 /**
- * CapEnforcer — Android-side, single canonical writer for burner spending
- * caps and reservations (BAT-582).
+ * CapEnforcer — the burner cap state machine (BAT-582), over the cross-process ledger
+ * transaction (BAT-1735).
  *
- * **Architecture (per contract v1.4):**
- *   - Android is the SOLE writer to cap state in CrossProcessStore.
- *   - Node has a read-only preflight (`caps/preflight.js`); it never reserves.
+ * **Architecture:**
+ *   - Every ledger write, in either process, is one [ReservationLedger.transaction]: the
+ *     cross-process lock, a validated read, the transition, a verified write. There is no other
+ *     writer. Node only reads (`/burner/status`).
  *   - All bridge endpoints `/burner/reserve`, `/burner/sign-*`, `/burner/commit`,
- *     `/burner/release` go through this class.
- *   - reserve() is mutex-guarded; commit/release are idempotent.
+ *     `/burner/release` and the `:node` sweep go through this class; so do Settings saves.
  *
  * **State machine:**
- *   1. reserve(name, atomicAmount, ttlMs) → reservationId  (mutex-guarded check+add)
- *   2. caller signs + broadcasts
- *   3a. on success → commit(reservationId, signature?)
- *   3b. on error/timeout → release(reservationId, reason)
- *   4. periodic sweep auto-releases reservations older than ttlMs
+ *   1. reserve(name, atomicAmount, ttlMs) → reservationId (cap check + append, one transaction)
+ *   2. markSigned(id) durably records the reservation as signed BEFORE the KeyVault signs;
+ *      handoff(id, generation) re-checks the wallet lifecycle before the bytes leave Kotlin
+ *   3a. on success → commit(reservationId)
+ *   3b. on error/timeout → release(reservationId)
+ *   4. the periodic sweep removes reservations past their TTL (Part 1: dropped, as before;
+ *      BAT-1735 Part 2 counts the signed ones)
+ *
+ * Every failure is typed (`ledger_busy`, `ledger_unreadable`, `storage_failure`, …): nothing is
+ * reported as done unless the write is confirmed.
  *
  * Cap math is BigInteger (atomic units: lamports / USDC microunits).
- * No Float/Double anywhere in this module.
  *
- * **Singleton scope.** The mutex must guard reservations across every
- * caller in the host process. Use [CapEnforcer.get(context)] to obtain
- * the canonical instance — never construct directly outside tests.
+ * **Singleton scope.** One instance per process owns the ledger lock. Use [CapEnforcer.get].
  */
 class CapEnforcer internal constructor(
     private val ledger: ReservationLedger,
     private val clock: () -> Long = { System.currentTimeMillis() },
+    /** Whether the burner key file exists (lstat only, no decrypt). Default: no key. */
+    private val keyFileState: () -> KeyFileState = { KeyFileState.ABSENT },
 ) {
 
-    /**
-     * Mutex around the entire reserve() read-modify-write — the cap-math
-     * check and the ledger.add must be atomic w.r.t. each other so two
-     * concurrent reservations cannot both pass the under-cap check and
-     * land. commit/release/sweep do NOT take this mutex; they go straight
-     * to the ledger which serializes its own writes via CrossProcessStore.
-     *
-     * NOTE: must NOT be held across the actual signing call — holding a
-     * single device-wide mutex through an Ed25519 sign would serialize
-     * all signing work. CapEnforcer.reserve returns once the reservation
-     * lands; the signer then runs unblocked, and commit/release happen
-     * after.
-     */
-    private val mutex = Mutex()
+    /** Stable reason codes (mirrored in DIAGNOSTICS.md and the bridge error vocabulary). */
+    object Reasons {
+        const val BURNER_NOT_CONFIGURED = "burner_not_configured"
+        const val OVER_PER_TX_CAP = "over_per_tx_cap"
+        const val OVER_DAILY_CAP = "over_daily_cap"
+        const val INVALID_AMOUNT = "invalid_amount"
+        const val LEDGER_UNREADABLE = "ledger_unreadable"
+        const val LEDGER_UNAVAILABLE = "ledger_unavailable"
+        const val LIFECYCLE_INCOMPLETE = "lifecycle_incomplete"
+        const val RECORD_MISSING = "record_missing"
+        const val RECOVERY_HOLD = "recovery_hold"
+        const val RETIRED = "retired"
+        const val LEDGER_BUSY = "ledger_busy"
+        const val STORAGE_FAILURE = "storage_failure"
+        const val MAIN_THREAD = "ledger_main_thread"
+    }
+
+    /** `/burner/status` `ledger` values (BAT-1735 §2). Only [OK] and [RETIRED] allow routing. */
+    object LedgerStatus {
+        const val OK = "ok"
+        const val UNREADABLE = "unreadable"
+        const val LIFECYCLE_INCOMPLETE = "lifecycle_incomplete"
+        const val RECORD_MISSING = "record_missing"
+        const val RECOVERY_HOLD = "recovery_hold"
+        const val RETIRED = "retired"
+        const val UNAVAILABLE = "unavailable"
+    }
 
     sealed class ReserveResult {
         data class Ok(val reservationId: String) : ReserveResult()
@@ -58,23 +80,8 @@ class CapEnforcer internal constructor(
     }
 
     /**
-     * Result of [lookupReservation] used by `/burner/sign-transaction` and
-     * `/burner/commit` to validate the cap state machine BEFORE producing
-     * a signature or counting a spend.
-     *
-     * - [NotFound] — reservation id was never seen, or has aged out of
-     *   the disposed-id ring (treated identically by callers).
-     * - [Expired] — reservation exists in `pending` but its `expiresAtMs`
-     *   has passed; sweep will release it shortly.
-     * - [NotPending] — reservation was previously committed or released;
-     *   re-using the id is a state-machine violation, not a missing-id
-     *   bug. Distinct from NotFound so callers can surface a different
-     *   error code (and so logs distinguish "rotten id" from "wrong id").
-     * - [Pending] — reservation is live and signable.
-     *
-     * BAT-582 R2: gates the sign-transaction endpoint, which previously
-     * accepted any non-empty reservationId and produced a signature
-     * unconditionally — bypassing the cap state machine entirely.
+     * Read-only classification of a reservation (no lock). The signing and commit paths decide
+     * inside a transaction instead; this stays for diagnostics and tests.
      */
     sealed class LookupResult {
         object NotFound : LookupResult()
@@ -83,29 +90,84 @@ class CapEnforcer internal constructor(
         data class Pending(val name: String, val atomicAmount: BigInteger) : LookupResult()
     }
 
+    sealed class MarkResult {
+        /** Durably marked signed under [generation]; the caller may sign. */
+        data class Marked(val generation: String) : MarkResult()
+        object NotFound : MarkResult()
+        object NotPending : MarkResult()
+        object Expired : MarkResult()
+
+        /** Already signed once (or a v2.4.0 hold): one reservation signs one transaction. */
+        object AlreadySigned : MarkResult()
+
+        /** The wallet was wiped, replaced, or is mid-lifecycle: this reservation can't sign. */
+        object WalletReset : MarkResult()
+
+        /** [code] is `ledger_busy`, `ledger_unreadable` or `storage_failure`. No bytes. */
+        data class Failed(val code: String) : MarkResult()
+    }
+
+    sealed class HandoffResult {
+        object Ok : HandoffResult()
+        object WalletReset : HandoffResult()
+        object Expired : HandoffResult()
+        data class Failed(val code: String) : HandoffResult()
+    }
+
+    sealed class CommitResult {
+        object Committed : CommitResult()
+
+        /** Already committed or released in this process: idempotent ok, nothing written. */
+        object AlreadyDisposed : CommitResult()
+        object NotFound : CommitResult()
+        object Expired : CommitResult()
+        data class Failed(val code: String) : CommitResult()
+    }
+
+    sealed class ReleaseResult {
+        object Released : ReleaseResult()
+
+        /** Nothing pending under that id (already gone, or never existed): idempotent ok. */
+        object Gone : ReleaseResult()
+        data class Failed(val code: String) : ReleaseResult()
+    }
+
+    sealed class SweepResult {
+        data class Swept(val removed: Int) : SweepResult()
+
+        /** Nothing to do: no ledger, or a lifecycle state in which the sweep stays out. */
+        data class Skipped(val why: String) : SweepResult()
+        data class Failed(val code: String) : SweepResult()
+    }
+
+    sealed class CapsResult {
+        object Saved : CapsResult()
+
+        /** A value did not parse as a non-negative integer. Nothing written. */
+        object Invalid : CapsResult()
+
+        /** Refused by the ledger state; [reason] is a [Reasons] code. Nothing written. */
+        data class Refused(val reason: String) : CapsResult()
+
+        /** BAT-1409 P1-I: a bridge write that would raise these caps. Nothing written. */
+        data class Raised(val fields: List<String>) : CapsResult()
+
+        /** [code] is `ledger_busy` or `storage_failure`. */
+        data class Failed(val code: String) : CapsResult()
+    }
+
+    // ------------------------------------------------------------------ disposed-id ring
+
     /**
-     * In-memory ring of recently-disposed reservation ids (committed or
-     * released). Lets [lookupReservation] return [LookupResult.NotPending]
-     * instead of [LookupResult.NotFound] for ids that have already been
-     * through the state machine. Bounded: capped at [DISPOSED_RING_MAX]
-     * so a long-running process can't grow it without bound. Eviction is
-     * FIFO by insertion order — a caller that re-uses a very old id will
-     * see NotFound rather than NotPending, which is fine: NotFound is the
-     * conservative answer (caller cannot proceed in either case).
-     *
-     * Synchronized on `this` ring instance — the operations are O(1) so
-     * a process-wide lock is cheap. Not persisted across process restarts:
-     * after a restart, callers see NotFound for any id that had been
-     * disposed, which matches the contract (the id was never going to
-     * sign anyway).
+     * In-memory ring of reservation ids this process disposed of (committed, released or swept)
+     * with a CONFIRMED write. Lets lookups answer "already disposed" instead of "not found".
+     * Bounded FIFO, [DISPOSED_RING_MAX]. Not persisted: after a restart an old id is NotFound,
+     * which is conservative (nobody can proceed on it either way).
      */
     private val disposedIds: java.util.LinkedHashSet<String> = java.util.LinkedHashSet()
 
     private fun rememberDisposed(reservationId: String) {
         synchronized(disposedIds) {
-            // LinkedHashSet preserves insertion order — re-adding moves
-            // to end. We don't want that: oldest-first eviction is the
-            // intended behavior, so remove-then-add (a no-op if absent).
             disposedIds.remove(reservationId)
             disposedIds.add(reservationId)
             while (disposedIds.size > DISPOSED_RING_MAX) {
@@ -118,231 +180,367 @@ class CapEnforcer internal constructor(
         }
     }
 
-    private fun wasDisposed(reservationId: String): Boolean {
-        synchronized(disposedIds) {
-            return disposedIds.contains(reservationId)
+    private fun wasDisposed(reservationId: String): Boolean =
+        synchronized(disposedIds) { disposedIds.contains(reservationId) }
+
+    private fun <R> failCode(r: TxResult<R>): String = when (r) {
+        is TxResult.NotAcquired -> Reasons.LEDGER_BUSY
+        TxResult.MainThread -> Reasons.MAIN_THREAD
+        else -> Reasons.STORAGE_FAILURE
+    }
+
+    /** Why a ledger read that is not an active record refuses a spend. */
+    private fun refusalFor(read: Read): String? = when (read) {
+        is Read.Unreadable -> Reasons.LEDGER_UNREADABLE
+        Read.Absent -> when (keyFileState()) {
+            KeyFileState.ABSENT -> Reasons.BURNER_NOT_CONFIGURED
+            KeyFileState.PRESENT -> Reasons.RECORD_MISSING
+            KeyFileState.UNKNOWN -> Reasons.LEDGER_UNAVAILABLE
+        }
+        is Read.Present -> when (read.state.lifecycle) {
+            null, Lifecycle.ACTIVE -> null
+            Lifecycle.RETIRED -> Reasons.BURNER_NOT_CONFIGURED
+            else -> Reasons.LIFECYCLE_INCOMPLETE
         }
     }
 
+    // ------------------------------------------------------------------ reserve
+
     /**
-     * Atomic check+reserve. Mutex-guarded so batched tool calls cannot
-     * race past the cap. Default TTL is 60s.
+     * Atomic check+reserve in one ledger transaction, so two reservations (in either process)
+     * cannot both pass the under-cap check. Default TTL is 60 s.
      *
-     * Cap config is read live from CrossProcessStore at call time —
-     * Settings UI / chat-side `/config/burner-caps` writes take effect
-     * immediately for the next reserve.
-     *
-     * Stable rejection reasons (mirrored in DIAGNOSTICS.md):
-     *   - "burner_not_configured"
-     *   - "over_per_tx_cap"
-     *   - "over_daily_cap"
+     * Stable rejection reasons (mirrored in DIAGNOSTICS.md): the [Reasons] codes.
      */
     suspend fun reserve(
         name: String,
         atomicAmount: BigInteger,
         ttlMs: Long = 60_000L,
-    ): ReserveResult = mutex.withLock {
-        // BAT-582 Phase 5: zero-amount reservations are valid for cancel
-        // flows (Jupiter trigger/DCA cancel). Cancels are ownership-gated,
-        // not principal-gated, so they don't consume cap state — but they
-        // DO need to verify the burner is configured (the cancel has to
-        // route to a real burner signer). We short-circuit the cap math
-        // and produce a reservationId that commit/release can dispose of.
-        // Negative amounts are still rejected.
-        if (atomicAmount < BigInteger.ZERO) {
-            return@withLock ReserveResult.Rejected("invalid_amount")
+    ): ReserveResult {
+        // Zero-amount reservations are valid for cancel flows (Jupiter trigger/DCA cancel): they
+        // are ownership-gated, not principal-gated, so they skip the cap math but still need a
+        // configured burner. Negative amounts are rejected.
+        if (atomicAmount < BigInteger.ZERO) return ReserveResult.Rejected(Reasons.INVALID_AMOUNT)
+        val tx = ledger.transaction(clock) { read, now ->
+            refusalFor(read)?.let { return@transaction Step(Change.None, ReserveResult.Rejected(it)) }
+            val state = ledger.adopt((read as Read.Present).state)
+            reserveStep(state, name, atomicAmount, ttlMs, now)
         }
+        return when (tx) {
+            is TxResult.Done -> tx.value
+            else -> ReserveResult.Rejected(failCode(tx))
+        }
+    }
 
-        val now = clock()
-        val state = ledger.snapshot()
-
-        // Pull the cap value for this name. "0" / unset means burner is
-        // not configured for this asset.
+    private fun reserveStep(
+        state: BurnerCapsState,
+        name: String,
+        atomicAmount: BigInteger,
+        ttlMs: Long,
+        now: Long,
+    ): Step<ReserveResult> {
+        fun reject(reason: String) = Step<ReserveResult>(Change.None, ReserveResult.Rejected(reason))
+        // "0" (unset) means the burner can't spend this asset.
         val perTxCap = perTxCapFor(state, name)
-        val dailyCap = dailyCapFor(state, name)
-
-        if (perTxCap == null || perTxCap == BigInteger.ZERO) {
-            // No per-tx cap configured for this asset → burner can't
-            // spend it. Surface as "burner_not_configured" rather than
-            // "over_per_tx_cap" so the agent gets the right diagnostic.
-            return@withLock ReserveResult.Rejected("burner_not_configured")
-        }
-
-        // Skip per-tx and daily window math for zero-amount cancels —
-        // there's nothing to charge against the cap. We still ran the
-        // perTxCap=null check above so cancels don't slip through on
-        // unconfigured burners.
-        if (atomicAmount > BigInteger.ZERO) {
-            if (atomicAmount > perTxCap) {
-                return@withLock ReserveResult.Rejected("over_per_tx_cap")
-            }
-
-            // Daily cap check: spent_in_window + atomicAmount must be ≤ dailyCap.
-            // dailyCap == 0 means "no daily cap configured" → also treat as
-            // burner_not_configured for the asset (per-tx cap alone isn't
-            // a meaningful spend bound).
-            if (dailyCap == null || dailyCap == BigInteger.ZERO) {
-                return@withLock ReserveResult.Rejected("burner_not_configured")
-            }
-
+        if (perTxCap == null || perTxCap.signum() == 0) return reject(Reasons.BURNER_NOT_CONFIGURED)
+        if (atomicAmount.signum() > 0) {
+            if (state.spendBlockedUntilMs > now) return reject(Reasons.RECOVERY_HOLD)
+            if (atomicAmount > perTxCap) return reject(Reasons.OVER_PER_TX_CAP)
+            // A per-tx cap alone is not a meaningful bound: no daily cap = not configured.
+            val dailyCap = dailyCapFor(state, name)
+            if (dailyCap == null || dailyCap.signum() == 0) return reject(Reasons.BURNER_NOT_CONFIGURED)
             val dailyName = toDailyCapName(name)
-            if (dailyName != null) {
-                val spent = ledger.spentInWindow(dailyName, now)
-                if (spent + atomicAmount > dailyCap) {
-                    return@withLock ReserveResult.Rejected("over_daily_cap")
+            if (dailyName != null && ledger.spentInWindow(state, dailyName, now) + atomicAmount > dailyCap) {
+                return reject(Reasons.OVER_DAILY_CAP)
+            }
+        }
+        val reservationId = UUID.randomUUID().toString()
+        val rolled = ledger.rolloverIfNeeded(state, now)
+        val next = rolled.copy(
+            pending = rolled.pending + PendingReservation(
+                id = reservationId,
+                name = name,
+                atomicAmount = atomicAmount.toString(),
+                createdAtMs = now,
+                expiresAtMs = now + ttlMs,
+                signed = false,
+                generation = rolled.generation,
+            ),
+        )
+        return Step(Change.Write(next), ReserveResult.Ok(reservationId))
+    }
+
+    // ------------------------------------------------------------------ sign fences
+
+    /**
+     * BAT-1735 §2.1 / v2.2 §1: durably mark a live, unsigned reservation signed, BEFORE any key
+     * is loaded. Only [MarkResult.Marked] lets the caller sign. On an unconfirmed write the mark
+     * may be on disk; one verified unmark is attempted (Kotlin produced no bytes), and if that
+     * also fails the hold stays signed — a safe over-count.
+     */
+    suspend fun markSigned(reservationId: String): MarkResult {
+        val tx = ledger.transaction(clock) { read, now ->
+            val result: MarkResult = when (read) {
+                is Read.Unreadable -> MarkResult.Failed(Reasons.LEDGER_UNREADABLE)
+                Read.Absent -> if (wasDisposed(reservationId)) MarkResult.NotPending else MarkResult.NotFound
+                is Read.Present -> {
+                    val s = read.state
+                    val entry = s.pending.firstOrNull { it.id == reservationId }
+                    when {
+                        entry == null -> if (wasDisposed(reservationId)) MarkResult.NotPending else MarkResult.NotFound
+                        entry.signed != false -> MarkResult.AlreadySigned
+                        s.lifecycle != Lifecycle.ACTIVE || entry.generation != s.generation -> MarkResult.WalletReset
+                        entry.expiresAtMs <= now -> MarkResult.Expired
+                        else -> MarkResult.Marked(s.generation!!)
+                    }
+                }
+            }
+            if (result is MarkResult.Marked) {
+                val s = (read as Read.Present).state
+                Step(
+                    Change.Write(s.copy(pending = s.pending.map { if (it.id == reservationId) it.copy(signed = true) else it })),
+                    result,
+                )
+            } else {
+                Step(Change.None, result)
+            }
+        }
+        return when (tx) {
+            is TxResult.Done -> tx.value
+            is TxResult.Unconfirmed -> {
+                // The mark may be durable. Kotlin signed nothing, so try once to take it back.
+                unmark(reservationId)
+                MarkResult.Failed(Reasons.STORAGE_FAILURE)
+            }
+            else -> MarkResult.Failed(failCode(tx))
+        }
+    }
+
+    /**
+     * BAT-1735 §B: after the KeyVault failed to sign, flip a mark back to unsigned — only if the
+     * entry is still pending and signed (our exclusive mark). A swept or committed entry is left
+     * alone, so this never reverses a count or recreates an entry. Returns true when the ledger
+     * is confirmed to hold no signed mark for [reservationId].
+     */
+    suspend fun unmark(reservationId: String): Boolean {
+        val tx = ledger.transaction(clock) { read, _ ->
+            val s = (read as? Read.Present)?.state
+            val entry = s?.pending?.firstOrNull { it.id == reservationId }
+            if (s != null && entry != null && entry.signed == true) {
+                Step(Change.Write(s.copy(pending = s.pending.map { if (it.id == reservationId) it.copy(signed = false) else it })), true)
+            } else {
+                Step(Change.None, entry == null || entry.signed == false)
+            }
+        }
+        return tx is TxResult.Done && tx.value
+    }
+
+    /**
+     * BAT-1735 v2.2 §1 (Codex G2): the handoff fence, a read-only check under the ledger lock
+     * AFTER the KeyVault returned and BEFORE the signed bytes leave Kotlin. Passes only if the
+     * wallet is still active under the same generation and the reservation is still pending,
+     * signed and unexpired. A pass is the authorization point: a later Wipe cannot retract bytes
+     * already handed off. Anything else → the caller zeroes the bytes; the signed hold is kept.
+     */
+    suspend fun handoff(reservationId: String, generation: String): HandoffResult {
+        val tx = ledger.transaction(clock) { read, now ->
+            val r: HandoffResult = when (read) {
+                is Read.Unreadable -> HandoffResult.Failed(Reasons.LEDGER_UNREADABLE)
+                Read.Absent -> HandoffResult.WalletReset
+                is Read.Present -> {
+                    val s = read.state
+                    val entry = s.pending.firstOrNull { it.id == reservationId }
+                    when {
+                        s.lifecycle != Lifecycle.ACTIVE || s.generation != generation -> HandoffResult.WalletReset
+                        entry == null || entry.signed != true || entry.expiresAtMs <= now -> HandoffResult.Expired
+                        else -> HandoffResult.Ok
+                    }
+                }
+            }
+            Step(Change.None, r)
+        }
+        return when (tx) {
+            is TxResult.Done -> tx.value
+            else -> HandoffResult.Failed(failCode(tx))
+        }
+    }
+
+    // ------------------------------------------------------------------ commit / release / sweep
+
+    /** Move a pending reservation into today's spent total. Idempotent per process. */
+    suspend fun commit(reservationId: String, @Suppress("unused") signature: String? = null): CommitResult {
+        val tx = ledger.transaction(clock) { read, now ->
+            when (read) {
+                is Read.Unreadable -> Step(Change.None, CommitResult.Failed(Reasons.LEDGER_UNREADABLE))
+                Read.Absent -> Step(Change.None, notPendingOr(reservationId, CommitResult.NotFound))
+                is Read.Present -> {
+                    val entry = read.state.pending.firstOrNull { it.id == reservationId }
+                    when {
+                        entry == null -> Step(Change.None, notPendingOr(reservationId, CommitResult.NotFound))
+                        // Part 1 keeps refusing a late commit (BAT-1735 Part 2 counts it).
+                        entry.expiresAtMs <= now -> Step(Change.None, CommitResult.Expired)
+                        else -> Step(
+                            Change.Write(ledger.applyCommit(ledger.adopt(read.state), entry, now)),
+                            CommitResult.Committed,
+                        )
+                    }
                 }
             }
         }
-
-        val reservationId = UUID.randomUUID().toString()
-        val ok = ledger.add(
-            ReservationLedger.Reservation(
-                id = reservationId,
-                name = name,
-                atomicAmount = atomicAmount,
-                createdAtMs = now,
-                expiresAtMs = now + ttlMs,
-            )
-        )
-        if (!ok) return@withLock ReserveResult.Rejected("ledger_write_failed")
-        ReserveResult.Ok(reservationId)
+        return when (tx) {
+            is TxResult.Done -> tx.value.also { if (it == CommitResult.Committed) rememberDisposed(reservationId) }
+            else -> CommitResult.Failed(failCode(tx))
+        }
     }
 
-    /** Idempotent. Marks a reservation as committed (counts toward daily total). */
-    suspend fun commit(reservationId: String, @Suppress("unused") signature: String? = null) {
-        // We don't persist the signature — it's not needed to enforce
-        // caps and storing it would only enlarge the ledger. The
-        // parameter is kept on the interface for future audit-log use.
-        ledger.commit(reservationId, clock())
-        // BAT-582 R2: record the id in the disposed ring so a later
-        // /burner/sign-transaction or /burner/commit lookup with the
-        // same id distinguishes "already committed" from "never existed".
-        rememberDisposed(reservationId)
-    }
+    private fun notPendingOr(reservationId: String, otherwise: CommitResult): CommitResult =
+        if (wasDisposed(reservationId)) CommitResult.AlreadyDisposed else otherwise
 
-    /** Idempotent. Releases a reservation without spending it. */
-    suspend fun release(reservationId: String, @Suppress("unused") reason: String) {
-        ledger.release(reservationId)
-        // BAT-582 R2: track disposed ids (see commit() comment).
-        rememberDisposed(reservationId)
-    }
-
-    /**
-     * BAT-582 R2: validate a reservation before signing.
-     *
-     * Three-way classification:
-     *   - found in pending and not yet expired    → [LookupResult.Pending]
-     *   - found in pending but past expiresAtMs    → [LookupResult.Expired]
-     *   - not in pending and id is in disposed ring → [LookupResult.NotPending]
-     *   - otherwise                                → [LookupResult.NotFound]
-     *
-     * Pure read — does NOT mutate state. The sweep timer auto-releases
-     * expired reservations every 30s; this lookup returns Expired without
-     * forcing a sweep so /burner/sign-transaction can return a stable
-     * error code immediately and the next sweep cycle handles cleanup.
-     *
-     * Must be called BEFORE [com.seekerclaw.app.data.wallet.KeyVault.signTransaction]
-     * by the sign-transaction bridge endpoint — the contract is "the
-     * reservation is the cap state machine's authorization to sign;
-     * signing without one is a security gap".
-     */
-    fun lookupReservation(reservationId: String): LookupResult {
-        val pending = ledger.findPending(reservationId)
-        if (pending != null) {
-            return if (pending.expiresAtMs <= clock()) {
-                LookupResult.Expired
-            } else {
-                val amt = try { BigInteger(pending.atomicAmount) } catch (_: Exception) { BigInteger.ZERO }
-                LookupResult.Pending(name = pending.name, atomicAmount = amt)
+    /** Drop a pending reservation without spending it. Idempotent. */
+    suspend fun release(reservationId: String, @Suppress("unused") reason: String): ReleaseResult {
+        val tx = ledger.transaction(clock) { read, _ ->
+            when (read) {
+                is Read.Unreadable -> Step(Change.None, ReleaseResult.Failed(Reasons.LEDGER_UNREADABLE))
+                Read.Absent -> Step(Change.None, ReleaseResult.Gone)
+                is Read.Present -> {
+                    val s = read.state
+                    if (s.pending.none { it.id == reservationId }) {
+                        Step(Change.None, ReleaseResult.Gone)
+                    } else {
+                        Step(
+                            Change.Write(ledger.adopt(s).copy(pending = s.pending.filterNot { it.id == reservationId })),
+                            ReleaseResult.Released,
+                        )
+                    }
+                }
             }
         }
-        // Not in pending. If we recently disposed of it (commit/release),
-        // surface NotPending — the caller is reusing a finalized id.
-        return if (wasDisposed(reservationId)) LookupResult.NotPending else LookupResult.NotFound
-    }
-
-    /** Sweep stale reservations (called by periodic timer in service). */
-    suspend fun sweepStale(): Int {
-        return ledger.sweepStale(clock())
+        return when (tx) {
+            is TxResult.Done -> tx.value.also { if (it == ReleaseResult.Released) rememberDisposed(reservationId) }
+            else -> ReleaseResult.Failed(failCode(tx))
+        }
     }
 
     /**
-     * Status snapshot for `/burner/status`. Reads live state via the
-     * ledger (rolling the daily window if needed) and returns
-     * everything the bridge endpoint needs.
+     * Remove reservations past their TTL (the service runs this every 30 s). A sweep with
+     * nothing to remove writes nothing. It stays out of a ledger in a lifecycle state (wipe or
+     * import in progress, retired): recovery is Settings-only.
      */
-    suspend fun status(): CapStatus {
-        val now = clock()
-        val raw = ledger.snapshot()
-        val rolled = ledger.rolloverIfNeeded(raw, now)
-        return CapStatus(
-            capPerTxSol = rolled.capPerTxSol,
-            capPerTxUsdc = rolled.capPerTxUsdc,
-            capDailySol = rolled.capDailySol,
-            capDailyUsdc = rolled.capDailyUsdc,
-            spentTodaySol = ledger.spentInWindow("burner.daily.sol", now).toString(),
-            spentTodayUsdc = ledger.spentInWindow("burner.daily.usdc", now).toString(),
-        )
+    suspend fun sweepStale(): SweepResult {
+        var removedIds: List<String> = emptyList()
+        val tx = ledger.transaction(clock) { read, now ->
+            when (read) {
+                // Recovery is Settings-only (status reports `unreadable`); a WARN every 30 s
+                // would only flood the log.
+                is Read.Unreadable -> Step(Change.None, SweepResult.Skipped("ledger unreadable"))
+                Read.Absent -> Step(Change.None, SweepResult.Skipped("no ledger"))
+                is Read.Present -> {
+                    val s = read.state
+                    if (!s.isActiveOrLegacy) {
+                        Step(Change.None, SweepResult.Skipped("lifecycle ${s.lifecycle}"))
+                    } else {
+                        val (stale, fresh) = s.pending.partition { it.expiresAtMs <= now }
+                        removedIds = stale.map { it.id }
+                        if (stale.isEmpty()) {
+                            Step(Change.None, SweepResult.Swept(0))
+                        } else {
+                            Step(Change.Write(ledger.adopt(s).copy(pending = fresh)), SweepResult.Swept(stale.size))
+                        }
+                    }
+                }
+            }
+        }
+        return when (tx) {
+            is TxResult.Done -> tx.value.also { removedIds.forEach(::rememberDisposed) }
+            else -> SweepResult.Failed(failCode(tx))
+        }
     }
 
+    // ------------------------------------------------------------------ caps
+
     /**
-     * Update cap configuration (Settings UI + chat tool). Takes effect
-     * immediately for the next reserve(). Null arguments leave that
-     * field unchanged.
-     *
-     * Caps are stored as atomic-unit decimal strings — caller (the
-     * `/config/burner-caps` bridge endpoint, the Settings save) is
-     * responsible for parsing user-decimal input into atomic units.
+     * Settings caps save. Takes effect for the next reserve. Null leaves a field unchanged.
+     * Refused unless the ledger is a valid active record: a first import creates the record,
+     * so a missing ledger here means it was lost (record_missing) or there is no burner.
+     * A recovery hold ([BurnerCapsState.spendBlockedUntilMs]) survives a caps save.
      */
     suspend fun setCaps(
         capPerTxSol: String? = null,
         capPerTxUsdc: String? = null,
         capDailySol: String? = null,
         capDailyUsdc: String? = null,
-    ): Boolean {
-        // Validate every supplied field parses as a non-negative BigInteger.
-        // A bad value would silently leave the cap at "0" (= burner_not_configured)
-        // which masks the user error. Better to surface the failure to
-        // the caller via false return.
-        listOfNotNull(capPerTxSol, capPerTxUsdc, capDailySol, capDailyUsdc).forEach {
-            try {
-                if (BigInteger(it) < BigInteger.ZERO) return false
-            } catch (_: Exception) {
-                return false
-            }
-        }
-        return ledger.updateCaps(
-            capPerTxSol = capPerTxSol,
-            capPerTxUsdc = capPerTxUsdc,
-            capDailySol = capDailySol,
-            capDailyUsdc = capDailyUsdc,
-        )
-    }
+    ): CapsResult = writeCaps(capPerTxSol, capPerTxUsdc, capDailySol, capDailyUsdc, noRaise = false)
 
     /**
-     * BAT-1409 P1-I — the bridge-only cap write: lowering or keeping caps applies; any raising field
-     * rejects the whole request ([ReservationLedger.NoRaiseResult.Raised]). Settings keeps [setCaps].
-     * Returns null when a value does not parse as a non-negative integer.
+     * BAT-1409 P1-I — the bridge-only cap write: lowering or keeping caps applies; any raising
+     * field rejects the whole request ([CapsResult.Raised]), compared inside the transaction on
+     * the current value. Settings keeps [setCaps].
      */
     suspend fun setCapsNoRaise(
         capPerTxSol: String? = null,
         capPerTxUsdc: String? = null,
         capDailySol: String? = null,
         capDailyUsdc: String? = null,
-    ): ReservationLedger.NoRaiseResult? {
-        listOfNotNull(capPerTxSol, capPerTxUsdc, capDailySol, capDailyUsdc).forEach {
-            try {
-                if (BigInteger(it) < BigInteger.ZERO) return null
-            } catch (_: Exception) {
-                return null
-            }
+    ): CapsResult = writeCaps(capPerTxSol, capPerTxUsdc, capDailySol, capDailyUsdc, noRaise = true)
+
+    private fun writeCaps(
+        capPerTxSol: String?,
+        capPerTxUsdc: String?,
+        capDailySol: String?,
+        capDailyUsdc: String?,
+        noRaise: Boolean,
+    ): CapsResult {
+        val supplied = listOfNotNull(capPerTxSol, capPerTxUsdc, capDailySol, capDailyUsdc)
+        for (v in supplied) {
+            val ok = v.isNotEmpty() && v.all { it in '0'..'9' } && v.length <= 78
+            if (!ok) return CapsResult.Invalid
         }
-        return ledger.updateCapsNoRaise(
-            capPerTxSol = capPerTxSol,
-            capPerTxUsdc = capPerTxUsdc,
-            capDailySol = capDailySol,
-            capDailyUsdc = capDailyUsdc,
-        )
+        // Canonical form ("007" → "7") so the stored value always validates.
+        fun canon(v: String?) = v?.let { BigInteger(it).toString() }
+        val pts = canon(capPerTxSol)
+        val ptu = canon(capPerTxUsdc)
+        val ds = canon(capDailySol)
+        val du = canon(capDailyUsdc)
+        val tx = ledger.transaction(clock) { read, _ ->
+            refusalFor(read)?.let { return@transaction Step(Change.None, CapsResult.Refused(it)) }
+            val s = (read as Read.Present).state
+            if (noRaise) {
+                val raised = mutableListOf<String>()
+                if (ledger.isRaise(pts, s.capPerTxSol)) raised += "capPerTxSol"
+                if (ledger.isRaise(ptu, s.capPerTxUsdc)) raised += "capPerTxUsdc"
+                if (ledger.isRaise(ds, s.capDailySol)) raised += "capDailySol"
+                if (ledger.isRaise(du, s.capDailyUsdc)) raised += "capDailyUsdc"
+                if (raised.isNotEmpty()) return@transaction Step(Change.None, CapsResult.Raised(raised))
+            }
+            val next = s.copy(
+                capPerTxSol = pts ?: s.capPerTxSol,
+                capPerTxUsdc = ptu ?: s.capPerTxUsdc,
+                capDailySol = ds ?: s.capDailySol,
+                capDailyUsdc = du ?: s.capDailyUsdc,
+            )
+            // An unchanged save writes nothing (and does not adopt a legacy ledger for nothing).
+            Step(Change.Write(if (next == s) s else ledger.adopt(next)), CapsResult.Saved)
+        }
+        return when (tx) {
+            is TxResult.Done -> tx.value
+            else -> CapsResult.Failed(failCode(tx))
+        }
+    }
+
+    // ------------------------------------------------------------------ reads
+
+    /**
+     * Read-only lookup (no lock, one file read). Kept for diagnostics and tests; the sign and
+     * commit paths decide inside a transaction.
+     */
+    fun lookupReservation(reservationId: String): LookupResult {
+        val s = (ledger.readValidated() as? Read.Present)?.state
+        val pending = s?.pending?.firstOrNull { it.id == reservationId }
+        if (pending != null) {
+            return if (pending.expiresAtMs <= clock()) LookupResult.Expired
+            else LookupResult.Pending(pending.name, BigInteger(pending.atomicAmount))
+        }
+        return if (wasDisposed(reservationId)) LookupResult.NotPending else LookupResult.NotFound
     }
 
     data class CapStatus(
@@ -352,87 +550,134 @@ class CapEnforcer internal constructor(
         val capDailyUsdc: String,
         val spentTodaySol: String,
         val spentTodayUsdc: String,
+        /** One of [LedgerStatus]. */
+        val ledger: String = LedgerStatus.OK,
+        /** Set when [ledger] is [LedgerStatus.RECOVERY_HOLD]: when burner spending resumes. */
+        val spendBlockedUntilMs: Long = 0L,
+        /** The raw lifecycle (null = v2.4.0 ledger or none), for the Settings screen mode. */
+        val lifecycle: String? = null,
+        val retiredPubkey: String? = null,
+        /** True when a ledger file exists (valid or not). */
+        val recordPresent: Boolean = false,
     )
 
-    // --- helpers ---
-
-    private fun perTxCapFor(state: BurnerCapsState, name: String): BigInteger? {
-        return when {
-            name.contains("pertx") || name.contains("daily") -> when {
-                name.endsWith(".sol") -> safeBigInt(state.capPerTxSol)
-                name.endsWith(".usdc") -> safeBigInt(state.capPerTxUsdc)
-                else -> null
-            }
-            else -> null
-        }
-    }
-
-    private fun dailyCapFor(state: BurnerCapsState, name: String): BigInteger? {
-        return when {
-            name.endsWith(".sol") -> safeBigInt(state.capDailySol)
-            name.endsWith(".usdc") -> safeBigInt(state.capDailyUsdc)
-            else -> null
-        }
-    }
-
     /**
-     * Parse a stored cap string. Returns BigInteger.ZERO for empty /
-     * malformed values (treats them as "not configured") so a corrupt
-     * file can never produce a cap-bypass; the worst case is the
-     * burner appears unconfigured and falls back to MWA.
+     * Status for `/burner/status` and the Settings screen. One validated read, no lock, never
+     * throws. `ledger` is checked by Node BEFORE `configured` (BAT-1735 §2): only `ok` and
+     * `retired` may route; every other value stops a burner spend without switching wallets.
      */
-    private fun safeBigInt(s: String): BigInteger {
-        if (s.isBlank()) return BigInteger.ZERO
-        return try { BigInteger(s) } catch (_: Exception) { BigInteger.ZERO }
-    }
+    /** The burner key file's presence right now (an lstat; never decrypts). */
+    internal fun keyFileStateNow(): KeyFileState = keyFileState()
 
-    private fun toDailyCapName(name: String): String? {
-        // burner.pertx.sol → burner.daily.sol  (we always check daily window
-        // even when the caller passed a per-tx cap name)
-        return when {
-            name.endsWith(".sol") -> "burner.daily.sol"
-            name.endsWith(".usdc") -> "burner.daily.usdc"
-            else -> null
+    fun status(): CapStatus {
+        val now = clock()
+        return try {
+            val read = ledger.readValidated()
+            when (read) {
+                is Read.Unreadable -> zeroStatus(LedgerStatus.UNREADABLE, recordPresent = true)
+                Read.Absent -> when (keyFileState()) {
+                    KeyFileState.ABSENT -> zeroStatus(LedgerStatus.OK, recordPresent = false)
+                    KeyFileState.PRESENT -> zeroStatus(LedgerStatus.RECORD_MISSING, recordPresent = false)
+                    KeyFileState.UNKNOWN -> zeroStatus(LedgerStatus.UNAVAILABLE, recordPresent = false)
+                }
+                is Read.Present -> {
+                    val s = read.state
+                    val rolled = ledger.rolloverIfNeeded(s, now)
+                    val ledgerStatus = when (s.lifecycle) {
+                        Lifecycle.IMPORTING, Lifecycle.WIPING -> LedgerStatus.LIFECYCLE_INCOMPLETE
+                        Lifecycle.RETIRED -> LedgerStatus.RETIRED
+                        else -> if (s.spendBlockedUntilMs > now) LedgerStatus.RECOVERY_HOLD else LedgerStatus.OK
+                    }
+                    CapStatus(
+                        capPerTxSol = rolled.capPerTxSol,
+                        capPerTxUsdc = rolled.capPerTxUsdc,
+                        capDailySol = rolled.capDailySol,
+                        capDailyUsdc = rolled.capDailyUsdc,
+                        spentTodaySol = ledger.spentInWindow(s, "burner.daily.sol", now).toString(),
+                        spentTodayUsdc = ledger.spentInWindow(s, "burner.daily.usdc", now).toString(),
+                        ledger = ledgerStatus,
+                        spendBlockedUntilMs = if (ledgerStatus == LedgerStatus.RECOVERY_HOLD) s.spendBlockedUntilMs else 0L,
+                        lifecycle = s.lifecycle,
+                        retiredPubkey = s.retiredPubkey,
+                        recordPresent = true,
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            // Never "no burner": an unclassifiable read stops spends (Codex G3).
+            zeroStatus(LedgerStatus.UNAVAILABLE, recordPresent = false)
         }
     }
+
+    private fun zeroStatus(ledgerStatus: String, recordPresent: Boolean) = CapStatus(
+        capPerTxSol = "0",
+        capPerTxUsdc = "0",
+        capDailySol = "0",
+        capDailyUsdc = "0",
+        spentTodaySol = "0",
+        spentTodayUsdc = "0",
+        ledger = ledgerStatus,
+        recordPresent = recordPresent,
+    )
+
+    // ------------------------------------------------------------------ helpers
+
+    private fun perTxCapFor(state: BurnerCapsState, name: String): BigInteger? = when {
+        name.contains("pertx") || name.contains("daily") -> when {
+            name.endsWith(".sol") -> BigInteger(state.capPerTxSol)
+            name.endsWith(".usdc") -> BigInteger(state.capPerTxUsdc)
+            else -> null
+        }
+        else -> null
+    }
+
+    private fun dailyCapFor(state: BurnerCapsState, name: String): BigInteger? = when {
+        name.endsWith(".sol") -> BigInteger(state.capDailySol)
+        name.endsWith(".usdc") -> BigInteger(state.capDailyUsdc)
+        else -> null
+    }
+
+    private fun toDailyCapName(name: String): String? = when {
+        // burner.pertx.sol → burner.daily.sol (the daily window is always checked)
+        name.endsWith(".sol") -> "burner.daily.sol"
+        name.endsWith(".usdc") -> "burner.daily.usdc"
+        else -> null
+    }
+
+    /** The ledger this enforcer writes through (the wallet lifecycle shares it and its lock). */
+    internal val ledgerForLifecycle: ReservationLedger get() = ledger
 
     companion object {
-        /**
-         * Cap on the in-memory disposed-id ring. Sized for "many days of
-         * normal device usage" — the burner is expected to do a few txs
-         * per day, so 1024 is comfortably oversized but still trivial for
-         * memory (~64 KB at 64 bytes per UUID string entry). Aging out
-         * the oldest entries first means a long-running process never
-         * grows this without bound; old ids that age out fall back to
-         * NotFound, which is conservative (callers can't proceed either way).
-         */
+        /** Cap on the in-memory disposed-id ring (FIFO). */
         private const val DISPOSED_RING_MAX = 1024
 
         @Volatile
         private var instance: CapEnforcer? = null
 
-        /**
-         * Get the canonical CapEnforcer for this process. Single instance
-         * so the mutex actually serializes across every caller.
-         */
+        /** The canonical CapEnforcer for this process: it owns the process's ledger lock. */
         fun get(context: Context): CapEnforcer {
             val existing = instance
             if (existing != null) return existing
             return synchronized(this) {
                 val again = instance
                 if (again != null) return@synchronized again
+                val app = context.applicationContext
                 val store = CrossProcessStore(
-                    context = context.applicationContext,
+                    context = app,
                     fileName = BurnerCapsState.FILE_NAME,
                     serializer = BurnerCapsState.serializer(),
                     initial = BurnerCapsState(),
                 )
-                val ledger = ReservationLedger(store)
-                val enforcer = CapEnforcer(ledger)
+                val enforcer = CapEnforcer(
+                    ledger = ReservationLedger(store),
+                    keyFileState = { EncryptedPrefsKeyVault.keyFileStateAt(app.filesDir, BURNER_KEY_ID) },
+                )
                 instance = enforcer
                 enforcer
             }
         }
+
+        private const val BURNER_KEY_ID = "burner"
 
         /** Test seam: drop the singleton so the next test case can rebuild. */
         @androidx.annotation.VisibleForTesting

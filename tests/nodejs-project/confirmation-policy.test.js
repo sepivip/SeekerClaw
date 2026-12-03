@@ -21,7 +21,7 @@
 //      a v1.0-style "always confirm" tool without updating the snapshot,
 //      or removed one without auditing the regression case.
 //
-//   2. getConfirmationPolicy(toolName, {}, { burnerConfigured: false })
+//   2. getConfirmationPolicy(toolName, {}, { ledger: 'ok', burnerConfigured: false })
 //      returns "confirm" for every tool in V1_STATIC_CONFIRM. This is the
 //      v1.0 behavior — Phase 4 replaced the static check in ai.js with this
 //      hook and any divergence here would silently change which tools
@@ -106,7 +106,7 @@ if (JSON.stringify(snapSorted) !== JSON.stringify(EXPECTED_V1)) {
 
 // ── 2. Hook returns "confirm" for every v1.0 tool when burner is unconfigured ─
 for (const tool of V1_STATIC_CONFIRM) {
-    const result = normalizePolicy(getConfirmationPolicy(tool, {}, { burnerConfigured: false }));
+    const result = normalizePolicy(getConfirmationPolicy(tool, {}, { ledger: 'ok', burnerConfigured: false }));
     if (result.policy !== 'confirm') {
         fail(`getConfirmationPolicy("${tool}") returned "${result.policy}", expected "confirm" (no-burner regression case)`);
     }
@@ -116,7 +116,7 @@ for (const tool of V1_STATIC_CONFIRM) {
 const sampleNone = ['memory_save', 'web_search', 'skill_read', 'session_status'];
 for (const tool of sampleNone) {
     if (V1_STATIC_CONFIRM.has(tool)) continue;
-    const result = normalizePolicy(getConfirmationPolicy(tool, {}, { burnerConfigured: false }));
+    const result = normalizePolicy(getConfirmationPolicy(tool, {}, { ledger: 'ok', burnerConfigured: false }));
     if (result.policy !== 'none') {
         fail(`getConfirmationPolicy("${tool}") returned "${result.policy}", expected "none"`);
     }
@@ -124,7 +124,7 @@ for (const tool of sampleNone) {
 
 // wallet_status is its own special case (always "none" regardless of state).
 {
-    const r = normalizePolicy(getConfirmationPolicy('wallet_status', {}, { burnerConfigured: true }));
+    const r = normalizePolicy(getConfirmationPolicy('wallet_status', {}, { ledger: 'ok', burnerConfigured: true }));
     assert.strictEqual(r.policy, 'none', 'wallet_status must always be "none"');
 }
 
@@ -134,7 +134,7 @@ for (const tool of sampleNone) {
 // confirmation. Their rate limit is kept separately (tool-rate-limit.js RATE_LIMITED_WITHOUT_CONFIRM,
 // pinned by draft-outcomes.test.js), and so is the refusal in unattended turns (tools/android.js). Re-adding them here needs a new owner decision, not a test edit.
 for (const tool of ['android_sms', 'android_call']) {
-    for (const walletState of [{ burnerConfigured: false }, { burnerConfigured: true }]) {
+    for (const walletState of [{ ledger: 'ok', burnerConfigured: false }, { ledger: 'ok', burnerConfigured: true }]) {
         const r = normalizePolicy(getConfirmationPolicy(tool, { phone: '+15551234567', message: 'hi' }, walletState));
         if (r.policy !== 'none') {
             fail(`drafts_are_not_chat_confirmed_because_the_user_taps_send_or_dial: getConfirmationPolicy("${tool}") returned "${r.policy}" (burnerConfigured=${walletState.burnerConfigured}), expected "none"`);
@@ -164,9 +164,10 @@ if (/^\s*const\s+CONFIRM_REQUIRED\s*=\s*new\s+Set/m.test(configSrc)) {
 const JS_EVAL_DECISION = 'js_eval_stays_unprompted_owner_decision_2026_10_08';
 const JS_EVAL_WALLET_STATES = [
     ['{}', {}],
-    ['burnerConfigured:true', { burnerConfigured: true }],
-    ['burnerConfigured:false', { burnerConfigured: false }],
+    ['burnerConfigured:true', { ledger: 'ok', burnerConfigured: true }],
+    ['burnerConfigured:false', { ledger: 'ok', burnerConfigured: false }],
     ['burner over cap', {
+        ledger: 'ok',
         burnerConfigured: true,
         routingDecision: 'burner',
         underCap: false,

@@ -198,7 +198,11 @@ function setFullToolRegistry(getter) { _fullToolGetter = getter; }
 // BAT-582 Phase 4: when the dynamic confirmation policy hook returns a custom
 // message (e.g. wallet_set_caps's old → new diff), pass it as `policyMessage`
 // and we use it as the "details" line instead of the per-tool template.
-function formatConfirmationMessage(toolName, input, policyMessage) {
+//
+// BAT-1735: `opts.wallet === 'main'` (set by the policy hook for a main-wallet route) adds a
+// "Wallet: Main wallet" line under the details, so the user sees which wallet signs without
+// losing the per-tool recipient / amount lines.
+function formatConfirmationMessage(toolName, input, policyMessage, opts) {
     const esc = (s) => {
         let v = String(s ?? '');
         if (v.length > 200) v = v.slice(0, 197) + '...';
@@ -339,13 +343,16 @@ function formatConfirmationMessage(toolName, input, policyMessage) {
                 details = `**${esc(toolName)}**`;
         }
     }
+    if (opts && opts.wallet === 'main') {
+        details += '\n  Wallet: **Main wallet** (approval popup)';
+    }
     return `⚠️ **Action requires confirmation:**\n\n${details}\n\nReply **YES** to proceed or anything else to cancel.\n_(Auto-cancels in 60s)_`;
 }
 
 // Send confirmation message and wait for user reply (Promise-based).
 // BAT-582 Phase 4: optional `policyMessage` overrides the per-tool template
 // (used by the dynamic confirmation policy hook for wallet_set_caps diffs etc.)
-function requestConfirmation(chatId, toolName, input, policyMessage) {
+function requestConfirmation(chatId, toolName, input, policyMessage, opts) {
     // BAT-326: Cron sessions use synthetic chatIds (e.g. "cron:abc123") that are not
     // valid Telegram chat IDs. Auto-deny confirmation-gated tools in cron turns with
     // a clear error rather than sending a Telegram message that will always fail.
@@ -356,7 +363,7 @@ function requestConfirmation(chatId, toolName, input, policyMessage) {
         return Promise.reject(new Error(`${toolName} requires user confirmation which is not available in ${ctx}. Confirmation-gated tools (swaps, transfers, etc.) cannot be used here.`));
     }
 
-    const msg = formatConfirmationMessage(toolName, input, policyMessage);
+    const msg = formatConfirmationMessage(toolName, input, policyMessage, opts);
     return new Promise((resolve) => {
         const timer = setTimeout(() => {
             pendingConfirmations.delete(chatId);

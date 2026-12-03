@@ -13,6 +13,7 @@
 const { log } = require('../config');
 const { androidBridgeCall } = require('../bridge');
 const { CAP_RAISE_HINT } = require('../wallet/cap-hint');
+const { classifyBurnerStatus, ledgerMessage } = require('../wallet/ledger-state');
 const { getWallet } = require('../wallet');
 
 const SOL_DECIMALS = 9;
@@ -81,6 +82,10 @@ const tools = [
             'and suggest a retry (or that the user add a Helius API key in Settings for more reliable RPC); ' +
             'NEVER report `null` as "0". Caps, today\'s spend, and remainingDaily ARE real (atomic-unit strings; ' +
             'matching decimals appear under display.*). Main wallet `balance` is fetched live from RPC and IS real. ' +
+            'BAT-1735: `burnerSpending` = { ledger, stopped, code, message, spendBlockedUntilMs } reports the burner ' +
+            'spending record. When `stopped` is true, burner spends are refused until the user follows `message` ' +
+            '(Settings → Burner Wallet, try again, or wait until 00:00 UTC for `recovery_hold`) — even if `burner` reads null ' +
+            'mid-Wipe/Import. Never treat a stopped burner as "no burner" or move its spends to the main wallet. ' +
             'Use this before deciding burner-vs-main routing or when the user asks "what wallets do I have." ' +
             'Read-only — no confirmation needed.',
         input_schema: {
@@ -141,8 +146,19 @@ const handlers = {
     async wallet_status(_input, _chatId) {
         // 1) Burner — read /burner/status directly so we can include cap fields.
         let burnerOut = null;
+        // BAT-1735: the spending-record ("ledger") state, reported even when the key reads
+        // unconfigured mid-Wipe/Import, so the agent never reads a stopped burner as "no burner".
+        let burnerSpending = { ledger: 'unavailable', stopped: true, code: 'bridge_unreachable', message: ledgerMessage('bridge_unreachable'), spendBlockedUntilMs: null };
         try {
             const status = await androidBridgeCall('/burner/status', {}, 5000);
+            const ls = classifyBurnerStatus(status);
+            burnerSpending = {
+                ledger: ls.ledger,
+                stopped: ls.blockReason !== null,
+                code: ls.blockReason,
+                message: ls.blockReason ? ledgerMessage(ls.blockReason, ls.spendBlockedUntilMs) : null,
+                spendBlockedUntilMs: ls.spendBlockedUntilMs,
+            };
             if (status && !status.error && status.configured) {
                 const capPerTxSol  = String(status.capPerTxSol  || '0');
                 const capDailySol  = String(status.capDailySol  || '0');
@@ -218,6 +234,7 @@ const handlers = {
         const mainHasUsdc = (mainBalance.usdc != null);
         return {
             burner: burnerOut,
+            burnerSpending,
             main: {
                 pubkey: mainPubkey,
                 balance: mainBalance,

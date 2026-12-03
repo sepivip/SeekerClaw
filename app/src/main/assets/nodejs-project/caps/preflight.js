@@ -6,12 +6,18 @@
 //
 // All cap math is BigInt against atomic-unit strings. No JS Number for
 // money anywhere. If /burner/status fails or burner is unconfigured,
-// preflight returns wouldAllow=false with a clear reason — the tool
-// then falls back to MWA.
+// preflight returns wouldAllow=false with a clear reason.
+//
+// BAT-1735 (contract v2.2 §2): the `ledger` field of /burner/status is read
+// BEFORE `configured`. Only ledger 'ok' (then `configured` decides) or
+// 'retired' (= not configured) let the no-burner policy apply. Any other
+// ledger value, a missing field, or a failed status call stops the burner
+// spend with a repair reason — it is never turned into a main-wallet route.
 
 'use strict';
 
 const { androidBridgeCall } = require('../bridge');
+const { classifyBurnerStatus, ledgerMessage, GENUINE_OVER_CAP_REASONS, isGenuineOverCap } = require('../wallet/ledger-state');
 
 /**
  * Map a cap-name (like "burner.daily.sol") to the relevant fields in a
@@ -73,22 +79,30 @@ async function wouldReserve(name, atomicAmount, statusOverride) {
     // configured (so the cancel can route to a real burner), but skips per-tx
     // and daily window math. The Android side similarly skips reserve for
     // amount=0 (handled in the cancel dispatch path — see wallet/dispatch.js).
+    //
+    // BAT-1735: the ledger is checked BEFORE `configured` on both paths. A
+    // failed status call is `bridge_unreachable`; a non-ok ledger is its own
+    // block reason (ledger_unreadable, lifecycle_incomplete, record_missing,
+    // recovery_hold, ledger_unavailable). Only ledger ok/retired reach the
+    // `burner_not_configured` answer.
     if (amt === 0n) {
         const status = await fetchStatus();
-        if (!status || status.error) {
-            return { wouldAllow: false, reason: 'bridge_unreachable' };
+        const ls = classifyBurnerStatus(status);
+        if (ls.blockReason) {
+            return { wouldAllow: false, reason: ls.blockReason, ledgerBlocked: true, spendBlockedUntilMs: ls.spendBlockedUntilMs };
         }
-        if (!status.configured) {
+        if (!ls.configured) {
             return { wouldAllow: false, reason: 'burner_not_configured' };
         }
         return { wouldAllow: true };
     }
 
     const status = await fetchStatus();
-    if (!status || status.error) {
-        return { wouldAllow: false, reason: 'bridge_unreachable' };
+    const ls = classifyBurnerStatus(status);
+    if (ls.blockReason) {
+        return { wouldAllow: false, reason: ls.blockReason, ledgerBlocked: true, spendBlockedUntilMs: ls.spendBlockedUntilMs };
     }
-    if (!status.configured) {
+    if (!ls.configured) {
         return { wouldAllow: false, reason: 'burner_not_configured' };
     }
 
@@ -295,12 +309,17 @@ function _principalForTool(toolName, args) {
  * Algorithm:
  *   1. Compute principal via _principalForTool. If null (non-spending or
  *      uncapped asset), fall back conservatively to the MAIN wallet.
- *   2. Read /burner/status. If burner is NOT configured → routing="main",
+ *   2. Read /burner/status ONCE (or use statusOverride).
+ *      BAT-1735: the ledger is checked FIRST. A failed status call or a
+ *      ledger other than ok/retired → routing="burner", underCap=false,
+ *      ledgerBlocked=true, reason=<block code>, message=<repair step>.
+ *      This is a STOP: no caller may turn it into a main route.
+ *   3. Ledger ok/retired and burner NOT configured → routing="main",
  *      underCap=true (caller goes through MWA + confirmation).
- *   3. Run wouldReserve against per-tx + daily caps. If both pass →
+ *   4. Run wouldReserve against per-tx + daily caps. If both pass →
  *      routing="burner", underCap=true.
- *   4. Otherwise routing="burner", underCap=false. Caller (or the
- *      confirmation hook) decides whether to block or fall back to main.
+ *   5. Otherwise routing="burner", underCap=false (genuine over-cap). The
+ *      confirmation hook blocks; only an explicit main selection reaches main.
  *
  * @param {string} toolName
  * @param {object} args
@@ -315,6 +334,10 @@ function _principalForTool(toolName, args) {
  *     principalAtomic: string | null,  // BigInt-as-string; null when non-spending
  *     capName: string | null,
  *     reason?: string,
+ *     ledgerBlocked?: true,            // BAT-1735: a stop, never a main route
+ *     ledger?: string,
+ *     spendBlockedUntilMs?: number | null,
+ *     message?: string,                // repair step (ledgerBlocked only)
  * }>}
  */
 async function routeFor(toolName, args, statusOverride) {
@@ -331,10 +354,39 @@ async function routeFor(toolName, args, statusOverride) {
         };
     }
 
+    // BAT-1735: one status snapshot for the ledger check AND both cap checks
+    // (pre-fix, a direct call fetched /burner/status once per wouldReserve).
+    let status = statusOverride;
+    if (status === undefined) {
+        try {
+            status = await androidBridgeCall('/burner/status', {}, 5000);
+        } catch (_) {
+            status = null;
+        }
+    }
+
+    // BAT-1735: ledger BEFORE configured. Mid-Wipe / mid-Import `configured`
+    // is false; pre-fix that fell into burner_not_configured → main.
+    const ls = classifyBurnerStatus(status);
+    if (ls.blockReason) {
+        return {
+            routingDecision: 'burner',
+            underCap: false,
+            principalAtomic: principal.principalAtomic.toString(),
+            capName: principal.capName,
+            reason: ls.blockReason,
+            ledgerBlocked: true,
+            ledger: ls.ledger,
+            spendBlockedUntilMs: ls.spendBlockedUntilMs,
+            message: ledgerMessage(ls.blockReason, ls.spendBlockedUntilMs),
+        };
+    }
+
     // Per-tx check.
-    const perTx = await wouldReserve(principal.capName, principal.principalAtomic, statusOverride);
+    const perTx = await wouldReserve(principal.capName, principal.principalAtomic, status);
     if (!perTx.wouldAllow) {
         // burner_not_configured → main path (no popup needed for main user; MWA handles confirmation).
+        // Reached only with ledger ok (key absent) or retired — see the ledger check above.
         if (perTx.reason === 'burner_not_configured') {
             return {
                 routingDecision: 'main',
@@ -344,8 +396,9 @@ async function routeFor(toolName, args, statusOverride) {
                 reason: 'burner_not_configured',
             };
         }
-        // Other failures (over cap, bridge unreachable, etc.) → routing=burner, underCap=false.
-        // The confirmation hook turns this into a block (or main fallback if _allowMainFallback set).
+        // Other failures (over cap, invalid cap values) → routing=burner, underCap=false.
+        // The confirmation hook turns this into a block. (Ledger / status failures
+        // returned above, before any cap math.)
         return {
             routingDecision: 'burner',
             underCap: false,
@@ -357,7 +410,7 @@ async function routeFor(toolName, args, statusOverride) {
 
     // Daily-cap check (already encodes spent + amt > limit logic).
     if (principal.dailyCapName) {
-        const daily = await wouldReserve(principal.dailyCapName, principal.principalAtomic, statusOverride);
+        const daily = await wouldReserve(principal.dailyCapName, principal.principalAtomic, status);
         if (!daily.wouldAllow) {
             if (daily.reason === 'burner_not_configured') {
                 return {
@@ -390,6 +443,8 @@ module.exports = {
     wouldReserve,
     routeFor,
     CAP_MAP,
+    GENUINE_OVER_CAP_REASONS,
+    isGenuineOverCap,
     // exposed for tests
     _principalForTool,
     _decimalToAtomic,

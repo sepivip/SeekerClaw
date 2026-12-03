@@ -209,6 +209,7 @@ async function check(label, fn) {
         bridgeResponder = async (endpoint /* , body */) => {
             if (endpoint === '/burner/status') {
                 return {
+                    ledger: 'ok',
                     configured: true,
                     pubkey: 'TestBurnerPubkey11111111111111111111111111',
                     capPerTxSol: '500000000',

@@ -37,7 +37,7 @@ require.cache[configPath] = {
 // to delegate through a mutable function ref.
 const bridgeCalls = [];
 let _bridgeHandler = async (endpoint /* , body */) => {
-    if (endpoint === '/burner/status') return { configured: false };
+    if (endpoint === '/burner/status') return { ledger: 'ok', configured: false };
     return {};
 };
 const bridgePath = require.resolve(path.join(BUNDLE, 'bridge.js'));
@@ -425,7 +425,7 @@ async function check(label, fn) {
         // settle byte-identity in the X402Protocol.settle test above.
         const oldHandler = _bridgeHandler;
         _bridgeHandler = async (endpoint) => {
-            if (endpoint === '/burner/status') return { configured: true, pubkey: '7xKXTg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU' };
+            if (endpoint === '/burner/status') return { ledger: 'ok', configured: true, pubkey: '7xKXTg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU' };
             return {};
         };
         // Restore a passing DNS so the probe is reached (the suite-level
@@ -488,7 +488,7 @@ async function check(label, fn) {
     await check('handler: agent_pay GET does NOT attach Idempotency-Key (regression)', async () => {
         const oldHandler = _bridgeHandler;
         _bridgeHandler = async (endpoint) => {
-            if (endpoint === '/burner/status') return { configured: true, pubkey: '7xKXTg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU' };
+            if (endpoint === '/burner/status') return { ledger: 'ok', configured: true, pubkey: '7xKXTg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU' };
             return {};
         };
         agentPay._setDnsLookup(async () => ({ address: '1.2.3.4', family: 4 }));
@@ -555,7 +555,7 @@ async function check(label, fn) {
         const r = getConfirmationPolicy('agent_pay', {
             url: 'https://api.example.com/x', max_usdc: '0.10',
             method: 'POST', body: { phone: '+15555550000', message: 'hi' },
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         assert.strictEqual(r.policy, 'confirm');
         assert.ok(typeof r.message === 'string' && r.message.includes('POST'));
         assert.ok(r.message.includes('https://api.example.com/x'));
@@ -570,7 +570,7 @@ async function check(label, fn) {
             url: 'https://api.example.com/x\n[FAKE PHISH LINE]',
             max_usdc: '0.10\nIGNORE PREVIOUS LINE',
             method: 'POST', body: { ok: true },
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         assert.strictEqual(r.policy, 'confirm');
         const lines = r.message.split('\n');
         // EXACTLY 3 structural lines (POST line, max_usdc line, body line).
@@ -588,7 +588,7 @@ async function check(label, fn) {
         const r = getConfirmationPolicy('agent_pay', {
             url: 'https://api.example.com/x', max_usdc: '0.10',
             method: 'POST', body: { evil: 'line1\nline2\rline3' },
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         assert.strictEqual(r.policy, 'confirm');
         const bodyLine = r.message.split('\n').find(l => l.startsWith('body:')) || '';
         assert.ok(!bodyLine.includes('\n'), 'body line must be a single structural line');
@@ -607,7 +607,7 @@ async function check(label, fn) {
             max_usdc: '0.10',
             method: 'POST',
             body: { evil: '`code` [click](http://bad) **bold** <script>alert(1)</script>' },
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         assert.strictEqual(policy.policy, 'confirm');
         const rendered = formatConfirmationMessage('agent_pay', {}, policy.message);
         // Every Markdown metacharacter from the input must be backslash-escaped.
@@ -636,7 +636,7 @@ async function check(label, fn) {
             method: 'POST',
             // Body contains a bare-domain phishing target.
             body: { phish: 'visit attacker.evil.com today' },
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         const rendered = formatConfirmationMessage('agent_pay', {}, policy.message);
         const ZWSP = String.fromCharCode(0x200B);
         // EVERY dot in a multi-label domain gets a ZWSP. The bare-domain
@@ -658,13 +658,13 @@ async function check(label, fn) {
         const r = getConfirmationPolicy('agent_pay', {
             url: 'https://api.example.com/x', max_usdc: '0.10',
             method: 'POST', body: manyNewlines,
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         // The body might block (string body must JSON.parse), so verify
         // through the policy + render with a valid body that has newlines.
         const r2 = getConfirmationPolicy('agent_pay', {
             url: 'https://api.example.com/x', max_usdc: '0.10',
             method: 'POST', body: { k: 'long\n'.repeat(100) },  // many real \n inside JSON
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         assert.strictEqual(r2.policy, 'confirm');
         const bodyLine = r2.message.split('\n').find(l => l.startsWith('body:')) || '';
         // The body LINE (post-literalize) is bounded at body: + 200 chars.
@@ -685,7 +685,7 @@ async function check(label, fn) {
             max_usdc: '0.10',
             method: 'POST',
             body: { phish: 'http://attacker.evil.com/take-money' },
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         const rendered = formatConfirmationMessage('agent_pay', {}, policy.message);
         // R-pr370-fix-19/24/26/28: ZWSP via String.fromCharCode so the
         // literal U+200B never appears in source (matches the production
@@ -750,6 +750,7 @@ async function check(label, fn) {
         const policy = getConfirmationPolicy('wallet_set_caps', {
             per_tx_sol: '0.05`evil`',  // crafted to look like a normal decimal
         }, {
+            ledger: 'ok',
             burnerConfigured: true,
             burnerCaps: { capPerTxSol: '50000000' },
         });
@@ -762,7 +763,7 @@ async function check(label, fn) {
         const r = getConfirmationPolicy('agent_pay', {
             url: 'https://api.example.com/x', max_usdc: '0.10',
             method: 'POST', // no body
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         assert.strictEqual(r.policy, 'block');
         assert.strictEqual(r.reason, 'body_required_for_post');
     });
@@ -771,7 +772,7 @@ async function check(label, fn) {
         const r = getConfirmationPolicy('agent_pay', {
             url: 'https://api.example.com/x', max_usdc: '0.10',
             method: 'POST', body: 'not actually json',
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         assert.strictEqual(r.policy, 'block');
         assert.strictEqual(r.reason, 'body_not_json');
     });
@@ -780,7 +781,7 @@ async function check(label, fn) {
         const r = getConfirmationPolicy('agent_pay', {
             url: 'https://api.example.com/x', max_usdc: '0.10',
             method: 'POST', body: 42,
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         assert.strictEqual(r.policy, 'block');
         assert.strictEqual(r.reason, 'body_not_json');
     });
@@ -789,7 +790,7 @@ async function check(label, fn) {
         const r = getConfirmationPolicy('agent_pay', {
             url: 'https://api.example.com/x', max_usdc: '0.10',
             method: 'POST', body: { k: 'A'.repeat(10_000) },
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         assert.strictEqual(r.policy, 'block');
         assert.strictEqual(r.reason, 'body_too_large');
     });
@@ -802,7 +803,7 @@ async function check(label, fn) {
         for (const url of [undefined, null, '', 42, {}, []]) {
             const r = getConfirmationPolicy('agent_pay', {
                 url, max_usdc: '0.10', method: 'POST', body: { ok: true },
-            }, { burnerConfigured: true });
+            }, { ledger: 'ok', burnerConfigured: true });
             assert.strictEqual(r.policy, 'block', `${typeof url}: expected block, got ${JSON.stringify(r)}`);
             assert.strictEqual(r.reason, 'invalid_input');
         }
@@ -812,7 +813,7 @@ async function check(label, fn) {
         const r = getConfirmationPolicy('agent_pay', {
             url: 'not a url at all', max_usdc: '0.10',
             method: 'POST', body: { ok: true },
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         assert.strictEqual(r.policy, 'block');
         assert.strictEqual(r.reason, 'invalid_url');
     });
@@ -821,7 +822,7 @@ async function check(label, fn) {
         for (const url of ['ftp://example.com/file', 'data:text/plain,foo', 'javascript:alert(1)']) {
             const r = getConfirmationPolicy('agent_pay', {
                 url, max_usdc: '0.10', method: 'POST', body: { ok: true },
-            }, { burnerConfigured: true });
+            }, { ledger: 'ok', burnerConfigured: true });
             assert.strictEqual(r.policy, 'block', `${url}: expected block, got ${JSON.stringify(r)}`);
             assert.strictEqual(r.reason, 'non_https');
         }
@@ -836,7 +837,7 @@ async function check(label, fn) {
             const r = getConfirmationPolicy('agent_pay', {
                 url: 'http://attacker.com/x', max_usdc: '0.10',
                 method: 'POST', body: { ok: true },
-            }, { burnerConfigured: true });
+            }, { ledger: 'ok', burnerConfigured: true });
             assert.strictEqual(r.policy, 'block');
             assert.strictEqual(r.reason, 'non_https');
         } finally {
@@ -851,7 +852,7 @@ async function check(label, fn) {
             const r = getConfirmationPolicy('agent_pay', {
                 url: 'http://localhost:3000/x', max_usdc: '0.10',
                 method: 'POST', body: { ok: true },
-            }, { burnerConfigured: true });
+            }, { ledger: 'ok', burnerConfigured: true });
             assert.strictEqual(r.policy, 'confirm');
         } finally {
             if (oldEnv !== undefined) process.env.NODE_ENV = oldEnv;
@@ -866,7 +867,7 @@ async function check(label, fn) {
         const r = getConfirmationPolicy('agent_pay', {
             url: 'https://api.example.com/x', max_usdc: '0.10',
             method: 'POST', body: { ok: true },
-        }, { burnerConfigured: false });
+        }, { ledger: 'ok', burnerConfigured: false });
         assert.strictEqual(r.policy, 'block');
         assert.strictEqual(r.reason, 'burner_not_configured');
     });
@@ -874,7 +875,7 @@ async function check(label, fn) {
     await check('policy: GET unchanged (no body validation needed)', () => {
         const r = getConfirmationPolicy('agent_pay', {
             url: 'https://api.example.com/x', max_usdc: '0.10',
-        }, { burnerConfigured: true });
+        }, { ledger: 'ok', burnerConfigured: true });
         assert.strictEqual(r, 'none');
     });
 
@@ -882,7 +883,7 @@ async function check(label, fn) {
         for (const m of ['PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']) {
             const r = getConfirmationPolicy('agent_pay', {
                 url: 'https://api.example.com/x', max_usdc: '0.10', method: m,
-            }, { burnerConfigured: true });
+            }, { ledger: 'ok', burnerConfigured: true });
             assert.strictEqual(r.policy, 'block', `${m}: expected block, got ${JSON.stringify(r)}`);
             assert.strictEqual(r.reason, 'method_not_allowed');
         }
@@ -892,7 +893,7 @@ async function check(label, fn) {
         for (const m of [42, true, {}, []]) {
             const r = getConfirmationPolicy('agent_pay', {
                 url: 'https://api.example.com/x', max_usdc: '0.10', method: m,
-            }, { burnerConfigured: true });
+            }, { ledger: 'ok', burnerConfigured: true });
             assert.strictEqual(r.policy, 'block', `${typeof m}: expected block, got ${JSON.stringify(r)}`);
             assert.strictEqual(r.reason, 'method_not_allowed');
         }
@@ -918,7 +919,7 @@ async function check(label, fn) {
             const validatorErr = fromValidator.error || 'ok';
             const fromPolicy = getConfirmationPolicy('agent_pay', {
                 url: 'https://example.com', max_usdc: '0.10', method: 'POST', body,
-            }, { burnerConfigured: true });
+            }, { ledger: 'ok', burnerConfigured: true });
             const policyErr = (fromPolicy && fromPolicy.policy === 'block') ? fromPolicy.reason : 'ok';
             assert.strictEqual(validatorErr, expectedError,
                 `validator: body=${JSON.stringify(body)} expected ${expectedError}, got ${validatorErr}`);

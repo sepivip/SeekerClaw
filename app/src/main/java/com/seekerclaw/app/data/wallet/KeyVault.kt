@@ -18,6 +18,11 @@ interface KeyVault {
     /**
      * Store a 64-byte expanded Ed25519 secret key under the given id
      * (V1: id is always "burner"). Replaces any existing key.
+     *
+     * **BAT-1735: verified.** Returns only once the write is durable and the stored key reads
+     * back as this key; otherwise throws [SigningException] `storage_failure`. Called only by
+     * [BurnerWalletLifecycle] under the vault lock, between the ledger's `importing` and
+     * `active` steps.
      * Caller is KeyImporter — it normalizes 32-byte seeds and verifies
      * 64-byte pubkey-match before invoking this.
      *
@@ -77,14 +82,13 @@ interface KeyVault {
     suspend fun getPubkey(id: String): String?
 
     /**
-     * Wipe the key + any cached metadata under [id]. Idempotent.
-     * Callers (BurnerWalletScreen wipe button) MUST also clear the
-     * spend ledger and Jupiter ownership map for the wiped wallet.
+     * Wipe the key under [id]. Idempotent: an absent key is success.
      *
-     * **Side effects:** removes the persisted key file (best-effort
-     * overwrite-then-delete in the V1 impl). Returns even if the file
-     * couldn't be deleted — wipe is best-effort by design; a stuck
-     * file should not stop the user from re-importing.
+     * **BAT-1735: checked.** Returns only once removal is CONFIRMED (unlink, checked directory
+     * fsync, lstat shows it gone); otherwise throws [SigningException] `wipe_unconfirmed`. The
+     * only caller is [BurnerWalletLifecycle], which holds the vault lock and keeps the ledger in
+     * `wiping` (nothing signs) until a later "Finish wipe" confirms removal. The spending record
+     * is deleted only after this returns.
      */
     suspend fun wipe(id: String)
 }
