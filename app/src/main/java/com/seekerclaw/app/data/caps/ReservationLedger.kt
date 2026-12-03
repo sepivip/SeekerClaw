@@ -125,6 +125,9 @@ class ReservationLedger(
     fun <R> transaction(
         nowMs: () -> Long,
         budgetMs: Long = LOCK_BUDGET_MS,
+        // Runs under the lock once the change is CONFIRMED (never after NotApplied/Unconfirmed),
+        // so in-process bookkeeping that depends on it is visible before the next transaction.
+        onConfirmed: ((R) -> Unit)? = null,
         block: (read: Read, now: Long) -> Step<R>,
     ): TxResult<R> {
         if (isMainThread()) return TxResult.MainThread
@@ -153,6 +156,7 @@ class ReservationLedger(
                         }
                     }
                 }
+                onConfirmed?.invoke(step.value)
                 TxResult.Done(step.value)
             } catch (e: SafeFs.WriteNotApplied) {
                 notify = false

@@ -376,7 +376,10 @@ class CapEnforcer internal constructor(
 
     /** Move a pending reservation into today's spent total. Idempotent per process. */
     suspend fun commit(reservationId: String, @Suppress("unused") signature: String? = null): CommitResult {
-        val tx = ledger.transaction(clock) { read, now ->
+        // The disposal is recorded under the lock, so a concurrent replay sees AlreadyDisposed.
+        val tx = ledger.transaction(clock, onConfirmed = { r: CommitResult ->
+            if (r == CommitResult.Committed) rememberDisposed(reservationId, Disposal.COMMITTED)
+        }) { read, now ->
             when (read) {
                 is Read.Unreadable -> Step(Change.None, CommitResult.Failed(Reasons.LEDGER_UNREADABLE))
                 Read.Absent -> Step(Change.None, notPendingOr(reservationId, CommitResult.NotFound))
@@ -395,9 +398,7 @@ class CapEnforcer internal constructor(
             }
         }
         return when (tx) {
-            is TxResult.Done -> tx.value.also {
-                if (it == CommitResult.Committed) rememberDisposed(reservationId, Disposal.COMMITTED)
-            }
+            is TxResult.Done -> tx.value
             else -> CommitResult.Failed(failCode(tx))
         }
     }
@@ -417,7 +418,9 @@ class CapEnforcer internal constructor(
 
     /** Drop a pending reservation without spending it. Idempotent. */
     suspend fun release(reservationId: String, @Suppress("unused") reason: String): ReleaseResult {
-        val tx = ledger.transaction(clock) { read, _ ->
+        val tx = ledger.transaction(clock, onConfirmed = { r: ReleaseResult ->
+            if (r == ReleaseResult.Released) rememberDisposed(reservationId, Disposal.RELEASED)
+        }) { read, _ ->
             when (read) {
                 is Read.Unreadable -> Step(Change.None, ReleaseResult.Failed(Reasons.LEDGER_UNREADABLE))
                 Read.Absent -> Step(Change.None, ReleaseResult.Gone)
@@ -435,9 +438,7 @@ class CapEnforcer internal constructor(
             }
         }
         return when (tx) {
-            is TxResult.Done -> tx.value.also {
-                if (it == ReleaseResult.Released) rememberDisposed(reservationId, Disposal.RELEASED)
-            }
+            is TxResult.Done -> tx.value
             else -> ReleaseResult.Failed(failCode(tx))
         }
     }
@@ -449,7 +450,9 @@ class CapEnforcer internal constructor(
      */
     suspend fun sweepStale(): SweepResult {
         var removedIds: List<String> = emptyList()
-        val tx = ledger.transaction(clock) { read, now ->
+        val tx = ledger.transaction(clock, onConfirmed = { r: SweepResult ->
+            if (r is SweepResult.Swept) removedIds.forEach { rememberDisposed(it, Disposal.SWEPT) }
+        }) { read, now ->
             when (read) {
                 // Recovery is Settings-only (status reports `unreadable`); a WARN every 30 s
                 // would only flood the log.
@@ -472,7 +475,7 @@ class CapEnforcer internal constructor(
             }
         }
         return when (tx) {
-            is TxResult.Done -> tx.value.also { removedIds.forEach { rememberDisposed(it, Disposal.SWEPT) } }
+            is TxResult.Done -> tx.value
             else -> SweepResult.Failed(failCode(tx))
         }
     }

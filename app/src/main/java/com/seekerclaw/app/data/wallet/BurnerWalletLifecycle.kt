@@ -149,14 +149,24 @@ class BurnerWalletLifecycle internal constructor(
             return Result.Failed("key", "storage_failure")
         }
 
-        val step3 = ledger.transaction(clock) { read, _ ->
-            val s = (read as? Read.Present)?.state
-            if (s != null && s.lifecycle == Lifecycle.IMPORTING && s.generation == gen) {
-                Step(Change.Write(s.copy(lifecycle = Lifecycle.ACTIVE, retiredPubkey = null)), Result.Ok)
-            } else {
-                Step(Change.None, Result.Refused(Reasons.CONFLICT))
+        // Activate. The `active` rename can land while its directory sync fails (Unconfirmed):
+        // re-confirm it once with a verified rewrite, so Settings doesn't report a failed import
+        // for a burner that is in fact active. (Spending was never at risk: every later reserve
+        // makes its own verified write, so nothing signs on an activation that wasn't persisted.)
+        val activate = {
+            ledger.transaction(clock) { read, _ ->
+                val s = (read as? Read.Present)?.state
+                val ours = s != null && s.generation == gen &&
+                    (s.lifecycle == Lifecycle.IMPORTING || s.lifecycle == Lifecycle.ACTIVE)
+                if (ours) {
+                    Step(Change.Write(s!!.copy(lifecycle = Lifecycle.ACTIVE, retiredPubkey = null), confirm = true), Result.Ok)
+                } else {
+                    Step(Change.None, Result.Refused(Reasons.CONFLICT))
+                }
             }
         }
+        var step3 = activate()
+        if (step3 is TxResult.Unconfirmed) step3 = activate()
         return unlessOk(step3, "activate") ?: Result.Ok
     }
 
@@ -174,7 +184,7 @@ class BurnerWalletLifecycle internal constructor(
      * import keeps one generation while it moves from `importing` to `active` (the key changes in
      * between).
      */
-    data class SeenRecord(val generation: String?, val lifecycle: String?)
+    data class SeenRecord(val generation: String?, val lifecycle: String?, val pubkey: String? = null)
 
     private fun wipeLocked(seen: SeenRecord? = null): Result {
         // The key's identity is read while the key still decrypts and recorded in the `wiping`
@@ -188,7 +198,11 @@ class BurnerWalletLifecycle internal constructor(
         var gen = ""
         val step1 = ledger.transaction(clock) { read, _ ->
             val s = (read as? Read.Present)?.state
-            if (seen != null && (s?.generation != seen.generation || s?.lifecycle != seen.lifecycle)) {
+            // The address the screen showed must be the key this wipe removes (when both are
+            // known): an interrupted import can leave the same generation and stage while the key
+            // file changed under a screen that read the old key.
+            val keyChanged = seen?.pubkey != null && identity != null && seen.pubkey != identity
+            if (seen != null && (s?.generation != seen.generation || s?.lifecycle != seen.lifecycle || keyChanged)) {
                 return@transaction Step(Change.None, Result.Refused(Reasons.STALE))
             }
             if (s != null && s.lifecycle == Lifecycle.WIPING) {

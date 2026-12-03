@@ -246,7 +246,7 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
             }
             // The wipe carries the record this screen showed; a record that changed since
             // (an import finished before the refresh) refuses with `stale`.
-            val seen = BurnerWalletLifecycle.SeenRecord(status?.generation, status?.lifecycle)
+            val seen = BurnerWalletLifecycle.SeenRecord(status?.generation, status?.lifecycle, pubkey)
             val onWipe = { runOp("Burner wiped") { lifecycle.wipe(seen) } }
 
             if (!loaded) {

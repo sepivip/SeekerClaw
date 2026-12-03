@@ -538,16 +538,59 @@ class BurnerLifecycleFenceTest {
         val lc = rig.newLifecycle(keyVault = realVault())
         File(dir, "burner_keys").mkdirs()
         rig.keyFile.writeBytes(ByteArray(80) { it.toByte() }) // ciphertext stand-in (does not decrypt in a JVM)
-        rig.store.writeVerified(BurnerCapsState(generation = "gen-a", lifecycle = Lifecycle.ACTIVE, capDailySol = "5", capPerTxSol = "5"))
+        // Caps admit the 1,000 reserve, so the refusal below can only come from the lifecycle.
+        rig.store.writeVerified(
+            BurnerCapsState(generation = "gen-a", lifecycle = Lifecycle.ACTIVE, capDailySol = "1000000", capPerTxSol = "1000000"),
+        )
         BurnerRig.failDirSync(::isKeyDir)
 
         assertEquals(Result.Failed("key", "wipe_unconfirmed"), lc.wipe())
         assertEquals(Lifecycle.WIPING, rig.record()!!.lifecycle)
+        assertFalse("the first wipe already unlinked the key; only its directory sync failed", rig.keyFile.exists())
         rig.assertStopped("unlink not durable")
+        assertEquals(
+            CapEnforcer.ReserveResult.Rejected(CapEnforcer.Reasons.LIFECYCLE_INCOMPLETE),
+            rig.reserveResult(),
+        )
 
         BurnerRig.resetSeams()
         assertEquals(Result.Ok, lc.wipe())
         assertFalse(rig.keyFile.exists())
         assertFalse(rig.capsFile.exists())
+    }
+
+    // ------------------------------------------------------------------ round 3
+
+    private fun isCapsDir(p: java.nio.file.Path) = p.toAbsolutePath().normalize() == dir.toPath().toAbsolutePath().normalize()
+
+    /** CodeRabbit R3: the `active` rename can land while its directory sync fails. */
+    @Test
+    fun `an activation whose directory sync fails once is re-confirmed, and the import reports Ok`() {
+        val failNext = java.util.concurrent.atomic.AtomicBoolean(false)
+        val armed = java.util.concurrent.atomic.AtomicBoolean(false)
+        ReservationLedger.beforeWriteForTest = { st ->
+            if (st?.lifecycle == Lifecycle.ACTIVE && armed.compareAndSet(false, true)) failNext.set(true)
+        }
+        BurnerRig.failDirSync { p -> isCapsDir(p) && failNext.getAndSet(false) }
+
+        assertEquals(Result.Ok, rig.lifecycle.import(key(1), pub(1)))
+        assertTrue("the activation's first sync really failed", armed.get())
+        assertEquals(Lifecycle.ACTIVE, rig.record()!!.lifecycle)
+    }
+
+    /** CodeRabbit R3: same generation and stage, but the key the screen showed is not the key on disk. */
+    @Test
+    fun `a wipe whose shown address differs from the key on disk is refused, the matching one proceeds`() {
+        val r = rig.activeBurner(1)
+        rig.vault.wipeMode = BurnerRig.WipeMode.OK
+
+        val wrongKey = BurnerWalletLifecycle.SeenRecord(r.generation, Lifecycle.ACTIVE, pub(9))
+        assertEquals(Result.Refused(Reasons.STALE), rig.lifecycle.wipe(wrongKey))
+        assertTrue("the key is untouched", rig.keyFile.exists())
+        assertEquals(r, rig.record())
+
+        val shown = BurnerWalletLifecycle.SeenRecord(r.generation, Lifecycle.ACTIVE, pub(1))
+        assertEquals(Result.Ok, rig.lifecycle.wipe(shown))
+        assertFalse(rig.keyFile.exists())
     }
 }
