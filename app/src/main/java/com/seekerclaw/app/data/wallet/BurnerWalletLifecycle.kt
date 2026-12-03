@@ -87,6 +87,7 @@ class BurnerWalletLifecycle internal constructor(
         const val NOT_RECOVERABLE = "not_recoverable"
         const val CONFLICT = "conflict"
         const val STALE = "stale"
+        const val KEY_UNREADABLE = "key_unreadable"
         const val MAIN_THREAD = "main_thread"
     }
 
@@ -184,7 +185,13 @@ class BurnerWalletLifecycle internal constructor(
      * import keeps one generation while it moves from `importing` to `active` (the key changes in
      * between).
      */
-    data class SeenRecord(val generation: String?, val lifecycle: String?, val pubkey: String? = null)
+    data class SeenRecord(
+        val generation: String?,
+        val lifecycle: String?,
+        val pubkey: String? = null,
+        /** Whether the screen saw a record file at all (an unreadable one counts); null = not checked. */
+        val recordPresent: Boolean? = null,
+    )
 
     private fun wipeLocked(seen: SeenRecord? = null): Result {
         // The key's identity is read while the key still decrypts and recorded in the `wiping`
@@ -252,7 +259,7 @@ class BurnerWalletLifecycle internal constructor(
      * again, never starts a ledger for that key, and an import of the same pubkey is refused.
      * Ends when a later wipe confirms removal or a different key is imported.
      */
-    fun retire(): Result = fenced {
+    fun retire(seen: SeenRecord? = null): Result = fenced {
         val pubkey = try {
             runBlocking { keyVault.getPubkey(BURNER_ID) }
         } catch (_: Exception) {
@@ -260,7 +267,15 @@ class BurnerWalletLifecycle internal constructor(
         }
         val tx = ledger.transaction(clock) { read, _ ->
             val s = (read as? Read.Present)?.state
-            if (s != null && s.lifecycle == Lifecycle.WIPING) {
+            // Codex G2: retire only the wipe the user saw (same generation and stage, and the
+            // same key when both are known), never a newer one that started since.
+            val stale = seen != null && (
+                s?.generation != seen.generation || s?.lifecycle != seen.lifecycle ||
+                    (seen.pubkey != null && pubkey != null && seen.pubkey != pubkey)
+                )
+            if (stale) {
+                Step(Change.None, Result.Refused(Reasons.STALE))
+            } else if (s != null && s.lifecycle == Lifecycle.WIPING) {
                 Step(
                     Change.Write(s.copy(lifecycle = Lifecycle.RETIRED, retiredPubkey = pubkey ?: s.retiredPubkey)),
                     Result.Ok,
@@ -277,15 +292,30 @@ class BurnerWalletLifecycle internal constructor(
      * when the ledger is missing but a key is present. Writes caps 0, a new generation, `active`,
      * and blocks burner spending until the next UTC midnight (a caps save keeps the hold).
      */
-    fun startNewRecord(): Result = fenced {
+    fun startNewRecord(seen: SeenRecord? = null): Result = fenced {
+        // Codex G2: the new record is tied to the key the user saw. Read the key's identity under
+        // the vault lock; if the screen couldn't show it, or it changed, refuse rather than
+        // silently starting a record for whatever key is there now.
+        val identity = try {
+            runBlocking { keyVault.getPubkey(BURNER_ID) }
+        } catch (_: Exception) {
+            null
+        }
         val tx = ledger.transaction(clock) { read, now ->
             val allowed = when (read) {
                 is Read.Unreadable -> true
                 Read.Absent -> keyFileState() == KeyFileState.PRESENT
                 is Read.Present -> false
             }
+            val sawRecord = read !is Read.Absent
             if (!allowed) {
                 Step(Change.None, Result.Refused(Reasons.NOT_RECOVERABLE))
+            } else if (seen != null && seen.recordPresent != null && seen.recordPresent != sawRecord) {
+                Step(Change.None, Result.Refused(Reasons.STALE))
+            } else if (seen != null && (seen.pubkey == null || identity == null)) {
+                Step(Change.None, Result.Refused(Reasons.KEY_UNREADABLE))
+            } else if (seen != null && seen.pubkey != identity) {
+                Step(Change.None, Result.Refused(Reasons.STALE))
             } else {
                 Step(
                     Change.Write(

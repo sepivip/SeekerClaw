@@ -139,7 +139,7 @@ async function wouldReserve(name, atomicAmount, statusOverride) {
 const SOL_DECIMALS = 9;
 const USDC_DECIMALS = 6;
 // The capped-asset matchers live in a pure module shared with confirmation/policy.js.
-const { USDC_MINT, isSol: _isSol, isUsdc: _isUsdc, isCappedAssetSpend } = require('./capped-assets');
+const { USDC_MINT, isSol: _isSol, isUsdc: _isUsdc } = require('./capped-assets');
 
 // BAT-582 R10: maximum total length for a decimal-string monetary input.
 // V8's BigInt construction is O(n²) in digit count. SOL has 9 decimals
@@ -149,6 +149,10 @@ const { USDC_MINT, isSol: _isSol, isUsdc: _isUsdc, isCappedAssetSpend } = requir
 // of its own, so we MUST bound here BEFORE it runs to avoid
 // catastrophic-backtracking-class behavior on degenerate inputs.
 const _MAX_DECIMAL_INPUT_LEN = 40;
+
+// BAT-1735: the spend tools routeFor serves. A blocked ledger stops every one of them, whatever
+// the asset. Same set the confirmation gate routes (policy.js has no bridge / config deps).
+const { SOLANA_WRITE_TOOLS: SPEND_TOOLS } = require('../confirmation/policy');
 
 function _decimalToAtomic(decimal, decimals) {
     if (decimal == null) return null;
@@ -296,13 +300,16 @@ function _principalForTool(toolName, args) {
  * Decide which wallet should service `toolName` with `args`.
  *
  * Algorithm:
- *   1. Compute principal via _principalForTool. If null (non-spending or
- *      uncapped asset), fall back conservatively to the MAIN wallet.
+ *   1. Compute principal via _principalForTool. If null and the tool is not
+ *      one of the five spend tools (SOLANA_WRITE_TOOLS), route MAIN.
  *   2. Read /burner/status ONCE (or use statusOverride).
  *      BAT-1735: the ledger is checked FIRST. A failed status call or a
  *      ledger other than ok/retired → routing="burner", underCap=false,
  *      ledgerBlocked=true, reason=<block code>, message=<repair step>.
- *      This is a STOP: no caller may turn it into a main route.
+ *      This is a STOP: no caller may turn it into a main route. It applies to
+ *      spend tools with NO capped principal too (uncapped input such as
+ *      BONK→JUP, or an unparseable amount): principalAtomic/capName are null.
+ *      With ledger ok/retired those keep the main route (no_capped_principal).
  *   3. Ledger ok/retired and burner NOT configured → routing="main",
  *      underCap=true (caller goes through MWA + confirmation).
  *   4. Run wouldReserve against per-tx + daily caps. If both pass →
@@ -332,8 +339,12 @@ function _principalForTool(toolName, args) {
 async function routeFor(toolName, args, statusOverride) {
     const principal = _principalForTool(toolName, args);
 
-    // Non-spending tools or uncapped assets → main path; let MWA handle.
-    if (!principal) {
+    // Non-spending tools → main path; let MWA handle. BAT-1735 (Codex, PR #477):
+    // a SPEND tool with no capped principal (uncapped asset, or a capped amount
+    // that doesn't parse) still reads the ledger first — while burner spending is
+    // stopped it STOPS too. The main route for it is only taken on a ledger that
+    // is ok / retired; an explicit main selection is handled by the callers.
+    if (!principal && !SPEND_TOOLS.has(toolName)) {
         return {
             routingDecision: 'main',
             underCap: true,
@@ -361,13 +372,24 @@ async function routeFor(toolName, args, statusOverride) {
         return {
             routingDecision: 'burner',
             underCap: false,
-            principalAtomic: principal.principalAtomic.toString(),
-            capName: principal.capName,
+            principalAtomic: principal ? principal.principalAtomic.toString() : null,
+            capName: principal ? principal.capName : null,
             reason: ls.blockReason,
             ledgerBlocked: true,
             ledger: ls.ledger,
             spendBlockedUntilMs: ls.spendBlockedUntilMs,
             message: ledgerMessage(ls.blockReason, ls.spendBlockedUntilMs),
+        };
+    }
+
+    // Ledger ok / retired and no capped principal → the uncapped main route (unchanged).
+    if (!principal) {
+        return {
+            routingDecision: 'main',
+            underCap: true,
+            principalAtomic: null,
+            capName: null,
+            reason: 'no_capped_principal',
         };
     }
 
@@ -431,7 +453,6 @@ async function routeFor(toolName, args, statusOverride) {
 module.exports = {
     wouldReserve,
     routeFor,
-    isCappedAssetSpend,
     CAP_MAP,
     GENUINE_OVER_CAP_REASONS,
     isGenuineOverCap,

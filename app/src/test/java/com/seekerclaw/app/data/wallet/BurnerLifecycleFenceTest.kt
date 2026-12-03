@@ -593,4 +593,72 @@ class BurnerLifecycleFenceTest {
         assertEquals(Result.Ok, rig.lifecycle.wipe(shown))
         assertFalse(rig.keyFile.exists())
     }
+
+    // ------------------------------------------------------------------ Codex diff review (3f5f00bd)
+
+    /** G3: only confirmed absence of BOTH record and key is "no burner". */
+    @Test
+    fun `an active record whose key file is gone reports unavailable, not no-burner`() {
+        rig.activeBurner(1)
+        assertEquals(LedgerStatus.OK, rig.enforcer.status().ledger)
+        assertTrue(rig.keyFile.delete())
+        assertEquals(LedgerStatus.UNAVAILABLE, rig.enforcer.status().ledger)
+        // Both gone is the genuine no-burner state.
+        assertTrue(rig.capsFile.delete())
+        assertEquals(LedgerStatus.OK, rig.enforcer.status().ledger)
+    }
+
+    /** G2: a delayed Retire from a stale screen must not retire a newer wipe. */
+    @Test
+    fun `a stale Retire is refused against a newer wiping generation, the shown one retires`() {
+        rig.activeBurner(1)
+        rig.vault.wipeMode = BurnerRig.WipeMode.FAIL_KEEP
+        assertEquals(Result.Failed("key", "wipe_unconfirmed"), rig.lifecycle.wipe())
+        val shown = rig.record()!!
+        assertEquals(Lifecycle.WIPING, shown.lifecycle)
+        val seenOld = BurnerWalletLifecycle.SeenRecord(shown.generation, Lifecycle.WIPING, pub(1), true)
+        // Meanwhile: the wipe finishes, a new key is imported, and its wipe also stalls.
+        rig.vault.wipeMode = BurnerRig.WipeMode.OK
+        assertEquals(Result.Ok, rig.lifecycle.wipe())
+        rig.activeBurner(2)
+        rig.vault.wipeMode = BurnerRig.WipeMode.FAIL_KEEP
+        assertEquals(Result.Failed("key", "wipe_unconfirmed"), rig.lifecycle.wipe())
+        val newer = rig.record()!!
+        assertNotEquals(shown.generation, newer.generation)
+
+        assertEquals(Result.Refused(Reasons.STALE), rig.lifecycle.retire(seenOld))
+        assertEquals("the newer wipe is untouched", newer, rig.record())
+
+        val seenNew = BurnerWalletLifecycle.SeenRecord(newer.generation, Lifecycle.WIPING, pub(2), true)
+        assertEquals(Result.Ok, rig.lifecycle.retire(seenNew))
+        assertEquals(Lifecycle.RETIRED, rig.record()!!.lifecycle)
+    }
+
+    /** G2: Reset / Start new record is tied to the key and record state the user saw. */
+    @Test
+    fun `a stale Reset is refused for a changed key or recovery state, the shown one proceeds`() {
+        rig.activeBurner(1)
+        assertTrue(rig.capsFile.delete()) // RECORD_MISSING: key present, no record
+        val sawKey1 = BurnerWalletLifecycle.SeenRecord(null, null, pub(1), false)
+        rig.keyFile.writeBytes(key(2)) // the key changed since the screen loaded
+
+        assertEquals(Result.Refused(Reasons.STALE), rig.lifecycle.startNewRecord(sawKey1))
+        assertFalse("nothing written", rig.capsFile.exists())
+        // A screen that could not read the key can't tie a record to it.
+        assertEquals(
+            Result.Refused(Reasons.KEY_UNREADABLE),
+            rig.lifecycle.startNewRecord(BurnerWalletLifecycle.SeenRecord(null, null, null, false)),
+        )
+        // A screen that saw an unreadable record, while there is now none, is stale.
+        assertEquals(
+            Result.Refused(Reasons.STALE),
+            rig.lifecycle.startNewRecord(BurnerWalletLifecycle.SeenRecord(null, null, pub(2), true)),
+        )
+        assertFalse(rig.capsFile.exists())
+
+        assertEquals(Result.Ok, rig.lifecycle.startNewRecord(BurnerWalletLifecycle.SeenRecord(null, null, pub(2), false)))
+        val r = rig.record()!!
+        assertEquals(Lifecycle.ACTIVE, r.lifecycle)
+        assertTrue("spending held until the next UTC midnight", r.spendBlockedUntilMs > 0)
+    }
 }

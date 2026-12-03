@@ -33,7 +33,7 @@ async function _burnerPubkeyOrStop(timeoutMs = 5000) {
     if (ls.blockReason) {
         return { stop: { error: ls.blockReason, reason: ledgerMessage(ls.blockReason, ls.spendBlockedUntilMs) } };
     }
-    if (!ls.configured || !bs.pubkey) {
+    if (!ls.configured || typeof bs.pubkey !== 'string' || !bs.pubkey) {
         return {
             stop: {
                 error: 'burner_not_configured',
@@ -1657,6 +1657,12 @@ const handlers = {
             }
         } else { // auto
             if (!isUsdc) {
+                // BAT-1735 (Codex, PR #477): an uncapped token routes main only while the
+                // burner spending record is usable; a stopped record stops it here too
+                // (only an explicit source="main" proceeds, which never reaches this branch).
+                const uncappedHint = await routeFor('solana_send_token', input);
+                const uncappedLedgerStop = _ledgerStop(uncappedHint);
+                if (uncappedLedgerStop) return uncappedLedgerStop;
                 routingHint = { routingDecision: 'main', underCap: true };
             } else {
                 routingHint = await routeFor('solana_send_token', input);
@@ -1975,7 +1981,12 @@ const handlers = {
                     if (convLs.blockReason) {
                         return { error: convLs.blockReason, reason: ledgerMessage(convLs.blockReason, convLs.spendBlockedUntilMs) };
                     }
-                    if (convLs.configured && bs.pubkey) {
+                    // A burner that decrypts but reports no pubkey is not a confirmed "no
+                    // burner": stop instead of swapping from main (Codex, PR #477).
+                    if (convLs.configured && (typeof bs.pubkey !== 'string' || !bs.pubkey)) {
+                        return { error: 'ledger_unavailable', reason: ledgerMessage('ledger_unavailable') };
+                    }
+                    if (convLs.configured) {
                         // Codex v2 #6: fee-bearing / unparseable Token-2022 input → refuse
                         // (main can't hold the token either, so this is a hard stop).
                         const t2022 = require('../wallet/token2022-mint');

@@ -69,6 +69,8 @@ const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const RECIPIENT = 'Vote111111111111111111111111111111111111111';
 const MAIN_PUBKEY = 'Stake11111111111111111111111111111111111111';
 const BURNER_PUBKEY = '11111111111111111111111111111112';
+const BONK_MINT = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
+const JUP_MINT = 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN';
 let mainWalletTouches = [];   // ensureWalletAuthorized / execute calls = main-wallet signing path
 let jupiterNetworkCalls = [];
 const solanaPath = require.resolve(path.join(BUNDLE, 'solana.js'));
@@ -83,7 +85,11 @@ require.cache[solanaPath] = {
             }
             if (method === 'sendTransaction') return 'BURNER-RPC-SIG';
             if (method === 'getBalance') return { value: 1_000_000_000 };
-            if (method === 'getTokenAccountsByOwner') return { value: [] };
+            if (method === 'getTokenAccountsByOwner') {
+                // Any SPL holding is reported as 1000 tokens so a healthy uncapped swap (section G)
+                // passes its balance pre-check and reaches the Jupiter order call.
+                return { value: [{ account: { data: { parsed: { info: { tokenAmount: { uiAmountString: '1000' } } } } } }] };
+            }
             return {};
         },
         base58Encode: (b) => Buffer.from(b).toString('hex'),
@@ -92,6 +98,9 @@ require.cache[solanaPath] = {
             const s = String(sym || '').toUpperCase();
             if (s === 'SOL') return { symbol: 'SOL', address: SOL_MINT, decimals: 9 };
             if (s === 'USDC') return { symbol: 'USDC', address: USDC_MINT, decimals: 6 };
+            // Codex PR #477: genuinely uncapped inputs (BONK→JUP) must resolve so the handler reaches routing.
+            if (s === 'BONK') return { symbol: 'BONK', address: BONK_MINT, decimals: 5 };
+            if (s === 'JUP') return { symbol: 'JUP', address: JUP_MINT, decimals: 6 };
             return null;
         },
         jupiterQuote: async () => { jupiterNetworkCalls.push('quote'); return {}; },
@@ -215,6 +224,10 @@ BLOCKING.push({ label: 'status call returns null', code: 'bridge_unreachable', f
 BLOCKING.push({ label: 'reply omits ledger (configured true)', code: 'ledger_unavailable', failure: true, impl: () => { const s = fullStatus('ok', true); delete s.ledger; return s; } });
 BLOCKING.push({ label: 'reply omits ledger (configured false)', code: 'ledger_unavailable', failure: true, impl: () => ({ configured: false }) });
 BLOCKING.push({ label: 'reply has unknown ledger "frozen"', code: 'ledger_unavailable', failure: true, impl: () => fullStatus('frozen', true) });
+// Codex PR #477: ledger "ok" with a missing / non-boolean `configured` is not a confirmed "no burner".
+BLOCKING.push({ label: 'ledger ok / configured missing', code: 'ledger_unavailable', failure: true, impl: () => { const s = fullStatus('ok', true); delete s.configured; return s; } });
+BLOCKING.push({ label: 'ledger ok / configured "true" (string)', code: 'ledger_unavailable', failure: true, impl: () => ({ ...fullStatus('ok', true), configured: 'true' }) });
+BLOCKING.push({ label: 'ledger ok / configured null', code: 'ledger_unavailable', failure: true, impl: () => ({ ...fullStatus('ok', false), configured: null }) });
 
 // Capped-principal spend calls (amounts all well UNDER the caps above, so only the ledger can stop them).
 const SPENDS = [
@@ -542,6 +555,119 @@ async function gate(tool, args, triggerV2 = false) {
             assert.ok(!r.error, JSON.stringify(r));
             assert.ok(endpoints().includes('/solana/sign'), 'explicit main must reach the MWA signer');
             assertNoBurnerMutation('explicit main send');
+        });
+    }
+
+    // ════ G. Genuinely uncapped inputs (Codex, PR #477) ══════════════════════
+    // A VALID uncapped input (BONK→JUP, a non-USDC mint) has no capped principal. Pre-fix routeFor
+    // returned main before reading the status, and the gate let that route through on a blocked
+    // ledger. V2.2 parks wallet-less swap / Trigger / DCA while the ledger is unusable; only an
+    // explicit main selection on a send tool stays open. Healthy ledger: unchanged main route.
+    console.log('\nG. uncapped inputs (BONK→JUP, non-USDC mint)');
+    const UNCAPPED = [
+        { tool: 'solana_swap', args: { inputToken: 'BONK', outputToken: 'JUP', amount: 5 }, name: 'solana_swap BONK→JUP',
+            run: (x = {}) => H.solana_swap({ inputToken: 'BONK', outputToken: 'JUP', amount: 5, ...x }) },
+        { tool: 'jupiter_trigger_create', args: { inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPrice: 1 }, name: 'jupiter_trigger_create V1 BONK→JUP',
+            run: (x = {}) => H.jupiter_trigger_create({ inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPrice: 1, ...x }) },
+        { tool: 'jupiter_trigger_create', args: { inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPriceUsd: 1, triggerMint: JUP_MINT }, name: 'jupiter_trigger_create V2 BONK→JUP', triggerV2: true,
+            run: (x = {}) => { CFG.useTriggerV2 = true; return H.jupiter_trigger_create({ inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPriceUsd: 1, triggerMint: JUP_MINT, ...x }); } },
+        { tool: 'jupiter_dca_create', args: { inputToken: 'BONK', outputToken: 'JUP', amountPerCycle: 5, totalCycles: 3, cycleInterval: 'daily' }, name: 'jupiter_dca_create BONK→JUP',
+            run: (x = {}) => H.jupiter_dca_create({ inputToken: 'BONK', outputToken: 'JUP', amountPerCycle: 5, totalCycles: 3, cycleInterval: 'daily', ...x }) },
+        { tool: 'solana_send_token', args: { to: RECIPIENT, mint: BONK_MINT, amount: '5' }, name: 'solana_send_token BONK (no source)',
+            run: (x = {}) => H.solana_send_token({ to: RECIPIENT, mint: BONK_MINT, amount: '5', ...x }) },
+    ];
+    const jupiterOrders = () => jupiterNetworkCalls.filter(p => !/\/ultra\/v1\/shield/.test(String(p)));
+    for (const u of UNCAPPED) {
+        for (const st of BLOCKING) {
+            await check(`G routeFor(${u.name}) [${st.label}] → stop ${st.code}, never main`, async () => {
+                statusImpl = st.impl;
+                const r = await routeFor(u.tool, u.args);
+                assert.strictEqual(r.routingDecision, 'burner', JSON.stringify(r));
+                assert.strictEqual(r.ledgerBlocked, true);
+                assert.strictEqual(r.reason, st.code);
+                assert.strictEqual(r.principalAtomic, null);
+                assertNoMainMention(r.message, 'routeFor uncapped');
+            });
+            for (const extra of [{}, { _allowMainFallback: true }]) {
+                const tag = extra._allowMainFallback ? ' + _allowMainFallback' : '';
+                await check(`G gate(${u.name}${tag}) [${st.label}] → block ${st.code}`, async () => {
+                    statusImpl = st.impl;
+                    const { policy } = await gate(u.tool, { ...u.args, ...extra }, u.triggerV2 === true);
+                    assert.strictEqual(policy.policy, 'block', JSON.stringify(policy));
+                    assert.strictEqual(policy.reason, st.code);
+                    assert.notStrictEqual(policy.wallet, 'main');
+                    assertNoMainMention(policy.message, 'gate uncapped');
+                });
+                await check(`G handler ${u.name}${tag} [${st.label}] → error ${st.code}, no Jupiter order, no MWA`, async () => {
+                    statusImpl = st.impl;
+                    const r = await u.run(extra);
+                    assert.strictEqual(r && r.error, st.code, JSON.stringify(r));
+                    assertNoMainMention(r.reason, u.name);
+                    assertNoMainWallet(u.name);
+                    assertNoBurnerMutation(u.name);
+                    assert.deepStrictEqual(jupiterOrders(), [], `no Jupiter order call on a stop: ${jupiterOrders().join(', ')}`);
+                });
+            }
+        }
+        // Healthy ledger, burner configured or not: the uncapped main route is unchanged.
+        for (const [label, impl] of [['ledger ok / configured true', () => fullStatus('ok', true)], ['ledger ok / configured false', () => fullStatus('ok', false)]]) {
+            await check(`G healthy ${u.name} [${label}] → routeFor main no_capped_principal; gate confirm; handler proceeds`, async () => {
+                statusImpl = impl;
+                const r = await routeFor(u.tool, u.args);
+                assert.strictEqual(r.routingDecision, 'main', JSON.stringify(r));
+                assert.strictEqual(r.reason, 'no_capped_principal');
+                assert.strictEqual(r.ledgerBlocked, undefined);
+                const { policy } = await gate(u.tool, u.args, u.triggerV2 === true);
+                assert.strictEqual(policy.policy, 'confirm', JSON.stringify(policy));
+                // With a burner on, a main-routed send names the wallet; a swap stays unlabeled (BAT-1057).
+                const configured = impl().configured === true;
+                const expectWallet = configured && u.tool !== 'solana_swap' ? 'main' : undefined;
+                assert.strictEqual(policy.wallet, expectWallet, JSON.stringify(policy));
+                reset(); statusImpl = impl;
+                if (u.triggerV2) CFG.useTriggerV2 = true;
+                const h = await u.run();
+                assert.ok(!(h && typeof h.error === 'string' && /^(ledger_|bridge_unreachable|lifecycle_incomplete|record_missing|recovery_hold)/.test(h.error)), JSON.stringify(h));
+                // Proves the G stop tripwire is live: on a healthy ledger the handler gets past routing
+                // to a Jupiter order call or the MWA signer.
+                const progressed = jupiterOrders().length > 0 || endpoints().some(e => MWA_RE.test(e)) || mainWalletTouches.length > 0;
+                assert.ok(progressed, `healthy ${u.name} must reach Jupiter or MWA: ${JSON.stringify(h)} bridge=${endpoints().join(',')}`);
+                assertNoBurnerMutation(`healthy ${u.name}`);
+            });
+        }
+    }
+    // BAT-1057 held-token conversion (BONK→USDC): a burner that decrypts but reports no usable
+    // pubkey is not a confirmed "no burner" — the conversion stops instead of becoming a main swap.
+    for (const [label, pubkey] of [['pubkey missing', undefined], ['pubkey null', null], ['pubkey empty', ''], ['pubkey non-string', 42]]) {
+        await check(`G conversion BONK→USDC [ledger ok / configured true / ${label}] → ledger_unavailable, no Jupiter order, no MWA`, async () => {
+            statusImpl = () => ({ ...fullStatus('ok', true), pubkey });
+            const r = await H.solana_swap({ inputToken: 'BONK', outputToken: 'USDC', amount: 5 });
+            assert.strictEqual(r && r.error, 'ledger_unavailable', JSON.stringify(r));
+            assert.deepStrictEqual(jupiterOrders(), [], `no Jupiter order call: ${jupiterOrders().join(', ')}`);
+            assertNoMainWallet('conversion no pubkey');
+            assertNoBurnerMutation('conversion no pubkey');
+        });
+    }
+    await check('G conversion BONK→USDC [ledger ok / configured false] → ordinary main swap proceeds (control)', async () => {
+        statusImpl = () => fullStatus('ok', false);
+        const r = await H.solana_swap({ inputToken: 'BONK', outputToken: 'USDC', amount: 5 });
+        assert.ok(jupiterOrders().length > 0, `must reach the Jupiter order call: ${JSON.stringify(r)}`);
+        assertNoBurnerMutation('conversion control');
+    });
+
+    // Explicit main on an uncapped send_token stays open under a stop: gate confirm wallet:"main",
+    // handler goes to the main wallet (never a ledger code, never a burner mutation).
+    for (const st of BLOCKING) {
+        await check(`G solana_send_token BONK source:"main" [${st.label}] → gate confirm wallet:"main"; handler not stopped`, async () => {
+            statusImpl = st.impl;
+            const args = { to: RECIPIENT, mint: BONK_MINT, amount: '5', source: 'main' };
+            const { policy } = await gate('solana_send_token', args);
+            assert.strictEqual(policy.policy, 'confirm', JSON.stringify(policy));
+            assert.strictEqual(policy.wallet, 'main');
+            reset(); statusImpl = st.impl;
+            const r = await H.solana_send_token(args);
+            assert.ok(!(r && r.error === st.code), `explicit main must not be ledger-stopped: ${JSON.stringify(r)}`);
+            assert.ok(!endpoints().includes('/burner/status'), 'explicit main never reads the burner status');
+            assertNoBurnerMutation('explicit main send_token BONK');
         });
     }
 

@@ -246,7 +246,7 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
             }
             // The wipe carries the record this screen showed; a record that changed since
             // (an import finished before the refresh) refuses with `stale`.
-            val seen = BurnerWalletLifecycle.SeenRecord(status?.generation, status?.lifecycle, pubkey)
+            val seen = BurnerWalletLifecycle.SeenRecord(status?.generation, status?.lifecycle, pubkey, status?.recordPresent)
             val onWipe = { runOp("Burner wiped") { lifecycle.wipe(seen) } }
 
             if (!loaded) {
@@ -292,7 +292,7 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                         enabled = !busy,
                         actions = listOf(
                             "Finish wipe" to onWipe,
-                            "Retire this key" to { runOp("Burner retired") { lifecycle.retire() } },
+                            "Retire this key" to { runOp("Burner retired") { lifecycle.retire(seen) } },
                         ),
                     )
                 }
@@ -330,7 +330,7 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                             pubkey = pubkey,
                             onConfirm = {
                                 confirmNew = false
-                                runOp("New spending record started") { lifecycle.startNewRecord() }
+                                runOp("New spending record started") { lifecycle.startNewRecord(seen) }
                             },
                             onDismiss = { confirmNew = false },
                         )
@@ -353,7 +353,7 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                             pubkey = pubkey,
                             onConfirm = {
                                 confirmReset = false
-                                runOp("Spending record reset") { lifecycle.startNewRecord() }
+                                runOp("Spending record reset") { lifecycle.startNewRecord(seen) }
                             },
                             onDismiss = { confirmReset = false },
                         )
@@ -378,11 +378,17 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                 ScreenMode.UNAVAILABLE -> {
                     RecoveryCard(
                         title = "Burner status unavailable",
-                        body = "The burner's key or spending record could not be checked. Nothing signs " +
-                            "until it can. Try again.",
+                        body = "The burner's key or spending record could not be checked, or they don't " +
+                            "match (a spending record with no key). Nothing signs until this is resolved. " +
+                            "Try again; if it persists, wipe the burner.",
                         enabled = !busy,
                         actions = listOf("Try again" to { refreshKey += 1 }),
                     )
+                    // A record that exists can always be wiped: wipe works over any record and a
+                    // missing key counts as removed.
+                    if (status?.recordPresent == true) {
+                        RecoveryWipe(pubkey = pubkey, enabled = !busy, onWipe = onWipe)
+                    }
                 }
             }
 
@@ -864,6 +870,8 @@ private fun lifecycleMessage(r: BurnerWalletLifecycle.Result, okMsg: String): St
         BurnerWalletLifecycle.Reasons.WIPE_INCOMPLETE -> "Finish the wipe before importing a key"
         BurnerWalletLifecycle.Reasons.RETIRED_KEY -> "This key was retired and can't be imported again. Use a different key."
         BurnerWalletLifecycle.Reasons.STALE -> "The burner changed since this screen loaded. Check it and try again."
+        BurnerWalletLifecycle.Reasons.KEY_UNREADABLE ->
+            "The burner key can't be read, so a new spending record can't be tied to it. Wipe the burner instead."
         BurnerWalletLifecycle.Reasons.RETIRED_KEY_UNKNOWN ->
             "The retired key couldn't be identified, so no key can be imported until it is removed. Tap Finish wipe."
         BurnerWalletLifecycle.Reasons.RECORD_MISSING -> "The spending record is missing: start a new record or wipe first"

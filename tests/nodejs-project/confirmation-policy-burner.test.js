@@ -229,10 +229,12 @@ expect('solana_swap', { inputToken: 'PYUSD', outputToken: 'SOL', amount: 0.5 }, 
         'ai.js sets walletState.triggerV2 for jupiter_trigger_create');
 }
 
-// ── BAT-1735 (CodeRabbit, PR #477): an unparseable amount on a CAPPED asset is not "uncapped" ─
-// A JSON number below 1e-6 stringifies as "5e-7", so routeFor returns main / no_capped_principal
-// without reading the ledger. While burner spending is stopped that must block like any burner
-// spend; only a genuinely uncapped asset keeps its main route.
+// ── BAT-1735 (CodeRabbit + Codex, PR #477): a stopped ledger blocks EVERY spend-tool call ─
+// A JSON number below 1e-6 stringifies as "5e-7" (no capped principal), and a genuinely uncapped
+// input (BONK→JUP, a non-USDC mint) has none either. While burner spending is stopped all of them
+// block — Codex: V2.2 parks wallet-less swap / Trigger / DCA on an unusable ledger, and the
+// approved main exception is an explicit main selection only. The routeReason fixtures below
+// (`main` / `no_capped_principal`) are the pre-fix shape that used to open the exception.
 {
     const stopped = {
         ledger: 'lifecycle_incomplete', ledgerBlockReason: 'lifecycle_incomplete',
@@ -248,11 +250,29 @@ expect('solana_swap', { inputToken: 'PYUSD', outputToken: 'SOL', amount: 0.5 }, 
     blocked('solana_send_token', { to: 'x', mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', amount: 1e-9 }, 'dust USDC send_token');
     blocked('solana_swap', { inputToken: 'SOL', outputToken: 'BONK', amount: 5e-7 }, 'dust SOL swap');
     blocked('jupiter_trigger_create', { inputToken: 'USDC', outputToken: 'SOL', inputAmount: 1e-9 }, 'dust USDC trigger');
-    // Genuinely uncapped assets keep their main route (unchanged behaviour).
-    const r1 = expect('solana_send_token', { to: 'x', mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263', amount: 5 },
-        stopped, 'confirm', 'uncapped SPL send_token');
-    if (r1.wallet !== 'main') fail(`uncapped SPL send_token should name the main wallet: ${JSON.stringify(r1)}`);
-    expect('solana_swap', { inputToken: 'BONK', outputToken: 'JUP', amount: 5 }, stopped, 'confirm', 'uncapped swap input');
+    // Genuinely uncapped inputs block too (Codex, PR #477) — no implicit principal-null exception.
+    const BONK = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
+    blocked('solana_send_token', { to: 'x', mint: BONK, amount: '5' }, 'uncapped SPL send_token, no source');
+    blocked('solana_send_token', { to: 'x', mint: BONK, amount: '5', source: 'auto', _allowMainFallback: true }, 'uncapped SPL send_token, auto + _allowMainFallback');
+    blocked('solana_swap', { inputToken: 'BONK', outputToken: 'JUP', amount: 5 }, 'uncapped swap input');
+    blocked('solana_swap', { inputToken: 'BONK', outputToken: 'JUP', amount: 5, _allowMainFallback: true }, 'uncapped swap input + _allowMainFallback');
+    blocked('jupiter_trigger_create', { inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPrice: 1 }, 'uncapped V1 trigger');
+    blocked('jupiter_dca_create', { inputToken: 'BONK', outputToken: 'JUP', amountPerCycle: 5, totalCycles: 3, cycleInterval: 'daily' }, 'uncapped DCA');
+    {
+        const ws = { ...stopped, triggerV2: true };
+        const r = expect('jupiter_trigger_create', { inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPriceUsd: 1, _allowMainFallback: true }, ws, 'block', 'uncapped V2 trigger + _allowMainFallback');
+        if (r.reason !== 'lifecycle_incomplete') fail(`uncapped V2 trigger block reason ${r.reason}`);
+    }
+    // The explicit main selection stays open for an uncapped send_token, naming the Main wallet.
+    const r1 = expect('solana_send_token', { to: 'x', mint: BONK, amount: '5', source: 'main' },
+        { ...stopped, routeReason: 'explicit_main' }, 'confirm', 'uncapped SPL send_token, source:"main"');
+    if (r1.wallet !== 'main') fail(`explicit-main send_token should name the main wallet: ${JSON.stringify(r1)}`);
+    // Healthy ledger: the uncapped main route is unchanged (confirm; swap unlabeled — BAT-1057).
+    const healthy = { ledger: 'ok', ledgerBlockReason: null, burnerConfigured: true, routingDecision: 'main', routeReason: 'no_capped_principal', underCap: true };
+    const h1 = expect('solana_send_token', { to: 'x', mint: BONK, amount: '5' }, healthy, 'confirm', 'healthy: uncapped send_token');
+    if (h1.wallet !== 'main') fail(`healthy uncapped send_token should name the main wallet: ${JSON.stringify(h1)}`);
+    const h2 = expect('solana_swap', { inputToken: 'BONK', outputToken: 'JUP', amount: 5 }, healthy, 'confirm', 'healthy: uncapped swap');
+    if (h2.wallet !== undefined) fail(`healthy uncapped swap stays unlabeled: ${JSON.stringify(h2)}`);
 }
 
 if (failures > 0) {

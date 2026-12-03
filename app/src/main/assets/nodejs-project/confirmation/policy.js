@@ -42,7 +42,6 @@
 
 const { CAP_RAISE_HINT } = require('../wallet/cap-hint');
 const { blockReasonFromWalletState, ledgerMessage, isGenuineOverCap } = require('../wallet/ledger-state');
-const { isCappedAssetSpend } = require('../caps/capped-assets');
 
 // Mirror of the v1.0 static CONFIRM_REQUIRED set in config.js (line 681 at the
 // time of the Phase 1 snapshot). Phase 4 REMOVES the constant from config.js,
@@ -524,16 +523,11 @@ function getConfirmationPolicy(toolName, args, walletState) {
         // (mid-Wipe / mid-Import `configured` is false, which pre-fix confirmed
         // a main-wallet route). Only an explicit main selection still confirms,
         // with a card that names "Main wallet". No automatic substitution.
+        // This holds whatever the asset (Codex, PR #477): an uncapped input
+        // (e.g. a BONK→JUP swap, a non-USDC send_token) is blocked too — swaps,
+        // limit orders and DCA have no main-wallet selection here at all.
         const ledgerBlock = blockReasonFromWalletState(ws);
         if (ledgerBlock) {
-            // These args never touch the burner (uncapped asset): the tool's
-            // pre-existing main route is unchanged. Swaps are excluded from the
-            // wallet label — a held-token conversion (BAT-1057) is decided in
-            // the handler and may use the burner, which then refuses there.
-            if (ws.routingDecision === 'main' && ws.routeReason === 'no_capped_principal'
-                && !isCappedAssetSpend(toolName, a)) {
-                return toolName === 'solana_swap' ? { policy: 'confirm' } : _mainWalletConfirm();
-            }
             if (_isExplicitMainSelection(toolName, a)) {
                 return _mainWalletConfirm();
             }

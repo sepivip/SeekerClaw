@@ -614,7 +614,15 @@ class CapEnforcer internal constructor(
                     val ledgerStatus = when (s.lifecycle) {
                         Lifecycle.IMPORTING, Lifecycle.WIPING -> LedgerStatus.LIFECYCLE_INCOMPLETE
                         Lifecycle.RETIRED -> LedgerStatus.RETIRED
-                        else -> if (s.spendBlockedUntilMs > now) LedgerStatus.RECOVERY_HOLD else LedgerStatus.OK
+                        // Codex G3: an active (or v2.4.0) record whose key is absent or can't be
+                        // checked is an inconsistent wallet, not a confirmed "no burner" (import and
+                        // wipe both change the lifecycle before touching the key, so this is never a
+                        // legitimate transient). Report it as unavailable; Settings offers Wipe.
+                        else -> when {
+                            keyFileState() != KeyFileState.PRESENT -> LedgerStatus.UNAVAILABLE
+                            s.spendBlockedUntilMs > now -> LedgerStatus.RECOVERY_HOLD
+                            else -> LedgerStatus.OK
+                        }
                     }
                     CapStatus(
                         capPerTxSol = rolled.capPerTxSol,

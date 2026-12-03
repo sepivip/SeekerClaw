@@ -95,6 +95,29 @@ for (const [label, status] of UNTYPED) {
     });
 }
 
+// ── ledger "ok" with a missing / non-boolean `configured` → ledger_unavailable (Codex, PR #477) ──
+// Pre-fix these were coerced to configured:false, i.e. the no-burner branch → main route. Only a
+// real boolean is a confirmed answer; anything else stops like an unavailable ledger.
+const MALFORMED_CONFIGURED = [
+    ['configured missing', { ledger: 'ok' }],
+    ['configured missing, pubkey present', { ledger: 'ok', pubkey: 'BurnerPubkey1111111111111111111111111111111' }],
+    ['configured null', { ledger: 'ok', configured: null }],
+    ['configured "true" (string)', { ledger: 'ok', configured: 'true', pubkey: 'BurnerPubkey1111111111111111111111111111111' }],
+    ['configured "false" (string)', { ledger: 'ok', configured: 'false' }],
+    ['configured 1 (number)', { ledger: 'ok', configured: 1 }],
+    ['configured 0 (number)', { ledger: 'ok', configured: 0 }],
+    ['configured {} (object)', { ledger: 'ok', configured: {} }],
+];
+for (const [label, status] of MALFORMED_CONFIGURED) {
+    check(`ledger ok, ${label} → ledger_unavailable, configured false (not the no-burner branch)`, () => {
+        const r = classifyBurnerStatus(status);
+        assert.strictEqual(r.blockReason, 'ledger_unavailable', JSON.stringify(r));
+        assert.strictEqual(r.ledger, 'unavailable');
+        assert.strictEqual(r.configured, false);
+        assert.strictEqual(r.spendBlockedUntilMs, null);
+    });
+}
+
 // ── Each of the 7 typed values × configured true / false ──
 for (const ledger of ALL_LEDGERS) {
     for (const configured of [true, false]) {

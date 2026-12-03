@@ -7,7 +7,8 @@
 //
 // `configured` only means "the burner key decrypts". It is false in the middle of a Wipe or a first
 // Import, so it must never be read before `ledger`. The rule, everywhere a spend is routed or gated:
-//   - ledger 'ok'      → today's behaviour (configured → burner; not configured → no-burner policy);
+//   - ledger 'ok'      → today's behaviour (configured → burner; not configured → no-burner policy),
+//                        but only when `configured` is a boolean — otherwise it counts as unavailable;
 //   - ledger 'retired' → the user retired the burner: exactly like configured:false;
 //   - anything else, a MISSING ledger field, or a failed / errored status call → the burner spend
 //     STOPS with a repair message. It is never routed to the main wallet, and no message here
@@ -118,7 +119,12 @@ function classifyBurnerStatus(status) {
     }
     const ledger = typeof status.ledger === 'string' ? status.ledger : null;
     if (ledger === 'ok') {
-        return { ledger, blockReason: null, configured: status.configured === true, spendBlockedUntilMs: null };
+        // `configured` must be a real boolean. A missing or malformed one is not a confirmed
+        // "no burner" (Codex, PR #477): it stops like an unavailable ledger, never routes to main.
+        if (typeof status.configured !== 'boolean') {
+            return { ledger: 'unavailable', blockReason: LEDGER_BLOCK_CODES.unavailable, configured: false, spendBlockedUntilMs: null };
+        }
+        return { ledger, blockReason: null, configured: status.configured, spendBlockedUntilMs: null };
     }
     if (ledger === 'retired') {
         return { ledger, blockReason: null, configured: false, spendBlockedUntilMs: null };
