@@ -164,14 +164,16 @@ class CapEnforcer internal constructor(
      * Bounded FIFO, [DISPOSED_RING_MAX]. Not persisted: after a restart an old id is NotFound,
      * which is conservative (nobody can proceed on it either way).
      */
-    // id → true when the SWEEP removed it (expired, never debited), false for a confirmed commit
-    // or release. A late commit of a swept id must not read as an idempotent success.
-    private val disposedIds: java.util.LinkedHashMap<String, Boolean> = java.util.LinkedHashMap()
+    /** How a reservation left the ledger. Only [COMMITTED] means its amount was debited. */
+    private enum class Disposal { COMMITTED, RELEASED, SWEPT }
 
-    private fun rememberDisposed(reservationId: String, swept: Boolean = false) {
+    // A late commit of a released or swept id must not read as the idempotent commit success.
+    private val disposedIds: java.util.LinkedHashMap<String, Disposal> = java.util.LinkedHashMap()
+
+    private fun rememberDisposed(reservationId: String, how: Disposal) {
         synchronized(disposedIds) {
             disposedIds.remove(reservationId)
-            disposedIds[reservationId] = swept
+            disposedIds[reservationId] = how
             while (disposedIds.size > DISPOSED_RING_MAX) {
                 val oldest = disposedIds.keys.iterator()
                 if (oldest.hasNext()) {
@@ -185,8 +187,8 @@ class CapEnforcer internal constructor(
     private fun wasDisposed(reservationId: String): Boolean =
         synchronized(disposedIds) { disposedIds.containsKey(reservationId) }
 
-    private fun wasSwept(reservationId: String): Boolean =
-        synchronized(disposedIds) { disposedIds[reservationId] == true }
+    private fun disposalOf(reservationId: String): Disposal? =
+        synchronized(disposedIds) { disposedIds[reservationId] }
 
     private fun <R> failCode(r: TxResult<R>): String = when (r) {
         is TxResult.NotAcquired -> Reasons.LEDGER_BUSY
@@ -393,18 +395,25 @@ class CapEnforcer internal constructor(
             }
         }
         return when (tx) {
-            is TxResult.Done -> tx.value.also { if (it == CommitResult.Committed) rememberDisposed(reservationId) }
+            is TxResult.Done -> tx.value.also {
+                if (it == CommitResult.Committed) rememberDisposed(reservationId, Disposal.COMMITTED)
+            }
             else -> CommitResult.Failed(failCode(tx))
         }
     }
 
     // A swept hold expired without a debit: Expired, never the idempotent AlreadyDisposed success
     // (Part 2 changes the sweep to count signed holds).
-    private fun notPendingOr(reservationId: String, otherwise: CommitResult): CommitResult = when {
-        wasSwept(reservationId) -> CommitResult.Expired
-        wasDisposed(reservationId) -> CommitResult.AlreadyDisposed
-        else -> otherwise
-    }
+    private fun notPendingOr(reservationId: String, otherwise: CommitResult): CommitResult =
+        when (disposalOf(reservationId)) {
+            // Replay of a confirmed commit: the idempotent success.
+            Disposal.COMMITTED -> CommitResult.AlreadyDisposed
+            // Expired without a debit (Part 2 changes the sweep to count signed holds).
+            Disposal.SWEPT -> CommitResult.Expired
+            // Released without a debit: there is nothing to commit any more.
+            Disposal.RELEASED -> CommitResult.NotFound
+            null -> otherwise
+        }
 
     /** Drop a pending reservation without spending it. Idempotent. */
     suspend fun release(reservationId: String, @Suppress("unused") reason: String): ReleaseResult {
@@ -426,7 +435,9 @@ class CapEnforcer internal constructor(
             }
         }
         return when (tx) {
-            is TxResult.Done -> tx.value.also { if (it == ReleaseResult.Released) rememberDisposed(reservationId) }
+            is TxResult.Done -> tx.value.also {
+                if (it == ReleaseResult.Released) rememberDisposed(reservationId, Disposal.RELEASED)
+            }
             else -> ReleaseResult.Failed(failCode(tx))
         }
     }
@@ -461,7 +472,7 @@ class CapEnforcer internal constructor(
             }
         }
         return when (tx) {
-            is TxResult.Done -> tx.value.also { removedIds.forEach { rememberDisposed(it, swept = true) } }
+            is TxResult.Done -> tx.value.also { removedIds.forEach { rememberDisposed(it, Disposal.SWEPT) } }
             else -> SweepResult.Failed(failCode(tx))
         }
     }

@@ -86,6 +86,7 @@ class BurnerWalletLifecycle internal constructor(
         const val NOT_WIPING = "not_wiping"
         const val NOT_RECOVERABLE = "not_recoverable"
         const val CONFLICT = "conflict"
+        const val STALE = "stale"
         const val MAIN_THREAD = "main_thread"
     }
 
@@ -159,10 +160,18 @@ class BurnerWalletLifecycle internal constructor(
         return unlessOk(step3, "activate") ?: Result.Ok
     }
 
-    /** Wipe the burner, or finish an interrupted wipe. */
-    fun wipe(): Result = fenced { wipeLocked() }
+    /**
+     * Wipe the burner, or finish an interrupted wipe. [seen] is the record the screen showed when
+     * the user tapped (its generation, null when it showed no readable record): if the record
+     * changed since — e.g. an import finished before the screen refreshed — the wipe is refused
+     * under the vault lock instead of removing a key the user never saw. Null = no check.
+     */
+    fun wipe(seen: SeenRecord? = null): Result = fenced { wipeLocked(seen) }
 
-    private fun wipeLocked(): Result {
+    /** The record generation a screen displayed when the user started an operation. */
+    data class SeenRecord(val generation: String?)
+
+    private fun wipeLocked(seen: SeenRecord? = null): Result {
         // The key's identity is read while the key still decrypts and recorded in the `wiping`
         // record BEFORE the key is overwritten: an overwrite whose unlink then fails leaves a file
         // that no longer decrypts, and a later Retire must still know which pubkey to refuse.
@@ -174,6 +183,9 @@ class BurnerWalletLifecycle internal constructor(
         var gen = ""
         val step1 = ledger.transaction(clock) { read, _ ->
             val s = (read as? Read.Present)?.state
+            if (seen != null && s?.generation != seen.generation) {
+                return@transaction Step(Change.None, Result.Refused(Reasons.STALE))
+            }
             if (s != null && s.lifecycle == Lifecycle.WIPING) {
                 // Finish wipe: continue the same sequence. A recorded identity is never replaced
                 // by an unknown one.

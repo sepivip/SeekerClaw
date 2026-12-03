@@ -228,7 +228,10 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                     }
                 }
             }
-            val onWipe = { runOp("Burner wiped") { lifecycle.wipe() } }
+            // The wipe carries the record this screen showed; a record that changed since
+            // (an import finished before the refresh) refuses with `stale`.
+            val seen = BurnerWalletLifecycle.SeenRecord(status?.generation)
+            val onWipe = { runOp("Burner wiped") { lifecycle.wipe(seen) } }
 
             if (!loaded) {
                 Text(
@@ -844,6 +847,7 @@ private fun lifecycleMessage(r: BurnerWalletLifecycle.Result, okMsg: String): St
     is BurnerWalletLifecycle.Result.Refused -> when (r.reason) {
         BurnerWalletLifecycle.Reasons.WIPE_INCOMPLETE -> "Finish the wipe before importing a key"
         BurnerWalletLifecycle.Reasons.RETIRED_KEY -> "This key was retired and can't be imported again. Use a different key."
+        BurnerWalletLifecycle.Reasons.STALE -> "The burner changed since this screen loaded. Check it and try again."
         BurnerWalletLifecycle.Reasons.RETIRED_KEY_UNKNOWN ->
             "The retired key couldn't be identified, so no key can be imported until it is removed. Tap Finish wipe."
         BurnerWalletLifecycle.Reasons.RECORD_MISSING -> "The spending record is missing: start a new record or wipe first"
