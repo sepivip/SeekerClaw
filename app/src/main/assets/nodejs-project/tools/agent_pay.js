@@ -559,8 +559,9 @@ const tools = [
             'POST can send SMS, post content, or trigger other paid actions). ' +
             'Refuses if no burner is configured (Settings → Burner Wallet to set up). ' +
             'BAT-1735: also refuses, before any network request, while the burner\'s spending record is stopped — ' +
-            '`ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable`, ' +
-            '`bridge_unreachable`, `ledger_busy` or `storage_failure`; relay the `reason` (the repair step in Settings → Burner Wallet, ' +
+            '`ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable` or ' +
+            '`bridge_unreachable`; `ledger_busy`, `storage_failure` or `wallet_reset` can come back later, at reserve or sign ' +
+            '(after the first, unpaid request to the URL; nothing was paid). Relay the `reason` (the repair step in Settings → Burner Wallet, ' +
             'or try again). agent_pay is burner-only: there is no main-wallet alternative.',
         input_schema: {
             type: 'object',

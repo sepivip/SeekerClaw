@@ -82,7 +82,8 @@ function ledgerMessage(code, spendBlockedUntilMs) {
             return 'The burner wallet has no spending record, so burner spending is stopped and nothing was sent. To repair: Settings → Burner Wallet → Start new spending record (or Wipe).';
         case 'recovery_hold': {
             const at = _utcTime(spendBlockedUntilMs);
-            return `The burner wallet's spending record was reset, so nothing was sent: burner spending resumes at 00:00 UTC${at ? ` (${at})` : ''}.`;
+            // The reset (C3) also sets every cap to 0, so spending needs caps set again too.
+            return `The burner wallet's spending record was reset, so nothing was sent: burner spending resumes at 00:00 UTC${at ? ` (${at})` : ''}, and the reset set the caps to 0, so they must be set again in Settings → Burner Wallet.`;
         }
         case 'ledger_unavailable':
             return 'Burner wallet status is unavailable right now, so nothing was sent. Try again in a moment.';
