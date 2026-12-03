@@ -29,6 +29,146 @@ function test(name, fn) {
     }
 }
 
+// ── Kotlin source helpers (BAT-1750) ─────────────────────────────────────────
+// The Kotlin invariants below can only be checked from source text (this is a Node test;
+// the runtime behaviour of the lease renewer is covered by the Kotlin LeaseRenewalTest).
+// The first versions used raw indexOf/lastIndexOf over the file and matched PROSE (a
+// comment saying "the terminal killProcess below" sits above the flush call) and the
+// wrong nested `else ->`, so both guards were red from the commit that wrote them
+// (4aef088f) while CI never ran this file. These helpers mask comments and string-literal
+// contents (same length, so offsets still line up) and locate code by brace matching, so
+// the assertions pin the code — not its comments, line endings or indentation.
+
+/** `src` with comments, string-literal contents and `${}` templates blanked to spaces (newlines kept). */
+function maskKotlin(src) {
+    const out = src.split('');
+    const blank = (from, to) => {
+        for (let k = from; k < to; k++) if (out[k] !== '\n' && out[k] !== '\r') out[k] = ' ';
+    };
+    let i = 0;
+    // Scan code until EOF, or (inside a `${...}` template) until its closing brace.
+    function scanCode(inTemplate) {
+        let depth = 0;
+        while (i < src.length) {
+            const c = src[i];
+            const n = src[i + 1];
+            if (c === '/' && n === '/') {
+                const s = i;
+                while (i < src.length && src[i] !== '\n') i++;
+                blank(s, i);
+                continue;
+            }
+            if (c === '/' && n === '*') { // Kotlin block comments nest
+                const s = i;
+                let d = 0;
+                while (i < src.length) {
+                    if (src[i] === '/' && src[i + 1] === '*') { d++; i += 2; continue; }
+                    if (src[i] === '*' && src[i + 1] === '/') { d--; i += 2; if (d === 0) break; continue; }
+                    i++;
+                }
+                blank(s, i);
+                continue;
+            }
+            if (c === '"') { scanString(); continue; }
+            if (c === '\'') { // char literal
+                const s = i++;
+                while (i < src.length && src[i] !== '\'') { if (src[i] === '\\') i++; i++; }
+                i++;
+                blank(s + 1, i - 1);
+                continue;
+            }
+            if (c === '{') depth++;
+            if (c === '}') {
+                if (inTemplate && depth === 0) { i++; return; }
+                depth--;
+            }
+            i++;
+        }
+    }
+    function scanString() {
+        const raw = src.startsWith('"""', i);
+        const q = raw ? 3 : 1;
+        i += q;
+        let s = i;
+        while (i < src.length) {
+            if (raw ? src.startsWith('"""', i) : src[i] === '"') { blank(s, i); i += q; return; }
+            if (!raw && src[i] === '\\') { i += 2; continue; }
+            if (src[i] === '$' && src[i + 1] === '{') {
+                blank(s, i);
+                const t = i;
+                i += 2;
+                scanCode(true);
+                blank(t, i);
+                s = i;
+                continue;
+            }
+            i++;
+        }
+        blank(s, i);
+    }
+    scanCode(false);
+    return out.join('');
+}
+
+/** Index of the `}` matching the `{` at `open` in masked code, or -1. */
+function matchBrace(code, open) {
+    let d = 0;
+    for (let k = open; k < code.length; k++) {
+        if (code[k] === '{') d++;
+        else if (code[k] === '}') { d--; if (d === 0) return k; }
+    }
+    return -1;
+}
+
+/** Masked block body (between its braces) of the first `fun <name>(...)` in masked code. */
+function kotlinFunctionBody(code, name) {
+    const m = new RegExp(`\\bfun\\s+${name}\\s*\\(`).exec(code);
+    assert.ok(m, `fun ${name} must exist`);
+    let k = m.index + m[0].length;
+    for (let p = 1; p > 0 && k < code.length; k++) {
+        if (code[k] === '(') p++;
+        else if (code[k] === ')') p--;
+    }
+    const open = code.indexOf('{', k);
+    assert.ok(open > 0 && /^\s*(:\s*[\w.<>?, ]+)?\s*$/.test(code.slice(k, open)),
+        `fun ${name} must have a block body`);
+    const close = matchBrace(code, open);
+    assert.ok(close > open, `fun ${name} body must be brace-balanced`);
+    return code.slice(open + 1, close);
+}
+
+/** Top-level arms `{cond, body}` of the first `when {` in masked code, in source order. */
+function whenArms(code) {
+    const m = /\bwhen\s*\{/.exec(code);
+    assert.ok(m, 'a `when {` block must exist');
+    const open = m.index + m[0].length - 1;
+    const close = matchBrace(code, open);
+    assert.ok(close > open, '`when` block must be brace-balanced');
+    const arms = [];
+    let k = open + 1;
+    let condStart = k;
+    let depth = 0;
+    while (k < close) {
+        const c = code[k];
+        if (c === '{' || c === '(') depth++;
+        else if (c === '}' || c === ')') depth--;
+        else if (depth === 0 && c === '-' && code[k + 1] === '>') {
+            const cond = code.slice(condStart, k).replace(/\s+/g, ' ').trim();
+            k += 2;
+            while (k < close && /\s/.test(code[k])) k++;
+            let end;
+            if (code[k] === '{') end = matchBrace(code, k) + 1;
+            else { end = code.indexOf('\n', k); if (end < 0 || end > close) end = close; }
+            arms.push({ cond, body: code.slice(k, end) });
+            k = end;
+            condStart = k;
+            continue;
+        }
+        k++;
+    }
+    return arms;
+}
+
 test('database.js exposes a non-exiting shutdown flush helper', () => {
     const src = fs.readFileSync(DATABASE_JS, 'utf8');
     const helper = src.match(/async function flushForShutdown\s*\([^)]*\)\s*\{([\s\S]*?)\n\}/);
@@ -249,24 +389,70 @@ test('BAT-1155 blocker-1: controlled Stop calls finishStop ONLY on positive dura
     // without positive durability. Pin that stopWithDurability invokes finishStop exactly once
     // — inside the `durable ->` arm — and that the exhausted (else) arm keeps the service ALIVE
     // (no finishStop, no blind "OS fallback" kill).
-    const src = fs.readFileSync(SERVICE_KT, 'utf8');
-    const startIdx = src.indexOf('private fun stopWithDurability');
-    assert.ok(startIdx >= 0, 'stopWithDurability must exist');
-    const endIdx = src.indexOf('private fun finishStop', startIdx);
-    assert.ok(endIdx > startIdx, 'finishStop must be defined right after stopWithDurability');
-    const body = src.slice(startIdx, endIdx);
-    const finishCalls = (body.match(/finishStop\s*\(/g) || []).length;
+    //
+    // The stuck notice is managed PER-BRANCH inside the exhausted arm (CodeRabbit round-3, same
+    // commit 4aef088f): the arm that stays stopped and retries keeps the notice UP; the arms that
+    // resume :node CLEAR it (a blanket re-post would strand a "stuck" notice on an agent that has
+    // already recovered). The first version of this guard read the notice off
+    // `lastIndexOf('else ->')`, which is the NESTED last-resort resume arm, so it could never pass
+    // (BAT-1750). The arms are now located structurally.
+    const code = maskKotlin(fs.readFileSync(SERVICE_KT, 'utf8'));
+    const fn = kotlinFunctionBody(code, 'stopWithDurability');
+    const count = (re, s) => (s.match(new RegExp(re.source, 'g')) || []).length;
+    const FINISH = /\bfinishStop\s*\(/;
+    const finishCalls = count(FINISH, fn);
     assert.strictEqual(finishCalls, 1,
         `stopWithDurability must call finishStop EXACTLY once (the durable arm); found ${finishCalls}`);
-    assert.ok(/durable\s*->[\s\S]*?finishStop\s*\(/.test(body),
-        'the durable branch must be the one that calls finishStop');
-    const elseIdx = body.lastIndexOf('else ->');
-    assert.ok(elseIdx >= 0, 'the exhausted (else) arm must exist');
-    const elseArm = body.slice(elseIdx);
-    assert.ok(!/finishStop\s*\(/.test(elseArm),
-        'the exhausted arm must NOT call finishStop (never kill without durability)');
-    assert.ok(/postDurabilityStuckNotice/.test(elseArm),
-        'the exhausted arm must keep the service alive and surface the stuck notice');
+
+    const arms = whenArms(fn);
+    const durable = arms.find((a) => a.cond === 'durable');
+    const keepAlive = arms.find((a) => /^attempt < MAX_KEEPALIVE_STOP_ATTEMPTS$/.test(a.cond));
+    const exhausted = arms[arms.length - 1];
+    assert.ok(durable, 'stopWithDurability must have a `durable ->` arm');
+    assert.ok(keepAlive, 'stopWithDurability must have an `attempt < MAX_KEEPALIVE_STOP_ATTEMPTS ->` keep-alive arm');
+    assert.strictEqual(exhausted.cond, 'else', 'the exhausted arm must be the final `else ->` of the outer when');
+    assert.strictEqual(arms.length, 3,
+        `stopWithDurability's outer when must be exactly durable / keep-alive / exhausted; found [${arms.map((a) => a.cond).join(' | ')}]`);
+    assert.strictEqual(count(FINISH, durable.body), 1, 'the durable branch must be the one that calls finishStop');
+
+    // Nothing but the durable arm may end the service or tell the caller the stop happened.
+    const TERMINAL = /\b(finishStop|stopService|stopSelf|killProcess)\s*\(|\bonStopped\s*(\?\.\s*invoke\s*)?\(/;
+    for (const arm of [keepAlive, exhausted]) {
+        assert.ok(!TERMINAL.test(arm.body),
+            `the "${arm.cond}" arm must keep the service ALIVE: no finishStop / stopService / stopSelf / killProcess / onStopped (never kill without durability)`);
+    }
+
+    const RETRY = /\bstopWithDurability\s*\(\s*appCtx\s*,\s*attempt\s*\+\s*1\b/;
+    const POST = /\bpostDurabilityStuckNotice\s*\(/;
+    const CLEAR = /\bclearDurabilityStuckNotice\s*\(/;
+    const RESUME = /\bunquiesceUntilConfirmed\s*\(/;
+    assert.ok(POST.test(keepAlive.body) && RETRY.test(keepAlive.body),
+        'the keep-alive arm must surface the stuck notice and schedule a retry');
+
+    // Exhausted arm: resolve the abandoned stop, then either stay stopped (notice up, retry) or
+    // resume :node (notice cleared) — the service stays alive either way.
+    assert.ok(/\bresolveAbandonedStop\s*\(/.test(exhausted.body),
+        'the exhausted arm must resolve the abandoned stop (durably clear the fence) before resuming');
+    const inner = whenArms(exhausted.body);
+    assert.ok(inner.length >= 2, 'the exhausted arm must branch on the abandoned-stop outcome');
+    for (const arm of inner) {
+        const stays = RETRY.test(arm.body);
+        const resumes = RESUME.test(arm.body);
+        assert.ok(stays !== resumes,
+            `exhausted sub-arm "${arm.cond}" must EITHER stay stopped and retry OR resume :node (unquiesce)`);
+        if (stays) {
+            assert.ok(POST.test(arm.body) && !CLEAR.test(arm.body),
+                `exhausted sub-arm "${arm.cond}" stays stopped, so it must keep the service alive and surface the stuck notice`);
+        } else {
+            assert.ok(CLEAR.test(arm.body) && !POST.test(arm.body),
+                `exhausted sub-arm "${arm.cond}" resumes :node, so it must clear the stuck notice (a re-post strands it — CodeRabbit round-3)`);
+        }
+    }
+    assert.ok(inner.some((a) => RETRY.test(a.body)),
+        'the exhausted arm must keep the service alive and surface the stuck notice while the fence is uncleared and retries remain');
+    const fenceArm = inner.find((a) => a.cond === 'fenceCleared');
+    assert.ok(fenceArm && RESUME.test(fenceArm.body), 'the first resume path must be gated on a durably cleared fence');
+    assert.ok(inner.indexOf(fenceArm) === 0, 'the fence-cleared resume arm must be checked first');
 });
 
 test('main.js wires flushForShutdown into internal-control-server.start', () => {
@@ -280,18 +466,45 @@ test('main.js wires flushForShutdown into internal-control-server.start', () => 
 });
 
 test('SeekerClawService calls Node flush before stopping NodeBridge', () => {
-    const src = fs.readFileSync(SERVICE_KT, 'utf8');
-    const onDestroy = src.match(/override fun onDestroy\s*\(\)\s*\{([\s\S]*?)\n    \}/);
-    assert.ok(onDestroy, 'onDestroy body must be found');
-    const body = onDestroy[1];
-    const flushIdx = body.indexOf('flushNodeBeforeProcessKill()');
-    const stopIdx = body.indexOf('NodeBridge.stop()');
-    const killIdx = body.indexOf('killProcess');
-    assert.ok(flushIdx >= 0, 'onDestroy must call flushNodeBeforeProcessKill()');
-    assert.ok(stopIdx >= 0, 'onDestroy must still call NodeBridge.stop()');
-    assert.ok(killIdx >= 0, 'onDestroy must still kill the :node process');
-    assert.ok(flushIdx < stopIdx, 'Node flush must happen before NodeBridge.stop()');
-    assert.ok(flushIdx < killIdx, 'Node flush must happen before killProcess()');
+    // BAT-1750: the first version took the FIRST `killProcess` text in onDestroy, which since
+    // 4aef088f is prose in the comment above the flush ("the terminal killProcess below"), and
+    // since BAT-1409 (2d547379) also the link-hygiene early return. Pin the real invariant on
+    // code only: the flush is AWAITED before NodeBridge.stop() and before the terminal kill; the
+    // only kill allowed before it is the BootHygiene.unsafe early return, where Node never
+    // started (BAT-1409 P1-C: failLinkHygiene stops before Node is launched).
+    const code = maskKotlin(fs.readFileSync(SERVICE_KT, 'utf8'));
+    const body = kotlinFunctionBody(code, 'onDestroy');
+    const flush = /(\.submit\s*\{\s*)?\bflushNodeBeforeProcessKill\s*\(\s*\)(\s*\}\s*\.get\s*\()?/.exec(body);
+    assert.ok(flush, 'onDestroy must call flushNodeBeforeProcessKill()');
+    // The flush runs off the main thread; it only precedes the kill if onDestroy WAITS for it.
+    if (flush[1]) {
+        assert.ok(flush[2], 'the off-thread flush must be awaited (submit { … }.get(timeout)) before teardown continues');
+    } else {
+        assert.ok(!/\b(launch|async|thread|execute|post|postDelayed|submit|run)\s*(\([^)]*\))?\s*\{\s*$/.test(body.slice(0, flush.index)),
+            'flushNodeBeforeProcessKill() must not be fire-and-forget (it must complete before the kill)');
+    }
+    const indicesOf = (re) => {
+        const r = new RegExp(re.source, 'g');
+        const out = [];
+        for (let m = r.exec(body); m; m = r.exec(body)) out.push(m.index);
+        return out;
+    };
+    const stops = indicesOf(/\bNodeBridge\.stop\s*\(/);
+    const kills = indicesOf(/\bkillProcess\s*\(/);
+    assert.ok(stops.length >= 1, 'onDestroy must still call NodeBridge.stop()');
+    assert.ok(kills.length >= 1, 'onDestroy must still kill the :node process');
+    for (const s of stops) assert.ok(flush.index < s, 'Node flush must happen before NodeBridge.stop()');
+    assert.ok(flush.index < kills[kills.length - 1], 'Node flush must happen before killProcess()');
+    const early = kills.filter((k) => k < flush.index);
+    if (early.length > 0) {
+        const guard = /\bif\s*\(\s*BootHygiene\.unsafe\.isNotEmpty\s*\(\s*\)\s*\)\s*\{/.exec(body);
+        const open = guard ? guard.index + guard[0].length - 1 : -1;
+        const close = guard ? matchBrace(body, open) : -1;
+        for (const k of early) {
+            assert.ok(guard && k > open && k < close && /\breturn\b/.test(body.slice(k, close)),
+                'Node flush must happen before killProcess() — the only earlier kill allowed is the BootHygiene.unsafe early return (Node never started), and it must return');
+        }
+    }
 });
 
 test('SeekerClawService posts to Node flush endpoint with a bounded timeout', () => {
