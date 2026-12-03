@@ -104,7 +104,12 @@ require.cache[solanaPath] = {
             return null;
         },
         jupiterQuote: async () => { jupiterNetworkCalls.push('quote'); return {}; },
-        jupiterPrice: async () => { jupiterNetworkCalls.push('price'); return {}; },
+        // A real-shaped price ({ <mint>: { usdPrice } }) so a healthy order passes the V2 $10
+        // minimum check and reaches order creation (the section G progress control).
+        jupiterPrice: async (ids) => {
+            jupiterNetworkCalls.push('price');
+            return Object.fromEntries((Array.isArray(ids) ? ids : []).map(id => [id, { usdPrice: 10 }]));
+        },
         jupiterUltraOrder: async () => { jupiterNetworkCalls.push('ultraOrder'); return { error: 'stubbed' }; },
         jupiterUltraExecute: async () => { mainWalletTouches.push('ultraExecute'); return { error: 'stubbed' }; },
         jupiterTriggerExecute: async () => { mainWalletTouches.push('triggerExecute'); return { error: 'stubbed' }; },
@@ -564,19 +569,25 @@ async function gate(tool, args, triggerV2 = false) {
     // ledger. V2.2 parks wallet-less swap / Trigger / DCA while the ledger is unusable; only an
     // explicit main selection on a send tool stays open. Healthy ledger: unchanged main route.
     console.log('\nG. uncapped inputs (BONK→JUP, non-USDC mint)');
+    const V2_EXPIRES_AT = Math.floor(Date.now() / 1000) + 7 * 24 * 3600;
     const UNCAPPED = [
         { tool: 'solana_swap', args: { inputToken: 'BONK', outputToken: 'JUP', amount: 5 }, name: 'solana_swap BONK→JUP',
             run: (x = {}) => H.solana_swap({ inputToken: 'BONK', outputToken: 'JUP', amount: 5, ...x }) },
         { tool: 'jupiter_trigger_create', args: { inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPrice: 1 }, name: 'jupiter_trigger_create V1 BONK→JUP',
             run: (x = {}) => H.jupiter_trigger_create({ inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPrice: 1, ...x }) },
-        { tool: 'jupiter_trigger_create', args: { inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPriceUsd: 1, triggerMint: JUP_MINT }, name: 'jupiter_trigger_create V2 BONK→JUP', triggerV2: true,
-            run: (x = {}) => { CFG.useTriggerV2 = true; return H.jupiter_trigger_create({ inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPriceUsd: 1, triggerMint: JUP_MINT, ...x }); } },
+        // A complete, valid V2 order (future expiry, explicit condition) so the healthy control
+        // reaches order creation instead of stopping at V2 input validation.
+        { tool: 'jupiter_trigger_create', args: { inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPriceUsd: 1, triggerMint: JUP_MINT, triggerCondition: 'above', expiresAt: V2_EXPIRES_AT }, name: 'jupiter_trigger_create V2 BONK→JUP', triggerV2: true,
+            run: (x = {}) => { CFG.useTriggerV2 = true; return H.jupiter_trigger_create({ inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPriceUsd: 1, triggerMint: JUP_MINT, triggerCondition: 'above', expiresAt: V2_EXPIRES_AT, ...x }); } },
         { tool: 'jupiter_dca_create', args: { inputToken: 'BONK', outputToken: 'JUP', amountPerCycle: 5, totalCycles: 3, cycleInterval: 'daily' }, name: 'jupiter_dca_create BONK→JUP',
             run: (x = {}) => H.jupiter_dca_create({ inputToken: 'BONK', outputToken: 'JUP', amountPerCycle: 5, totalCycles: 3, cycleInterval: 'daily', ...x }) },
         { tool: 'solana_send_token', args: { to: RECIPIENT, mint: BONK_MINT, amount: '5' }, name: 'solana_send_token BONK (no source)',
             run: (x = {}) => H.solana_send_token({ to: RECIPIENT, mint: BONK_MINT, amount: '5', ...x }) },
     ];
     const jupiterOrders = () => jupiterNetworkCalls.filter(p => !/\/ultra\/v1\/shield/.test(String(p)));
+    // Healthy-path progress: a real order / transaction request, not a read-only price or quote
+    // lookup (a handler that stops at input validation after a price lookup is NOT progress).
+    const jupiterProgress = () => jupiterOrders().filter(p => p !== 'price' && p !== 'quote');
     for (const u of UNCAPPED) {
         for (const st of BLOCKING) {
             await check(`G routeFor(${u.name}) [${st.label}] → stop ${st.code}, never main`, async () => {
@@ -629,7 +640,7 @@ async function gate(tool, args, triggerV2 = false) {
                 assert.ok(!(h && typeof h.error === 'string' && /^(ledger_|bridge_unreachable|lifecycle_incomplete|record_missing|recovery_hold)/.test(h.error)), JSON.stringify(h));
                 // Proves the G stop tripwire is live: on a healthy ledger the handler gets past routing
                 // to a Jupiter order call or the MWA signer.
-                const progressed = jupiterOrders().length > 0 || endpoints().some(e => MWA_RE.test(e)) || mainWalletTouches.length > 0;
+                const progressed = jupiterProgress().length > 0 || endpoints().some(e => MWA_RE.test(e)) || mainWalletTouches.length > 0;
                 assert.ok(progressed, `healthy ${u.name} must reach Jupiter or MWA: ${JSON.stringify(h)} bridge=${endpoints().join(',')}`);
                 assertNoBurnerMutation(`healthy ${u.name}`);
             });
