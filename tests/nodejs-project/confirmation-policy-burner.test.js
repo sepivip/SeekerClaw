@@ -229,6 +229,32 @@ expect('solana_swap', { inputToken: 'PYUSD', outputToken: 'SOL', amount: 0.5 }, 
         'ai.js sets walletState.triggerV2 for jupiter_trigger_create');
 }
 
+// ── BAT-1735 (CodeRabbit, PR #477): an unparseable amount on a CAPPED asset is not "uncapped" ─
+// A JSON number below 1e-6 stringifies as "5e-7", so routeFor returns main / no_capped_principal
+// without reading the ledger. While burner spending is stopped that must block like any burner
+// spend; only a genuinely uncapped asset keeps its main route.
+{
+    const stopped = {
+        ledger: 'lifecycle_incomplete', ledgerBlockReason: 'lifecycle_incomplete',
+        burnerConfigured: false, routingDecision: 'main', routeReason: 'no_capped_principal',
+    };
+    const blocked = (tool, args, label) => {
+        const r = expect(tool, args, stopped, 'block', label);
+        if (r.reason !== 'lifecycle_incomplete') fail(`[${label}] block reason ${r.reason}`);
+    };
+    blocked('solana_send', { to: 'x', amount: 5e-7 }, 'dust SOL send (number → "5e-7")');
+    blocked('solana_send', { to: 'x', amount: '0.0000000001' }, 'SOL send, >9 decimals');
+    blocked('solana_send', { to: 'x', token: 'USDC', amount: 1e-9 }, 'dust USDC send');
+    blocked('solana_send_token', { to: 'x', mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', amount: 1e-9 }, 'dust USDC send_token');
+    blocked('solana_swap', { inputToken: 'SOL', outputToken: 'BONK', amount: 5e-7 }, 'dust SOL swap');
+    blocked('jupiter_trigger_create', { inputToken: 'USDC', outputToken: 'SOL', inputAmount: 1e-9 }, 'dust USDC trigger');
+    // Genuinely uncapped assets keep their main route (unchanged behaviour).
+    const r1 = expect('solana_send_token', { to: 'x', mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263', amount: 5 },
+        stopped, 'confirm', 'uncapped SPL send_token');
+    if (r1.wallet !== 'main') fail(`uncapped SPL send_token should name the main wallet: ${JSON.stringify(r1)}`);
+    expect('solana_swap', { inputToken: 'BONK', outputToken: 'JUP', amount: 5 }, stopped, 'confirm', 'uncapped swap input');
+}
+
 if (failures > 0) {
     console.error(`\n${failures} failure(s).`);
     process.exit(1);

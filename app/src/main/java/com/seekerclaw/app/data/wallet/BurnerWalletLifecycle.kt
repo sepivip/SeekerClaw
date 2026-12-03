@@ -82,6 +82,7 @@ class BurnerWalletLifecycle internal constructor(
         const val KEY_STATE_UNKNOWN = "key_state_unknown"
         const val WIPE_INCOMPLETE = "wipe_incomplete"
         const val RETIRED_KEY = "retired_key"
+        const val RETIRED_KEY_UNKNOWN = "retired_key_unknown"
         const val NOT_WIPING = "not_wiping"
         const val NOT_RECOVERABLE = "not_recoverable"
         const val CONFLICT = "conflict"
@@ -126,6 +127,10 @@ class BurnerWalletLifecycle internal constructor(
                         // still be refused then.
                         s.retiredPubkey != null && s.retiredPubkey == pubkey ->
                             Step(Change.None, Result.Refused(Reasons.RETIRED_KEY))
+                        // A retired key whose identity was never readable could be this very key:
+                        // refuse every import until a wipe confirms the old key is gone.
+                        s.lifecycle == Lifecycle.RETIRED && s.retiredPubkey == null ->
+                            Step(Change.None, Result.Refused(Reasons.RETIRED_KEY_UNKNOWN))
                         // Replacement (or re-import after a crash): keep spent and every hold.
                         else -> Step(Change.Write(s.copy(generation = gen, lifecycle = Lifecycle.IMPORTING)), Result.Ok)
                     }
@@ -158,19 +163,34 @@ class BurnerWalletLifecycle internal constructor(
     fun wipe(): Result = fenced { wipeLocked() }
 
     private fun wipeLocked(): Result {
+        // The key's identity is read while the key still decrypts and recorded in the `wiping`
+        // record BEFORE the key is overwritten: an overwrite whose unlink then fails leaves a file
+        // that no longer decrypts, and a later Retire must still know which pubkey to refuse.
+        val identity = try {
+            runBlocking { keyVault.getPubkey(BURNER_ID) }
+        } catch (_: Exception) {
+            null
+        }
         var gen = ""
         val step1 = ledger.transaction(clock) { read, _ ->
             val s = (read as? Read.Present)?.state
             if (s != null && s.lifecycle == Lifecycle.WIPING) {
-                // Finish wipe: continue the same sequence.
+                // Finish wipe: continue the same sequence. A recorded identity is never replaced
+                // by an unknown one.
                 gen = s.generation!!
-                Step(Change.None, Result.Ok)
+                // Re-confirm the fence durably before touching the key: the first attempt's
+                // `wiping` write may have renamed into place without a confirmed directory sync.
+                Step(Change.Write(s.copy(retiredPubkey = s.retiredPubkey ?: identity), confirm = true), Result.Ok)
             } else {
                 gen = ReservationLedger.newGeneration()
-                val next = s?.copy(lifecycle = Lifecycle.WIPING, generation = gen)
+                val next = s?.copy(
+                    lifecycle = Lifecycle.WIPING,
+                    generation = gen,
+                    retiredPubkey = identity ?: s.retiredPubkey,
+                )
                     // The only write allowed over an unreadable or missing ledger: an explicit
                     // user reset replaces it with a minimal `wiping` record.
-                    ?: BurnerCapsState(lifecycle = Lifecycle.WIPING, generation = gen)
+                    ?: BurnerCapsState(lifecycle = Lifecycle.WIPING, generation = gen, retiredPubkey = identity)
                 Step(Change.Write(next), Result.Ok)
             }
         }
@@ -257,9 +277,17 @@ class BurnerWalletLifecycle internal constructor(
     /** Runs [block] holding the vault lock; never on the main thread. */
     private fun fenced(block: () -> Result): Result {
         if (isMainThread()) return Result.Refused(Reasons.MAIN_THREAD)
-        return when (val o = vaultLock.withLock(VAULT_LOCK_BUDGET_MS, block)) {
-            is SidecarFileLock.Outcome.Ran -> o.value
-            is SidecarFileLock.Outcome.NotAcquired -> Result.Busy
+        return try {
+            when (val o = vaultLock.withLock(VAULT_LOCK_BUDGET_MS, block)) {
+                is SidecarFileLock.Outcome.Ran -> o.value
+                is SidecarFileLock.Outcome.NotAcquired -> Result.Busy
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Never throw into the Settings screen: an unexpected failure is a typed result. Any
+            // step already confirmed stays recorded in the ledger, which the screen re-reads.
+            Result.Failed("unexpected", e.javaClass.simpleName)
         }
     }
 

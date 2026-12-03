@@ -87,7 +87,12 @@ class ReservationLedger(
     /** What a transition does to the file. */
     sealed class Change {
         object None : Change()
-        data class Write(val state: BurnerCapsState) : Change()
+        /**
+         * [confirm] = true re-runs the verified write even when [state] equals what is on disk:
+         * an earlier write of the same value may have renamed into place without a durable
+         * directory sync, and the caller is about to rely on it (a Settings save, a wipe fence).
+         */
+        data class Write(val state: BurnerCapsState, val confirm: Boolean = false) : Change()
         object Delete : Change()
     }
 
@@ -114,7 +119,7 @@ class ReservationLedger(
     /**
      * Runs [block] under the ledger lock with the validated state and `now` read inside the lock,
      * then applies its [Change]. A [Change.Write] equal to the state read is skipped (no write,
-     * no broadcast). [budgetMs] bounds the wait for the lock, not the work. An exception from
+     * no broadcast) unless it asks to [Change.Write.confirm] durability. [budgetMs] bounds the wait for the lock, not the work. An exception from
      * [block] propagates after the lock is released.
      */
     fun <R> transaction(
@@ -131,7 +136,7 @@ class ReservationLedger(
             try {
                 when (val c = step.change) {
                     Change.None -> Unit
-                    is Change.Write -> if (c.state != current) {
+                    is Change.Write -> if (c.confirm || c.state != current) {
                         beforeWriteForTest?.invoke(c.state)
                         try {
                             store.writeVerifiedQuiet(c.state)

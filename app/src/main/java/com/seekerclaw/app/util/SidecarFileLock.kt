@@ -71,6 +71,10 @@ class SidecarFileLock(
                     chan.tryLock()
                 } catch (_: OverlappingFileLockException) {
                     null
+                } catch (e: java.io.IOException) {
+                    // BAT-1735: an I/O error taking the lock fails closed like a timeout; callers
+                    // already handle NotAcquired, and a throw here crashed a Settings coroutine.
+                    return Outcome.NotAcquired("lock failed: ${e.javaClass.simpleName}")
                 }
                 if (lock == null) {
                     if (remainingMs() <= 0L) return Outcome.NotAcquired("lock timeout")

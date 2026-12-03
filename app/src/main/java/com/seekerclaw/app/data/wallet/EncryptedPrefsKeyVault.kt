@@ -333,12 +333,25 @@ class EncryptedPrefsKeyVault(
      */
     override suspend fun wipe(id: String) {
         val filesDir = context.applicationContext.filesDir
+        val p = File(File(filesDir, DIR_NAME), id).toPath()
         when (keyFileStateAt(filesDir, id)) {
-            KeyFileState.ABSENT -> return
+            KeyFileState.ABSENT -> {
+                // "Finish wipe" after an unlink whose directory fsync failed: the entry is gone
+                // from view but may not be durable. Re-run the checked delete (missing target is
+                // fine; it fsyncs the directory) before the caller deletes the spending record.
+                if (SafeFs.isRealDir(p.parent)) {
+                    try {
+                        SafeFs.deleteChecked(root(), p)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "wipe($id) absence not confirmed durable: ${e.javaClass.simpleName}")
+                        throw SigningException("wipe_unconfirmed", "Key removal not confirmed durable")
+                    }
+                }
+                return
+            }
             KeyFileState.UNKNOWN -> throw SigningException("wipe_unconfirmed", "Key file state unknown")
             KeyFileState.PRESENT -> Unit
         }
-        val p = File(File(filesDir, DIR_NAME), id).toPath()
         try {
             // Overwrite then delete — defense-in-depth against undeleted sectors. Only a regular
             // file is overwritten, opened with NOFOLLOW, so a link can never zero its target.

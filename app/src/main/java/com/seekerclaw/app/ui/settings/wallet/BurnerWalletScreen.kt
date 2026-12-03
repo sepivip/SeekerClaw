@@ -217,10 +217,14 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                 if (!busy) {
                     busy = true
                     scope.launch {
-                        val r = BurnerWalletLifecycle.runDetached(op).await()
-                        Toast.makeText(context, lifecycleMessage(r, okMsg), Toast.LENGTH_LONG).show()
-                        busy = false
-                        refreshKey += 1
+                        try {
+                            val r = BurnerWalletLifecycle.runDetached(op).await()
+                            Toast.makeText(context, lifecycleMessage(r, okMsg), Toast.LENGTH_LONG).show()
+                        } finally {
+                            // Also on leaving the screen; the detached op itself keeps running.
+                            busy = false
+                            refreshKey += 1
+                        }
                     }
                 }
             }
@@ -237,6 +241,8 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                 ScreenMode.EMPTY -> EmptyStateSection(
                     lifecycle = lifecycle,
                     onSaved = { refreshKey += 1 },
+                    busy = busy,
+                    onBusyChange = { busy = it },
                 )
                 ScreenMode.CONFIGURED -> {
                     if (status?.ledger == CapEnforcer.LedgerStatus.RECOVERY_HOLD) {
@@ -279,7 +285,13 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                         enabled = !busy,
                         actions = emptyList(),
                     )
-                    EmptyStateSection(lifecycle = lifecycle, onSaved = { refreshKey += 1 }, title = "Import again")
+                    EmptyStateSection(
+                        lifecycle = lifecycle,
+                        onSaved = { refreshKey += 1 },
+                        title = "Import again",
+                        busy = busy,
+                        onBusyChange = { busy = it },
+                    )
                     RecoveryWipe(pubkey = pubkey, enabled = !busy, onWipe = onWipe)
                 }
                 ScreenMode.RECORD_MISSING -> {
@@ -336,7 +348,13 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                         enabled = !busy,
                         actions = listOf("Finish wipe" to onWipe),
                     )
-                    EmptyStateSection(lifecycle = lifecycle, onSaved = { refreshKey += 1 }, title = "Import a different key")
+                    EmptyStateSection(
+                        lifecycle = lifecycle,
+                        onSaved = { refreshKey += 1 },
+                        title = "Import a different key",
+                        busy = busy,
+                        onBusyChange = { busy = it },
+                    )
                 }
                 ScreenMode.UNAVAILABLE -> {
                     RecoveryCard(
@@ -429,6 +447,10 @@ private fun EmptyStateSection(
     lifecycle: BurnerWalletLifecycle,
     onSaved: () -> Unit,
     title: String = "Set up burner",
+    // The screen's single operation gate: an import and a wipe / retire / reset never overlap,
+    // so Finish wipe can't run against a key imported after the user saw the wipe target.
+    busy: Boolean = false,
+    onBusyChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -438,8 +460,6 @@ private fun EmptyStateSection(
     // The 64-byte expanded form survives between Test and Save so we
     // don't re-import. Cleared aggressively on input change / save / wipe.
     var stagedExpanded by remember { mutableStateOf<ByteArray?>(null) }
-    // True while an import runs: a second tap must not queue a second import.
-    var saving by remember { mutableStateOf(false) }
     var stagedPubkey by remember { mutableStateOf<String?>(null) }
     var showClipboardAdvisory by remember { mutableStateOf(false) }
 
@@ -523,10 +543,10 @@ private fun EmptyStateSection(
 
         PrimaryButton(
             onClick = {
-                if (saving) return@PrimaryButton
+                if (busy) return@PrimaryButton
                 val expanded = stagedExpanded ?: return@PrimaryButton
                 val pk = stagedPubkey ?: return@PrimaryButton
-                saving = true
+                onBusyChange(true)
                 scope.launch {
                     // BAT-1735: import = ledger `importing` (new generation) → verified key
                     // store → `active`, under the vault lock, in an application-scoped job.
@@ -547,13 +567,13 @@ private fun EmptyStateSection(
                         java.util.Arrays.fill(expanded, 0.toByte())
                         stagedExpanded = null
                         stagedPubkey = null
-                        saving = false
+                        onBusyChange(false)
                     }
                 }
             },
             label = "Save burner",
             modifier = Modifier.fillMaxWidth(),
-            enabled = stagedExpanded != null && !saving,
+            enabled = stagedExpanded != null && !busy,
         )
     }
 }
@@ -824,6 +844,8 @@ private fun lifecycleMessage(r: BurnerWalletLifecycle.Result, okMsg: String): St
     is BurnerWalletLifecycle.Result.Refused -> when (r.reason) {
         BurnerWalletLifecycle.Reasons.WIPE_INCOMPLETE -> "Finish the wipe before importing a key"
         BurnerWalletLifecycle.Reasons.RETIRED_KEY -> "This key was retired and can't be imported again. Use a different key."
+        BurnerWalletLifecycle.Reasons.RETIRED_KEY_UNKNOWN ->
+            "The retired key couldn't be identified, so no key can be imported until it is removed. Tap Finish wipe."
         BurnerWalletLifecycle.Reasons.RECORD_MISSING -> "The spending record is missing: start a new record or wipe first"
         BurnerWalletLifecycle.Reasons.LEDGER_UNREADABLE -> "The spending record is unreadable: reset it or wipe first"
         else -> "Not done (${r.reason}). Try again."

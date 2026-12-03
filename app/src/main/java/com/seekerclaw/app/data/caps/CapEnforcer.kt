@@ -164,14 +164,16 @@ class CapEnforcer internal constructor(
      * Bounded FIFO, [DISPOSED_RING_MAX]. Not persisted: after a restart an old id is NotFound,
      * which is conservative (nobody can proceed on it either way).
      */
-    private val disposedIds: java.util.LinkedHashSet<String> = java.util.LinkedHashSet()
+    // id → true when the SWEEP removed it (expired, never debited), false for a confirmed commit
+    // or release. A late commit of a swept id must not read as an idempotent success.
+    private val disposedIds: java.util.LinkedHashMap<String, Boolean> = java.util.LinkedHashMap()
 
-    private fun rememberDisposed(reservationId: String) {
+    private fun rememberDisposed(reservationId: String, swept: Boolean = false) {
         synchronized(disposedIds) {
             disposedIds.remove(reservationId)
-            disposedIds.add(reservationId)
+            disposedIds[reservationId] = swept
             while (disposedIds.size > DISPOSED_RING_MAX) {
-                val oldest = disposedIds.iterator()
+                val oldest = disposedIds.keys.iterator()
                 if (oldest.hasNext()) {
                     oldest.next()
                     oldest.remove()
@@ -181,7 +183,10 @@ class CapEnforcer internal constructor(
     }
 
     private fun wasDisposed(reservationId: String): Boolean =
-        synchronized(disposedIds) { disposedIds.contains(reservationId) }
+        synchronized(disposedIds) { disposedIds.containsKey(reservationId) }
+
+    private fun wasSwept(reservationId: String): Boolean =
+        synchronized(disposedIds) { disposedIds[reservationId] == true }
 
     private fun <R> failCode(r: TxResult<R>): String = when (r) {
         is TxResult.NotAcquired -> Reasons.LEDGER_BUSY
@@ -393,8 +398,13 @@ class CapEnforcer internal constructor(
         }
     }
 
-    private fun notPendingOr(reservationId: String, otherwise: CommitResult): CommitResult =
-        if (wasDisposed(reservationId)) CommitResult.AlreadyDisposed else otherwise
+    // A swept hold expired without a debit: Expired, never the idempotent AlreadyDisposed success
+    // (Part 2 changes the sweep to count signed holds).
+    private fun notPendingOr(reservationId: String, otherwise: CommitResult): CommitResult = when {
+        wasSwept(reservationId) -> CommitResult.Expired
+        wasDisposed(reservationId) -> CommitResult.AlreadyDisposed
+        else -> otherwise
+    }
 
     /** Drop a pending reservation without spending it. Idempotent. */
     suspend fun release(reservationId: String, @Suppress("unused") reason: String): ReleaseResult {
@@ -451,7 +461,7 @@ class CapEnforcer internal constructor(
             }
         }
         return when (tx) {
-            is TxResult.Done -> tx.value.also { removedIds.forEach(::rememberDisposed) }
+            is TxResult.Done -> tx.value.also { removedIds.forEach { rememberDisposed(it, swept = true) } }
             else -> SweepResult.Failed(failCode(tx))
         }
     }
@@ -518,8 +528,10 @@ class CapEnforcer internal constructor(
                 capDailySol = ds ?: s.capDailySol,
                 capDailyUsdc = du ?: s.capDailyUsdc,
             )
-            // An unchanged save writes nothing (and does not adopt a legacy ledger for nothing).
-            Step(Change.Write(if (next == s) s else ledger.adopt(next)), CapsResult.Saved)
+            // An unchanged save keeps the record as is (a legacy ledger is not adopted for nothing),
+            // but it is still re-written and verified (confirm = true): an identical retry after an
+            // unconfirmed save must confirm durability before it reports Saved.
+            Step(Change.Write(if (next == s) s else ledger.adopt(next), confirm = true), CapsResult.Saved)
         }
         return when (tx) {
             is TxResult.Done -> tx.value
@@ -559,6 +571,8 @@ class CapEnforcer internal constructor(
         val retiredPubkey: String? = null,
         /** True when a ledger file exists (valid or not). */
         val recordPresent: Boolean = false,
+        /** The record's generation (null when none), to detect a status read that spans a change. */
+        val generation: String? = null,
     )
 
     /**
@@ -600,6 +614,7 @@ class CapEnforcer internal constructor(
                         lifecycle = s.lifecycle,
                         retiredPubkey = s.retiredPubkey,
                         recordPresent = true,
+                        generation = s.generation,
                     )
                 }
             }

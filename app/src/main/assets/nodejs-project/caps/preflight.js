@@ -138,19 +138,8 @@ async function wouldReserve(name, atomicAmount, statusOverride) {
 // token and a tool. SOL and USDC are the only V1 cap dimensions.
 const SOL_DECIMALS = 9;
 const USDC_DECIMALS = 6;
-const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-
-function _isSol(tokenSymbolOrMint) {
-    if (!tokenSymbolOrMint) return false;
-    const s = String(tokenSymbolOrMint).trim().toLowerCase();
-    return s === 'sol' || s === 'so11111111111111111111111111111111111111112';
-}
-
-function _isUsdc(tokenSymbolOrMint) {
-    if (!tokenSymbolOrMint) return false;
-    const s = String(tokenSymbolOrMint).trim();
-    return s.toLowerCase() === 'usdc' || s === USDC_MINT;
-}
+// The capped-asset matchers live in a pure module shared with confirmation/policy.js.
+const { USDC_MINT, isSol: _isSol, isUsdc: _isUsdc, isCappedAssetSpend } = require('./capped-assets');
 
 // BAT-582 R10: maximum total length for a decimal-string monetary input.
 // V8's BigInt construction is O(n²) in digit count. SOL has 9 decimals
@@ -442,6 +431,7 @@ async function routeFor(toolName, args, statusOverride) {
 module.exports = {
     wouldReserve,
     routeFor,
+    isCappedAssetSpend,
     CAP_MAP,
     GENUINE_OVER_CAP_REASONS,
     isGenuineOverCap,

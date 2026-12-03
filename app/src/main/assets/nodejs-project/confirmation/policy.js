@@ -42,6 +42,7 @@
 
 const { CAP_RAISE_HINT } = require('../wallet/cap-hint');
 const { blockReasonFromWalletState, ledgerMessage, isGenuineOverCap } = require('../wallet/ledger-state');
+const { isCappedAssetSpend } = require('../caps/capped-assets');
 
 // Mirror of the v1.0 static CONFIRM_REQUIRED set in config.js (line 681 at the
 // time of the Phase 1 snapshot). Phase 4 REMOVES the constant from config.js,
@@ -529,7 +530,8 @@ function getConfirmationPolicy(toolName, args, walletState) {
             // pre-existing main route is unchanged. Swaps are excluded from the
             // wallet label — a held-token conversion (BAT-1057) is decided in
             // the handler and may use the burner, which then refuses there.
-            if (ws.routingDecision === 'main' && ws.routeReason === 'no_capped_principal') {
+            if (ws.routingDecision === 'main' && ws.routeReason === 'no_capped_principal'
+                && !isCappedAssetSpend(toolName, a)) {
                 return toolName === 'solana_swap' ? { policy: 'confirm' } : _mainWalletConfirm();
             }
             if (_isExplicitMainSelection(toolName, a)) {

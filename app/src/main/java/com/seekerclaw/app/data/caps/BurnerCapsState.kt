@@ -45,8 +45,10 @@ import java.math.BigInteger
  *           active and adopted on the first write).
  * @property spendBlockedUntilMs BAT-1735 (C3): after a spending-record reset, reserve refuses
  *           any non-zero amount before this instant (the next UTC midnight). 0 = no hold.
- * @property retiredPubkey BAT-1735: the pubkey of a key whose removal could not be confirmed
- *           and that the user retired; an import of the same pubkey is refused.
+ * @property retiredPubkey BAT-1735: the pubkey of the key being removed. Recorded when a wipe
+ *           starts (before the key is overwritten) and kept when the user retires a key whose
+ *           removal could not be confirmed; an import of the same pubkey is refused. Gone with the
+ *           record when a wipe completes; cleared when a different key's import completes.
  */
 @Serializable
 data class BurnerCapsState(

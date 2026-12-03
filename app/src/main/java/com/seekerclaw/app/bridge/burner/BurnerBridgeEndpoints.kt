@@ -244,6 +244,9 @@ class BurnerBridgeEndpoints internal constructor(
 
     private fun handleStatus(): EndpointResult {
         return runBlocking {
+            // Read the record before AND after probing the key: if a wipe / import / reset
+            // happened in between, the two observations can't be combined into "no burner".
+            val before = capEnforcer.status()
             val pubkey = try {
                 keyVault.getPubkey(BURNER_ID)
             } catch (e: Exception) {
@@ -255,19 +258,24 @@ class BurnerBridgeEndpoints internal constructor(
             // `configured` (`configured` is only "the key decrypts", and is false mid-wipe).
             // Only `ok` and `retired` may route; anything else stops a burner spend without
             // switching wallets (contract v2.2 §2, Codex G3).
+            val keyState = capEnforcer.keyFileStateNow()
             val status = capEnforcer.status()
             val configured = pubkey != null
-            // A key file that is present (or can't be checked) but does not decrypt — e.g. a
-            // transient Keystore failure — is not the genuine no-burner state: reporting
-            // `ok` + `configured:false` would route the spend to the main wallet (G3).
-            val ledger = if (
+            val coherent = before.ledger == status.ledger &&
+                before.lifecycle == status.lifecycle &&
+                before.recordPresent == status.recordPresent &&
+                before.generation == status.generation
+            val ledger = when {
+                // The record changed while we looked: report a stop, never a combination.
+                !coherent -> CapEnforcer.LedgerStatus.UNAVAILABLE
+                // A key file that is present (or can't be checked) but does not decrypt — e.g. a
+                // transient Keystore failure — is not the genuine no-burner state: reporting
+                // `ok` + `configured:false` would route the spend to the main wallet (G3).
                 !configured &&
-                status.ledger == CapEnforcer.LedgerStatus.OK &&
-                capEnforcer.keyFileStateNow() != com.seekerclaw.app.data.wallet.KeyFileState.ABSENT
-            ) {
-                CapEnforcer.LedgerStatus.UNAVAILABLE
-            } else {
-                status.ledger
+                    status.ledger == CapEnforcer.LedgerStatus.OK &&
+                    keyState != com.seekerclaw.app.data.wallet.KeyFileState.ABSENT ->
+                    CapEnforcer.LedgerStatus.UNAVAILABLE
+                else -> status.ledger
             }
             val body = LinkedHashMap<String, Any?>()
             body["configured"] = configured
