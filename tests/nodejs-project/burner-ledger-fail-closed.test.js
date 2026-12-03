@@ -105,7 +105,7 @@ require.cache[solanaPath] = {
         },
         jupiterQuote: async () => { jupiterNetworkCalls.push('quote'); return {}; },
         // A real-shaped price ({ <mint>: { usdPrice } }) so a healthy order passes the V2 $10
-        // minimum check and reaches order creation (the section G progress control).
+        // minimum check (the section G progress control).
         jupiterPrice: async (ids) => {
             jupiterNetworkCalls.push('price');
             return Object.fromEntries((Array.isArray(ids) ? ids : []).map(id => [id, { usdPrice: 10 }]));
@@ -576,7 +576,8 @@ async function gate(tool, args, triggerV2 = false) {
         { tool: 'jupiter_trigger_create', args: { inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPrice: 1 }, name: 'jupiter_trigger_create V1 BONK→JUP',
             run: (x = {}) => H.jupiter_trigger_create({ inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPrice: 1, ...x }) },
         // A complete, valid V2 order (future expiry, explicit condition) so the healthy control
-        // reaches order creation instead of stopping at V2 input validation.
+        // gets past V2 input validation and the price check to a V2 API request (the auth
+        // challenge, after _ledgerStop). Order creation itself is covered by jupiter-trigger-v2.test.js.
         { tool: 'jupiter_trigger_create', args: { inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPriceUsd: 1, triggerMint: JUP_MINT, triggerCondition: 'above', expiresAt: V2_EXPIRES_AT }, name: 'jupiter_trigger_create V2 BONK→JUP', triggerV2: true,
             run: (x = {}) => { CFG.useTriggerV2 = true; return H.jupiter_trigger_create({ inputToken: 'BONK', outputToken: 'JUP', inputAmount: 5, triggerPriceUsd: 1, triggerMint: JUP_MINT, triggerCondition: 'above', expiresAt: V2_EXPIRES_AT, ...x }); } },
         { tool: 'jupiter_dca_create', args: { inputToken: 'BONK', outputToken: 'JUP', amountPerCycle: 5, totalCycles: 3, cycleInterval: 'daily' }, name: 'jupiter_dca_create BONK→JUP',
@@ -638,8 +639,9 @@ async function gate(tool, args, triggerV2 = false) {
                 if (u.triggerV2) CFG.useTriggerV2 = true;
                 const h = await u.run();
                 assert.ok(!(h && typeof h.error === 'string' && /^(ledger_|bridge_unreachable|lifecycle_incomplete|record_missing|recovery_hold)/.test(h.error)), JSON.stringify(h));
-                // Proves the G stop tripwire is live: on a healthy ledger the handler gets past routing
-                // to a Jupiter order call or the MWA signer.
+                // Proves the G stop tripwire is live: on a healthy ledger the handler gets PAST the
+                // ledger stop, to a Jupiter request other than a price/quote lookup or to the MWA
+                // signer. It does not prove an order is created (see jupiter-trigger-v2.test.js).
                 const progressed = jupiterProgress().length > 0 || endpoints().some(e => MWA_RE.test(e)) || mainWalletTouches.length > 0;
                 assert.ok(progressed, `healthy ${u.name} must reach Jupiter or MWA: ${JSON.stringify(h)} bridge=${endpoints().join(',')}`);
                 assertNoBurnerMutation(`healthy ${u.name}`);
