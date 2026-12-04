@@ -140,6 +140,9 @@ class ReservationLedger(
                 when (val c = step.change) {
                     Change.None -> Unit
                     is Change.Write -> if (c.confirm || c.state != current) {
+                        // Never persist a record the next read would call Unreadable (that would stop
+                        // every spend until a reset): refuse it as a write that did not apply.
+                        BurnerCapsState.invalidReason(c.state)?.let { throw InvalidWrite(it) }
                         beforeWriteForTest?.invoke(c.state)
                         try {
                             store.writeVerifiedQuiet(c.state)
@@ -176,6 +179,9 @@ class ReservationLedger(
             is SidecarFileLock.Outcome.NotAcquired -> TxResult.NotAcquired(outcome.reason)
         }
     }
+
+    /** A transition produced a state that fails [BurnerCapsState.invalidReason]; nothing written. */
+    private class InvalidWrite(reason: String) : IllegalStateException(reason)
 
     // ------------------------------------------------------------------------- pure transitions
 

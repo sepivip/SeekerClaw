@@ -34,8 +34,10 @@ import java.math.BigInteger
  *   - /burner/reserve         → atomic check+reserve a slot, returns reservationId
  *   - /burner/sign-transaction → sign-only (caller broadcasts), needs reservationId
  *   - /burner/sign-and-send   → atomic reserve+sign+broadcast+commit (or release)
- *   - /burner/commit          → mark reserved slot as committed (idempotent)
- *   - /burner/release         → release reserved slot without spending (idempotent)
+ *   - /burner/commit          → count the reserved slot into today's spend (idempotent; also
+ *                                past its TTL). Answers `counted:true`, or `accounting:"unconfirmed"`
+ *   - /burner/release         → end a slot that did not complete (idempotent): a SIGNED slot is
+ *                                counted (`counted:true`), an unsigned one dropped (`counted:false`)
  *   - /config/burner-caps     → the agent's cap write: lower or keep only (BAT-1409 P1-I; raising
  *                                caps is Settings-only, which calls CapEnforcer.setCaps directly)
  *
@@ -181,6 +183,10 @@ class BurnerBridgeEndpoints internal constructor(
         // BAT-1735: ledger state, checked by Node BEFORE `configured`; and the recovery hold's end.
         "ledger",
         "spendBlockedUntilMs",
+        // BAT-1735 Part 2 (§E, v2.2 §4): a confirmed commit / release outcome. `counted` is sent
+        // only when this process confirmed it; otherwise `accounting: "unconfirmed"`, no `counted`.
+        "counted",
+        "accounting",
     )
 
     /**
@@ -373,8 +379,9 @@ class BurnerBridgeEndpoints internal constructor(
         // BAT-582 Phase 5: zero-amount reservations are valid for cancel
         // flows (Jupiter trigger/DCA cancel are ownership-gated, not
         // principal-gated, so they don't consume cap state). CapEnforcer
-        // skips the cap math when atomicAmount==0 but still verifies the
-        // burner is configured. Negative amounts remain invalid.
+        // skips the cap math when atomicAmount==0 but still requires a
+        // per-tx cap, except for a `burner.cancel.*` reservation (BAT-1735),
+        // which needs only an active wallet. Negative amounts remain invalid.
         if (atomicAmount < BigInteger.ZERO) {
             return invalidInput("atomicAmount must be >= 0")
         }
@@ -450,7 +457,8 @@ class BurnerBridgeEndpoints internal constructor(
     @androidx.annotation.VisibleForTesting
     internal fun signTransactionInner(reservationId: String, txBytes: ByteArray, allowPartiallySigned: Boolean = false): EndpointResult {
         return runBlocking {
-            val generation = when (val m = capEnforcer.markSigned(reservationId)) {
+            val marked = capEnforcer.markSigned(reservationId)
+            val generation = when (val m = marked) {
                 is CapEnforcer.MarkResult.Marked -> m.generation
                 CapEnforcer.MarkResult.NotFound ->
                     return@runBlocking errorResp(400, ErrorCodes.RESERVATION_NOT_FOUND, "reservation not found")
@@ -466,6 +474,14 @@ class BurnerBridgeEndpoints internal constructor(
                     return@runBlocking errorResp(500, codeForRejection(m.code), "ledger not available for signing")
             }
 
+            // BAT-1735: a cancel reservation (no cap, allowed during a recovery hold) signs only a
+            // burner-only transaction, never a cosigned (partially-signed) one.
+            if (allowPartiallySigned && marked is CapEnforcer.MarkResult.Marked &&
+                CapEnforcer.Names.isCancel(marked.name)
+            ) {
+                unmarkAfterFailedSign(reservationId)
+                return@runBlocking invalidInput("a cancel reservation can't sign a partially-signed transaction")
+            }
             beforeSignForTest?.invoke(reservationId)
             val signed = try {
                 keyVault.signTransaction(BURNER_ID, txBytes, allowPartiallySigned)
@@ -579,24 +595,24 @@ class BurnerBridgeEndpoints internal constructor(
 
     /**
      * `/burner/commit` core (exposed for tests). One ledger transaction decides and applies:
-     *   - pending, unexpired → counted, 200 ok
-     *   - already committed/released in this process → idempotent 200 ok, nothing written
-     *   - never seen → 400 reservation_not_found
-     *   - expired → 400 reservation_expired (BAT-1735 Part 2 counts it instead)
-     *   - lock not acquired / unreadable ledger / write not confirmed → 500 with the typed code;
-     *     the hold stays pending and still counts.
+     *   - pending (also past its TTL) → counted, 200 `{ok:true, counted:true}`
+     *   - already counted in this process → idempotent 200 `{ok:true, counted:true}`, nothing written
+     *   - not in the ledger and not counted here (after a restart, or dropped unsigned) → 400
+     *     reservation_not_found / reservation_expired with `accounting:"unconfirmed"`
+     *   - lock not acquired / unreadable ledger / write not confirmed → 500 with the typed code and
+     *     `accounting:"unconfirmed"`; the hold stays pending and still counts.
      */
     @androidx.annotation.VisibleForTesting
     internal fun handleCommitInternal(reservationId: String, signature: String? = null): EndpointResult = runBlocking {
         when (val r = capEnforcer.commit(reservationId, signature)) {
             CapEnforcer.CommitResult.Committed, CapEnforcer.CommitResult.AlreadyDisposed ->
-                EndpointResult(200, mapOf("ok" to true))
+                EndpointResult(200, mapOf("ok" to true, "counted" to true))
             CapEnforcer.CommitResult.NotFound ->
-                errorResp(400, ErrorCodes.RESERVATION_NOT_FOUND, "reservation not found")
+                unconfirmedResp(400, ErrorCodes.RESERVATION_NOT_FOUND, "reservation not found")
             CapEnforcer.CommitResult.Expired ->
-                errorResp(400, ErrorCodes.RESERVATION_EXPIRED, "reservation expired")
+                unconfirmedResp(400, ErrorCodes.RESERVATION_EXPIRED, "reservation expired")
             is CapEnforcer.CommitResult.Failed ->
-                errorResp(500, codeForRejection(r.code), "commit not confirmed")
+                unconfirmedResp(500, codeForRejection(r.code), "commit not confirmed")
         }
     }
 
@@ -610,16 +626,28 @@ class BurnerBridgeEndpoints internal constructor(
     }
 
     /**
-     * `/burner/release` core (exposed for tests). Idempotent: an id with nothing pending is ok.
-     * A failure to confirm the write is a typed 500; the hold stays pending (and counts).
+     * `/burner/release` core (exposed for tests). Kotlin decides from its own record, whatever the
+     * reason (BAT-1735 §C): a signed hold is COUNTED (`counted:true`); an unsigned or zero-amount
+     * one is dropped (`counted:false`). Idempotent: an id with nothing pending answers from this
+     * process's record, or with `accounting:"unconfirmed"` when it has none, never a guessed
+     * `counted:false`. A failure to confirm the write is a typed 500 with
+     * `accounting:"unconfirmed"`; the hold stays pending (and counts).
      */
     @androidx.annotation.VisibleForTesting
     internal fun handleReleaseInternal(reservationId: String, reason: String = "released"): EndpointResult = runBlocking {
         when (val r = capEnforcer.release(reservationId, reason)) {
-            CapEnforcer.ReleaseResult.Released, CapEnforcer.ReleaseResult.Gone ->
-                EndpointResult(200, mapOf("ok" to true))
+            is CapEnforcer.ReleaseResult.Released ->
+                EndpointResult(200, mapOf("ok" to true, "counted" to r.counted))
+            is CapEnforcer.ReleaseResult.Gone -> {
+                val counted = r.counted
+                if (counted != null) {
+                    EndpointResult(200, mapOf("ok" to true, "counted" to counted))
+                } else {
+                    EndpointResult(200, mapOf("ok" to true, "accounting" to ACCOUNTING_UNCONFIRMED))
+                }
+            }
             is CapEnforcer.ReleaseResult.Failed ->
-                errorResp(500, codeForRejection(r.code), "release not confirmed")
+                unconfirmedResp(500, codeForRejection(r.code), "release not confirmed")
         }
     }
 
@@ -733,6 +761,10 @@ class BurnerBridgeEndpoints internal constructor(
     private fun errorResp(http: Int, code: String, reason: String): EndpointResult =
         EndpointResult(http, mapOf("error" to code, "reason" to reason))
 
+    // A commit / release whose effect on the cap this process can't confirm (BAT-1735 §E).
+    private fun unconfirmedResp(http: Int, code: String, reason: String): EndpointResult =
+        EndpointResult(http, mapOf("error" to code, "reason" to reason, "accounting" to ACCOUNTING_UNCONFIRMED))
+
     private fun codeForRejection(reason: String): String = when (reason) {
         CapEnforcer.Reasons.BURNER_NOT_CONFIGURED -> ErrorCodes.BURNER_NOT_CONFIGURED
         CapEnforcer.Reasons.OVER_PER_TX_CAP -> ErrorCodes.OVER_PER_TX_CAP
@@ -765,6 +797,9 @@ class BurnerBridgeEndpoints internal constructor(
     companion object {
         private const val TAG = "BurnerBridge"
         const val BURNER_ID = "burner"
+
+        /** BAT-1735 §E: the `accounting` value for a commit / release this process can't confirm. */
+        const val ACCOUNTING_UNCONFIRMED = "unconfirmed"
 
         /** BAT-1409 P1-K: the longest a bridge reservation may live. The default stays 60 s. */
         const val MAX_RESERVATION_TTL_MS = 120_000L

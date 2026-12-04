@@ -297,8 +297,6 @@ const { _resetForTests } = require(walletIndexPath);
 _resetForTests();
 
 const tools = require(path.join(BUNDLE, 'tools', 'solana.js'));
-// Provide numberToDecimalString (normally injected from tools/index.js)
-tools._setNumberToDecimalString((n) => String(n));
 
 // ── Test harness ────────────────────────────────────────────────────────────
 let failures = 0;

@@ -1084,7 +1084,9 @@ async function _recoverFromAmbiguousCreate(ctx, token) {
     // Privy vault. We now wrap the history call in try/catch and route
     // ALL failure modes (transport throw, 401, 5xx, malformed JSON)
     // through the same `create_ambiguous_no_recovery` exit so the cap
-    // commits and the user gets a manual-recovery advisory.
+    // commits and the user gets a manual-recovery advisory. (BAT-1735 Part 2: a release of the
+    // signed deposit would now count too, so both exits keep the cap safe; this one keeps the
+    // order-id advisory and the success shape.)
     let histRes;
     try {
         histRes = await _get(`/trigger/v2/orders/history?walletPubkey=${encodeURIComponent(ctx.walletPubkey)}&limit=20`, token);
@@ -1160,8 +1162,9 @@ async function _recoverFromAmbiguousCreate(ctx, token) {
 // throw, 401, 5xx, malformed response, history-miss) MUST route through
 // here so the upstream broadcast callback in _jupiterTriggerCreateV2 sees
 // `create_ambiguous_no_recovery` and commits the burner cap conservatively.
-// Releasing the cap on any of these failure modes would risk under-counting
-// spend if the deposit actually landed in the Privy vault.
+// Before BAT-1735 Part 2, releasing the cap on any of these failure modes would have under-counted
+// spend if the deposit landed in the Privy vault; a release of the signed deposit now counts too,
+// and this exit keeps the user's manual-recovery advisory.
 function _ambiguousNoRecovery(ctx, detail) {
     return {
         ok: false,

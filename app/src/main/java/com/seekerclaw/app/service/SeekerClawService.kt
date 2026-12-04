@@ -796,8 +796,9 @@ class SeekerClawService : Service() {
 
         // BAT-582 Phase 3: periodic sweep of stale Burner Wallet cap
         // reservations. Every 30s, any reservation whose expiresAtMs has
-        // passed is auto-released so its committed-to-cap bytes don't
-        // permanently consume the daily window. The coroutine lives on
+        // passed leaves the pending list: BAT-1735 COUNTS one the burner
+        // signed (its commit or release never arrived, and it may have
+        // landed) and drops one it never signed. The coroutine lives on
         // [scope] (SupervisorJob), so it's cancelled atomically with the
         // service in onDestroy.
         //
@@ -868,7 +869,18 @@ class SeekerClawService : Service() {
                                 }
                                 lastSweepSkip = r.why
                             }
-                            is com.seekerclaw.app.data.caps.CapEnforcer.SweepResult.Swept -> lastSweepSkip = null
+                            is com.seekerclaw.app.data.caps.CapEnforcer.SweepResult.Swept -> {
+                                lastSweepSkip = null
+                                // BAT-1735 Part 2: a signed hold whose commit or release never
+                                // arrived is counted (DIAGNOSTICS "Burner Wallet").
+                                for (c in r.counted) {
+                                    LogCollector.append(
+                                        "[Service] Burner cap: counted expired signed reservation " +
+                                            "(${c.name}, ${c.atomicAmount}) — its commit or release never arrived",
+                                        LogLevel.WARN,
+                                    )
+                                }
+                            }
                         }
                     }
                 } catch (e: Exception) {

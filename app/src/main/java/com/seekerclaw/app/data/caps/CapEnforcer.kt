@@ -27,10 +27,15 @@ import java.util.UUID
  *   1. reserve(name, atomicAmount, ttlMs) → reservationId (cap check + append, one transaction)
  *   2. markSigned(id) durably records the reservation as signed BEFORE the KeyVault signs;
  *      handoff(id, generation) re-checks the wallet lifecycle before the bytes leave Kotlin
- *   3a. on success → commit(reservationId)
- *   3b. on error/timeout → release(reservationId)
- *   4. the periodic sweep removes reservations past their TTL (Part 1: dropped, as before;
- *      BAT-1735 Part 2 counts the signed ones)
+ *   3a. on success → commit(reservationId): always counts, even past the TTL
+ *   3b. on error/timeout → release(reservationId): counts a SIGNED hold, drops an unsigned one
+ *   4. the periodic sweep removes reservations past their TTL: signed (or v2.4.0) holds are
+ *      counted, unsigned ones dropped
+ *
+ * **The invariant (BAT-1735 Part 2).** From the moment [markSigned] durably marks a reservation,
+ * every state the ledger can be in still counts its amount: as a signed pending hold, or in the
+ * day's spent total. Only Kotlin's own record that a reservation never yielded signed bytes
+ * (`signed == false`) lets it leave without being counted. Node's reason never can.
  *
  * Every failure is typed (`ledger_busy`, `ledger_unreadable`, `storage_failure`, …): nothing is
  * reported as done unless the write is confirmed.
@@ -63,6 +68,21 @@ class CapEnforcer internal constructor(
         const val MAIN_THREAD = "ledger_main_thread"
     }
 
+    /**
+     * BAT-1735 (Codex decision, PR #477): the zero-amount CANCEL reservation names. Node uses them
+     * only to cancel a burner-owned order (ownership checked first) and for the zero-value auth that
+     * cancel needs. They are allowed during a recovery hold and with every cap at 0, so the user can
+     * still cancel an open order after resetting the spending record. They never carry an amount,
+     * and they can't sign a partially-signed (cosigned) transaction. Only these two exact names
+     * qualify; anything else is an ordinary cap name.
+     */
+    object Names {
+        const val CANCEL_SOL = "burner.cancel.sol"
+        const val CANCEL_USDC = "burner.cancel.usdc"
+
+        fun isCancel(name: String?): Boolean = name == CANCEL_SOL || name == CANCEL_USDC
+    }
+
     /** `/burner/status` `ledger` values (BAT-1735 §2). Only [OK] and [RETIRED] allow routing. */
     object LedgerStatus {
         const val OK = "ok"
@@ -91,8 +111,8 @@ class CapEnforcer internal constructor(
     }
 
     sealed class MarkResult {
-        /** Durably marked signed under [generation]; the caller may sign. */
-        data class Marked(val generation: String) : MarkResult()
+        /** Durably marked signed under [generation]; the caller may sign. [name] is its cap name. */
+        data class Marked(val generation: String, val name: String = "") : MarkResult()
         object NotFound : MarkResult()
         object NotPending : MarkResult()
         object Expired : MarkResult()
@@ -115,25 +135,36 @@ class CapEnforcer internal constructor(
     }
 
     sealed class CommitResult {
+        /** Counted into today's spent total (also when the hold was past its TTL). */
         object Committed : CommitResult()
 
-        /** Already committed or released in this process: idempotent ok, nothing written. */
+        /** This process already counted it (commit, counted release or sweep): idempotent ok. */
         object AlreadyDisposed : CommitResult()
+
+        /** Not in the ledger and not counted by this process. Accounting unknown. */
         object NotFound : CommitResult()
+
+        /** This process's sweep dropped it as an unsigned hold. */
         object Expired : CommitResult()
         data class Failed(val code: String) : CommitResult()
     }
 
     sealed class ReleaseResult {
-        object Released : ReleaseResult()
+        /** Removed. [counted] = true when the hold was signed and its amount went into spent. */
+        data class Released(val counted: Boolean) : ReleaseResult()
 
-        /** Nothing pending under that id (already gone, or never existed): idempotent ok. */
-        object Gone : ReleaseResult()
+        /**
+         * Nothing pending under that id. [counted] is what this process recorded when it disposed
+         * of it, or null when it has no record (after a restart, or an id it never saw): the
+         * accounting is then unconfirmed, never reported as "not counted".
+         */
+        data class Gone(val counted: Boolean?) : ReleaseResult()
         data class Failed(val code: String) : ReleaseResult()
     }
 
     sealed class SweepResult {
-        data class Swept(val removed: Int) : SweepResult()
+        /** [counted] are the expired signed (or v2.4.0) holds this sweep moved into spent. */
+        data class Swept(val removed: Int, val counted: List<PendingReservation> = emptyList()) : SweepResult()
 
         /** Nothing to do: no ledger, or a lifecycle state in which the sweep stays out. */
         data class Skipped(val why: String) : SweepResult()
@@ -159,15 +190,20 @@ class CapEnforcer internal constructor(
     // ------------------------------------------------------------------ disposed-id ring
 
     /**
-     * In-memory ring of reservation ids this process disposed of (committed, released or swept)
-     * with a CONFIRMED write. Lets lookups answer "already disposed" instead of "not found".
-     * Bounded FIFO, [DISPOSED_RING_MAX]. Not persisted: after a restart an old id is NotFound,
-     * which is conservative (nobody can proceed on it either way).
+     * How a reservation left the ledger.
+     * [COUNTED]: its amount went into spent (commit, a signed release, or the sweep).
+     * [RELEASED]: dropped by a release (never signed, or zero amount).
+     * [SWEPT]: dropped by the sweep (never signed, or zero amount).
      */
-    /** How a reservation left the ledger. Only [COMMITTED] means its amount was debited. */
-    private enum class Disposal { COMMITTED, RELEASED, SWEPT }
+    private enum class Disposal { COUNTED, RELEASED, SWEPT }
 
-    // A late commit of a released or swept id must not read as the idempotent commit success.
+    /**
+     * In-memory ring of reservation ids this process disposed of (counted or dropped) with a
+     * CONFIRMED write, never for an id it did not find. Lets a replay answer truthfully instead
+     * of "not found" (a late commit of a dropped id must not read as the idempotent success).
+     * Bounded FIFO, [DISPOSED_RING_MAX]. Not persisted: after a restart an old id is unknown, and
+     * its accounting is reported as unconfirmed (BAT-1735 §E).
+     */
     private val disposedIds: java.util.LinkedHashMap<String, Disposal> = java.util.LinkedHashMap()
 
     private fun rememberDisposed(reservationId: String, how: Disposal) {
@@ -224,9 +260,9 @@ class CapEnforcer internal constructor(
         atomicAmount: BigInteger,
         ttlMs: Long = 60_000L,
     ): ReserveResult {
-        // Zero-amount reservations are valid for cancel flows (Jupiter trigger/DCA cancel): they
-        // are ownership-gated, not principal-gated, so they skip the cap math but still need a
-        // configured burner. Negative amounts are rejected.
+        // Zero-amount reservations skip the cap math. An ordinary cap name still needs a per-tx cap
+        // above 0; a cancel name ([Names.isCancel]) needs only an active wallet (BAT-1735).
+        // Negative amounts are rejected.
         if (atomicAmount < BigInteger.ZERO) return ReserveResult.Rejected(Reasons.INVALID_AMOUNT)
         val tx = ledger.transaction(clock) { read, now ->
             refusalFor(read)?.let { return@transaction Step(Change.None, ReserveResult.Rejected(it)) }
@@ -247,6 +283,12 @@ class CapEnforcer internal constructor(
         now: Long,
     ): Step<ReserveResult> {
         fun reject(reason: String) = Step<ReserveResult>(Change.None, ReserveResult.Rejected(reason))
+        if (Names.isCancel(name)) {
+            // A cancel moves no principal: no cap or hold applies. What still applies: an active
+            // wallet (checked by the caller) and the burner-policy check on what it signs.
+            if (atomicAmount.signum() != 0) return reject(Reasons.INVALID_AMOUNT)
+            return appendReservation(state, name, atomicAmount, ttlMs, now)
+        }
         // "0" (unset) means the burner can't spend this asset.
         val perTxCap = perTxCapFor(state, name)
         if (perTxCap == null || perTxCap.signum() == 0) return reject(Reasons.BURNER_NOT_CONFIGURED)
@@ -261,6 +303,16 @@ class CapEnforcer internal constructor(
                 return reject(Reasons.OVER_DAILY_CAP)
             }
         }
+        return appendReservation(state, name, atomicAmount, ttlMs, now)
+    }
+
+    private fun appendReservation(
+        state: BurnerCapsState,
+        name: String,
+        atomicAmount: BigInteger,
+        ttlMs: Long,
+        now: Long,
+    ): Step<ReserveResult> {
         val reservationId = UUID.randomUUID().toString()
         val rolled = ledger.rolloverIfNeeded(state, now)
         val next = rolled.copy(
@@ -298,7 +350,7 @@ class CapEnforcer internal constructor(
                         entry.signed != false -> MarkResult.AlreadySigned
                         s.lifecycle != Lifecycle.ACTIVE || entry.generation != s.generation -> MarkResult.WalletReset
                         entry.expiresAtMs <= now -> MarkResult.Expired
-                        else -> MarkResult.Marked(s.generation!!)
+                        else -> MarkResult.Marked(s.generation!!, entry.name)
                     }
                 }
             }
@@ -374,11 +426,16 @@ class CapEnforcer internal constructor(
 
     // ------------------------------------------------------------------ commit / release / sweep
 
-    /** Move a pending reservation into today's spent total. Idempotent per process. */
+    /**
+     * Move a pending reservation into today's spent total. Idempotent per process.
+     *
+     * BAT-1735 §2.3: a hold past its TTL that is still pending is COUNTED, not refused. The
+     * transaction went out (a Trigger V2 create can take its full 65 s), so its amount counts.
+     */
     suspend fun commit(reservationId: String, @Suppress("unused") signature: String? = null): CommitResult {
         // The disposal is recorded under the lock, so a concurrent replay sees AlreadyDisposed.
         val tx = ledger.transaction(clock, onConfirmed = { r: CommitResult ->
-            if (r == CommitResult.Committed) rememberDisposed(reservationId, Disposal.COMMITTED)
+            if (r == CommitResult.Committed) rememberDisposed(reservationId, Disposal.COUNTED)
         }) { read, now ->
             when (read) {
                 is Read.Unreadable -> Step(Change.None, CommitResult.Failed(Reasons.LEDGER_UNREADABLE))
@@ -387,8 +444,6 @@ class CapEnforcer internal constructor(
                     val entry = read.state.pending.firstOrNull { it.id == reservationId }
                     when {
                         entry == null -> Step(Change.None, notPendingOr(reservationId, CommitResult.NotFound))
-                        // Part 1 keeps refusing a late commit (BAT-1735 Part 2 counts it).
-                        entry.expiresAtMs <= now -> Step(Change.None, CommitResult.Expired)
                         else -> Step(
                             Change.Write(ledger.applyCommit(ledger.adopt(read.state), entry, now)),
                             CommitResult.Committed,
@@ -403,35 +458,55 @@ class CapEnforcer internal constructor(
         }
     }
 
-    // A swept hold expired without a debit: Expired, never the idempotent AlreadyDisposed success
-    // (Part 2 changes the sweep to count signed holds).
+    // An id this process no longer holds: answer from the ring. A replay after a count is the
+    // idempotent success; a dropped hold has nothing to commit.
     private fun notPendingOr(reservationId: String, otherwise: CommitResult): CommitResult =
         when (disposalOf(reservationId)) {
-            // Replay of a confirmed commit: the idempotent success.
-            Disposal.COMMITTED -> CommitResult.AlreadyDisposed
-            // Expired without a debit (Part 2 changes the sweep to count signed holds).
+            // Already counted here (commit, a signed release, or the sweep): no double count.
+            Disposal.COUNTED -> CommitResult.AlreadyDisposed
+            // The sweep dropped it as an unsigned hold.
             Disposal.SWEPT -> CommitResult.Expired
-            // Released without a debit: there is nothing to commit any more.
+            // A release dropped it as an unsigned hold: there is nothing to commit any more.
             Disposal.RELEASED -> CommitResult.NotFound
             null -> otherwise
         }
 
-    /** Drop a pending reservation without spending it. Idempotent. */
+    /** Whether a hold leaving the ledger must be counted: signed (or v2.4.0) and non-zero. */
+    private fun mustCount(entry: PendingReservation): Boolean =
+        entry.signed != false && BigInteger(entry.atomicAmount).signum() > 0
+
+    /**
+     * BAT-1735 §C (C2): end a pending reservation that did not complete. Kotlin decides from its
+     * own record, whatever [reason] Node gives:
+     *   - never signed (`signed == false`: Kotlin produced no bytes, or its sign failed and it
+     *     unmarked), or a zero amount → dropped, not counted;
+     *   - signed, or a v2.4.0 hold (`signed == null`) → COUNTED, exactly as a commit. The bytes
+     *     may have landed (a timed-out broadcast, a settle error after the send, Ultra `Failed`).
+     * Idempotent: an id with nothing pending answers from the ring ([ReleaseResult.Gone]). For a
+     * dropped id the ring answer is "not counted"; [commit] of the same id is refused instead
+     * (NotFound / Expired): a commit of a hold that never signed is an anomaly, not a replay.
+     */
     suspend fun release(reservationId: String, @Suppress("unused") reason: String): ReleaseResult {
         val tx = ledger.transaction(clock, onConfirmed = { r: ReleaseResult ->
-            if (r == ReleaseResult.Released) rememberDisposed(reservationId, Disposal.RELEASED)
-        }) { read, _ ->
+            if (r is ReleaseResult.Released) {
+                rememberDisposed(reservationId, if (r.counted) Disposal.COUNTED else Disposal.RELEASED)
+            }
+        }) { read, now ->
             when (read) {
                 is Read.Unreadable -> Step(Change.None, ReleaseResult.Failed(Reasons.LEDGER_UNREADABLE))
-                Read.Absent -> Step(Change.None, ReleaseResult.Gone)
+                Read.Absent -> Step(Change.None, goneFor(reservationId))
                 is Read.Present -> {
                     val s = read.state
-                    if (s.pending.none { it.id == reservationId }) {
-                        Step(Change.None, ReleaseResult.Gone)
-                    } else {
-                        Step(
+                    val entry = s.pending.firstOrNull { it.id == reservationId }
+                    when {
+                        entry == null -> Step(Change.None, goneFor(reservationId))
+                        mustCount(entry) -> Step(
+                            Change.Write(ledger.applyCommit(ledger.adopt(s), entry, now)),
+                            ReleaseResult.Released(counted = true),
+                        )
+                        else -> Step(
                             Change.Write(ledger.adopt(s).copy(pending = s.pending.filterNot { it.id == reservationId })),
-                            ReleaseResult.Released,
+                            ReleaseResult.Released(counted = false),
                         )
                     }
                 }
@@ -443,15 +518,29 @@ class CapEnforcer internal constructor(
         }
     }
 
+    // What this process recorded for an id it no longer holds; null = unknown (unconfirmed).
+    private fun goneFor(reservationId: String): ReleaseResult.Gone = when (disposalOf(reservationId)) {
+        Disposal.COUNTED -> ReleaseResult.Gone(counted = true)
+        Disposal.RELEASED, Disposal.SWEPT -> ReleaseResult.Gone(counted = false)
+        null -> ReleaseResult.Gone(counted = null)
+    }
+
     /**
-     * Remove reservations past their TTL (the service runs this every 30 s). A sweep with
-     * nothing to remove writes nothing. It stays out of a ledger in a lifecycle state (wipe or
-     * import in progress, retired): recovery is Settings-only.
+     * Remove reservations past their TTL (the service runs this every 30 s). BAT-1735 §2.2: an
+     * expired SIGNED (or v2.4.0) hold is counted into the current window, exactly as a commit. Its
+     * commit or release never arrived (Node died, or the call failed), and the bytes may have
+     * landed. An unsigned or zero-amount hold is dropped: it never yielded a signature. A sweep
+     * with nothing to remove writes nothing. It stays out of a ledger in a lifecycle state (wipe
+     * or import in progress, retired): recovery is Settings-only, and those holds keep counting.
      */
     suspend fun sweepStale(): SweepResult {
-        var removedIds: List<String> = emptyList()
+        var countedIds: List<String> = emptyList()
+        var droppedIds: List<String> = emptyList()
         val tx = ledger.transaction(clock, onConfirmed = { r: SweepResult ->
-            if (r is SweepResult.Swept) removedIds.forEach { rememberDisposed(it, Disposal.SWEPT) }
+            if (r is SweepResult.Swept) {
+                countedIds.forEach { rememberDisposed(it, Disposal.COUNTED) }
+                droppedIds.forEach { rememberDisposed(it, Disposal.SWEPT) }
+            }
         }) { read, now ->
             when (read) {
                 // Recovery is Settings-only (status reports `unreadable`); a WARN every 30 s
@@ -463,12 +552,17 @@ class CapEnforcer internal constructor(
                     if (!s.isActiveOrLegacy) {
                         Step(Change.None, SweepResult.Skipped("lifecycle ${s.lifecycle}"))
                     } else {
-                        val (stale, fresh) = s.pending.partition { it.expiresAtMs <= now }
-                        removedIds = stale.map { it.id }
+                        val stale = s.pending.filter { it.expiresAtMs <= now }
+                        val (toCount, toDrop) = stale.partition { mustCount(it) }
+                        countedIds = toCount.map { it.id }
+                        droppedIds = toDrop.map { it.id }
                         if (stale.isEmpty()) {
                             Step(Change.None, SweepResult.Swept(0))
                         } else {
-                            Step(Change.Write(ledger.adopt(s).copy(pending = fresh)), SweepResult.Swept(stale.size))
+                            val dropIds = droppedIds.toHashSet()
+                            var next = ledger.adopt(s).copy(pending = s.pending.filterNot { it.id in dropIds })
+                            for (entry in toCount) next = ledger.applyCommit(next, entry, now)
+                            Step(Change.Write(next), SweepResult.Swept(stale.size, toCount))
                         }
                     }
                 }
