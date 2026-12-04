@@ -126,11 +126,13 @@ jobs:
             model-list-v2-11 \
             model-dispatch-parity \
             reasoning-request-enablement \
+            think-command \
             xai \
             openai-oauth-store \
             openai-oauth-dispatch \
             quiesce \
             shutdown-flush-durability-only \
+            shutdown-flush \
             logging-substrate \
             history-anchor-trim \
             log-safe \

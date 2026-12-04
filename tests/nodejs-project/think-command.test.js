@@ -24,12 +24,29 @@ const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bat549-think-'));
 const workDir = path.join(tmpRoot, 'workspace');
 fs.mkdirSync(workDir, { recursive: true });
 
+// BAT-1750: the fixture model is DERIVED from model-registry.json (via model-catalog,
+// which has no config.js dependency, so it is safe to load before the stubs below).
+// It used to be the literal 'claude-opus-4-7'; the registry refresh in #457 (f36d87c9)
+// retired that id, so /think correctly reported it as "not in SeekerClaw's known model
+// list" and the "yes-supporting model" assertions silently tested an unknown model.
+// Prefer the Claude default; fall back to any Claude api_key model with
+// reasoningSupport=yes. The registry keeps rotating, so never hardcode the id.
+const modelCatalog = require('../../app/src/main/assets/nodejs-project/model-catalog');
+const supportsThinking = (id) => modelCatalog.reasoningSupportFor('claude', id, 'api_key') === 'yes';
+const YES_MODEL = supportsThinking(modelCatalog.CLAUDE_DEFAULT_MODEL)
+    ? modelCatalog.CLAUDE_DEFAULT_MODEL
+    : ((modelCatalog.modelsForProvider('claude', 'api_key').find((m) => supportsThinking(m.id)) || {}).id);
+if (!YES_MODEL) {
+    console.log('FAIL: fixture: model-registry.json has no Claude api_key model with reasoningSupport=yes');
+    process.exit(1);
+}
+
 // Seed runtime_state.json with a known starting state
 const rtFile = path.join(tmpRoot, 'runtime_state.json');
 fs.writeFileSync(rtFile, JSON.stringify({
     provider: 'claude',
     authType: 'api_key',
-    model: 'claude-opus-4-7',
+    model: YES_MODEL,
     reasoningEnabled: false,
     reasoningDisplayInChat: false,
     customEchoReasoning: false,
@@ -50,7 +67,7 @@ require.cache[configPath] = {
         PROVIDER: 'claude',
         AUTH_TYPE: 'api_key',
         OPENAI_AUTH_TYPE: 'api_key',
-        resolveActiveModel: () => 'claude-opus-4-7',
+        resolveActiveModel: () => YES_MODEL,
         runtimeState: _runtimeState,
         config: {},
     },
@@ -98,7 +115,7 @@ function ok(label, cond, hint = '') {
 // ── /think with no args → status display ──
 
 (async () => {
-    // Default state in this test fixture: provider=claude, model=claude-opus-4-7
+    // Default state in this test fixture: provider=claude, model=YES_MODEL
     // (reasoningSupport=yes), reasoningEnabled=false, reasoningDisplayInChat=false,
     // customEchoReasoning=false. Per the v4 PM addendum, the no-args output is
     // user-facing language only — no `reasoningSupport=...` raw field, no
@@ -113,7 +130,7 @@ function ok(label, cond, hint = '') {
     ok('no-args: shows "Thinking status:" line (renamed from Display in chat)',
         typeof reply === 'string' && /Thinking status: (On|Off)/.test(reply));
     ok('no-args: shows active model',
-        typeof reply === 'string' && reply.includes('claude-opus-4-7'));
+        typeof reply === 'string' && reply.includes(YES_MODEL));
     // PM addendum: NO raw reasoningSupport field, NO "Display in chat" wording
     ok('no-args: does NOT expose raw reasoningSupport field',
         typeof reply === 'string' && !/reasoningSupport=/.test(reply));
@@ -149,7 +166,7 @@ function ok(label, cond, hint = '') {
     ok('/think on: customConfigSignature preserved (null)',
         stateAfterOn.customConfigSignature === null);
     ok('/think on: provider preserved', stateAfterOn.provider === 'claude');
-    ok('/think on: model preserved', stateAfterOn.model === 'claude-opus-4-7');
+    ok('/think on: model preserved', stateAfterOn.model === YES_MODEL);
 
     // ── /think show → reasoningDisplayInChat=true, reasoningEnabled stays true ──
     await messageHandler.handleCommand('123', '/think', 'show', null);
@@ -233,7 +250,7 @@ function ok(label, cond, hint = '') {
     _runtimeState.write({
         provider: 'claude',
         authType: 'api_key',
-        model: 'claude-opus-4-7',
+        model: YES_MODEL,
         reasoningEnabled: false,
         reasoningDisplayInChat: false,
         customEchoReasoning: false,
