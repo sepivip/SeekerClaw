@@ -255,6 +255,15 @@ const RESEND_INVITE = /\b(try again|retry|resend|send it again)\b/i;
             assert.match(s.capAccountingNote, /Do not repeat the swap/);
         }
     });
+    await check('a successful swap whose own commit AND an earlier attempt are unconfirmed → the note names both', async () => {
+        const s = acct.summarizeAttempts([A(1, 'unconfirmed'), A(2, 'unconfirmed')], true);
+        assert.match(s.capAccountingNote, /^The swap went through, but the burner did not confirm/);
+        assert.match(s.capAccountingNote, /An earlier attempt also failed on-chain/);
+        const two = acct.summarizeAttempts([A(1, 'unconfirmed'), A(2, 'unconfirmed'), A(3, 'unconfirmed')], true);
+        assert.match(two.capAccountingNote, /2 earlier attempts also failed on-chain/);
+        const none = acct.summarizeAttempts([A(1, 'counted'), A(2, 'unconfirmed')], true);
+        assert.doesNotMatch(none.capAccountingNote, /earlier attempt/i, 'only an unconfirmed earlier attempt is mentioned');
+    });
     await check('a successful swap with an earlier unconfirmed failed attempt → went through, the earlier attempt is in doubt', async () => {
         const s = acct.summarizeAttempts([A(1, 'unconfirmed'), A(2, 'counted')], true);
         assert.match(s.capAccountingNote, /^The swap went through\. An earlier attempt failed on-chain/);

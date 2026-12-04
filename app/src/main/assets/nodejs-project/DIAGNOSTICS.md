@@ -1315,7 +1315,7 @@ All errors below:
 **Diagnosis:** V1 caps response body at 1 MB and total request time at 30 s. Either the endpoint streams more than 1 MB or it's slow.
 **Fix:**
 1. For large responses: the endpoint isn't a fit for agent_pay V1. Suggest the user fetch directly via web browser, or escalate to a follow-up ticket if the use case is common.
-2. For timeouts: retry once. If persistent, the endpoint is degraded — wait, OR check connectivity (`grep -i ENOTFOUND node_debug.log`).
+2. For timeouts: first look for `capAccounting` in the result. If it is there, the payment was already SIGNED and may have gone through (BAT-1735: its amount counts against today's burner cap): check the burner's recent USDC transfers before any retry, and do not retry if it landed. With no `capAccounting` the timeout came before any payment: retry once. If it persists, the endpoint is degraded — wait, OR check connectivity (`grep -i ENOTFOUND node_debug.log`).
 
 ### `agent_pay: burner not configured`
 **Symptoms:** Tool result `error: "burner_not_configured"`. NO HTTP request to the URL was made.
@@ -1475,6 +1475,7 @@ The confirmation gate (`confirmation/policy.js getConfirmationPolicy`, called in
 | **Main-routed** (MWA) action | **Confirm** (the wallet app's own approval). With a burner configured the card adds "Wallet: **Main wallet**" (BAT-1735); a swap whose input is not USDC/SOL stays unlabeled because it may be a burner conversion. |
 | `wallet_set_caps` lowering or keeping caps, `agent_pay` POST, `android_camera_capture` / `android_location` | **Confirm** (always) |
 | `wallet_set_caps` raising a cap | **Blocked** with `cap_raise_settings_only`: caps are raised only in the SeekerClaw app, Settings → Burner Wallet |
+| A SOL / USDC amount that can't be read exactly (more decimals than the token has, not a number) on `solana_send` / `solana_send_token` / `solana_swap` / `jupiter_trigger_create` / `jupiter_dca_create` | **Refused** with `invalid_amount` before any prompt, with or without a burner (BAT-1735) → ask for a plain decimal (at most 9 decimal places for SOL, 6 for USDC). Not an over-cap: no cap or main-wallet hint. An explicit main selection still gets its confirmation, and the handler then refuses the amount itself |
 | `android_sms` / `android_call` | **No prompt**: they only put a draft in the phone's notifications, and the user presses Send or Dial themselves (see "Message & call drafts") |
 | `agent_pay` GET (with max_usdc), `wallet_status` | **Silent** (read / GET-side, not cap-related) |
 

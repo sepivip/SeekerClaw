@@ -99,6 +99,14 @@ function summarizeAttempts(attempts, ok, { definiteFailure = false } = {}) {
         // The swap WENT THROUGH; only recording it against the cap is unconfirmed (its commit).
         note = 'The swap went through, but the burner did not confirm it recorded the amount against ' +
             'today\'s cap; the amount may still be held against the cap until it clears. Do not repeat the swap.';
+        const earlierUnconfirmed = attempts.slice(0, -1).filter(a => a.accounting === UNCONFIRMED).length;
+        if (earlierUnconfirmed > 0) {
+            note += earlierUnconfirmed === 1
+                ? ' An earlier attempt also failed on-chain (nothing moved but network fees), and how it was ' +
+                  'recorded against the cap is unconfirmed too.'
+                : ` ${earlierUnconfirmed} earlier attempts also failed on-chain (nothing moved but network fees), ` +
+                  'and how they were recorded against the cap is unconfirmed too.';
+        }
     } else if (summary === UNCONFIRMED && ok === true) {
         // The swap went through; an EARLIER attempt (a retried on-chain failure) is the one in doubt.
         note = 'The swap went through. An earlier attempt failed on-chain (nothing moved but network fees); ' +
