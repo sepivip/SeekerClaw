@@ -1224,7 +1224,7 @@ BAT-1735: when the failed call is the `/burner/status` read that routes a burner
 | `bridge_unreachable` | The `/burner/status` read failed or timed out → try again; if it persists see "burner: bridge unreachable" above. |
 | `ledger_busy` | Reserve, sign, commit or release could not take the spending-record lock in time → try again in a moment. |
 | `storage_failure` | The spending record could not be saved → try again; if it repeats, check the phone's free storage. |
-| `wallet_reset` | The burner was wiped or replaced while the transaction was being signed → the signed bytes were discarded and nothing was sent. The burner HAD signed it, so its amount still counts against today's cap (`capAccounting: "counted"`; after a Wipe the record is gone, so `unconfirmed`). |
+| `wallet_reset` | The burner was wiped or replaced while the transaction was being signed → the signed bytes were discarded and nothing was sent. The burner HAD signed it, so its amount still counts against today's cap while the spending record exists (`capAccounting: "counted"`). A completed Wipe deletes the record, hold included, so after one the amount may not count (`unconfirmed`). |
 | `reservation_already_signed` | A reservation can be signed only once → start the action over (a fresh call). |
 
 **What Settings → Burner Wallet shows** (recovery is Settings-only; nothing retries it in the background):
@@ -1558,8 +1558,8 @@ These mean a SeekerClaw tool failed to construct the expected per-tool contract.
 
 For users who want to halt autonomous signing immediately:
 
-1. **Cap-to-zero pause** — Settings → Burner Wallet → Caps → set per-tx caps to 0. Existing autonomous flows immediately fail `burner_over_cap`. Reversible.
-2. **Stop service** — notification tile → Stop. Node.js process dies; no signing possible. Restart to resume.
+1. **Cap-to-zero pause** — Settings → Burner Wallet → Caps → set per-tx caps to 0. Every autonomous SPEND is then refused (`burner_over_cap`). Reversible. BAT-1735: cancelling an order the burner already made still signs (a cancel moves no principal); to stop that too, use option 2.
+2. **Stop service** — notification tile → Stop. Node.js process dies; no signing possible, cancels included. Restart to resume.
 3. **Wipe burner** — Settings → Burner Wallet → Wipe Burner. Destroys sealed key. Funds remain on-chain but unreachable until a new key is generated and the user transfers them.
 
 The agent SHOULD walk users through option 1 first when they ask "how do I stop the agent from signing" — it's the least destructive and fully reversible.

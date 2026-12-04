@@ -565,7 +565,7 @@ const tools = [
             '`ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable` or ' +
             '`bridge_unreachable`; `ledger_busy`, `storage_failure` or `wallet_reset` can come back later, at reserve or sign ' +
             '(after the first, unpaid request to the URL; nothing was paid, though a `wallet_reset` after signing still counts the amount ' +
-            'against today\'s cap: see `capAccounting`). Relay the `reason` (the repair step in Settings → Burner Wallet, ' +
+            'against today\'s cap while the spending record exists: see `capAccounting`). Relay the `reason` (the repair step in Settings → Burner Wallet, ' +
             'or try again). agent_pay is burner-only: there is no main-wallet alternative.',
         input_schema: {
             type: 'object',

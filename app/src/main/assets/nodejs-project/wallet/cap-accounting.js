@@ -94,10 +94,19 @@ function summarizeAttempts(attempts, ok, { definiteFailure = false } = {}) {
     const out = { capAccounting: summary, capAccountingAttempts: attempts.map(a => ({ ...a })) };
     const countedFailures = attempts.filter((a, i) => a.accounting === COUNTED && !(ok === true && i === attempts.length - 1));
     let note = null;
-    if (summary === UNCONFIRMED) {
-        // Every swap attempt the loop retried failed on-chain (slippage), so only the cap record of
-        // some attempt is in doubt when the swap finally succeeded or failed definitely.
-        note = capAccountingNote(UNCONFIRMED, ok, { definiteFailure: definiteFailure || ok === true });
+    const last = attempts[attempts.length - 1];
+    if (summary === UNCONFIRMED && ok === true && last.accounting === UNCONFIRMED) {
+        // The swap WENT THROUGH; only recording it against the cap is unconfirmed (its commit).
+        note = 'The swap went through, but the burner did not confirm it recorded the amount against ' +
+            'today\'s cap; the amount may still be held against the cap until it clears. Do not repeat the swap.';
+    } else if (summary === UNCONFIRMED && ok === true) {
+        // The swap went through; an EARLIER attempt (a retried on-chain failure) is the one in doubt.
+        note = 'The swap went through. An earlier attempt failed on-chain (nothing moved but network fees); ' +
+            'only how it was recorded against today\'s burner cap is unconfirmed, and its amount may still be ' +
+            'held against the cap until it clears.';
+    } else if (summary === UNCONFIRMED) {
+        // Retried attempts fail on-chain (slippage); a final failure may not (a timeout).
+        note = capAccountingNote(UNCONFIRMED, ok, { definiteFailure });
     } else if (countedFailures.length > 0) {
         // A failed attempt that was signed counts: say so, so the cap drop isn't a surprise.
         note = countedFailures.length === 1
