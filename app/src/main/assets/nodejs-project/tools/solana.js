@@ -15,7 +15,7 @@ const { classifyBurnerStatus, ledgerMessage, isGenuineOverCap } = require('../wa
 // failed status read — returns its own code and repair step. It is never re-routed to the main
 // wallet and the message never mentions the main wallet. A SOL / USDC amount that can't be read
 // exactly (`inputError`, Codex decision 2 on PR #477) stops here too: it is not "uncapped".
-function _ledgerStop(routingHint) {
+function _routeStop(routingHint) {
     if (!routingHint || (routingHint.ledgerBlocked !== true && routingHint.inputError !== true)) return null;
     return {
         error: routingHint.reason,
@@ -79,9 +79,8 @@ const {
 // tools record ownership via recordJupiterOwnership after a successful
 // broadcast. The tool handler stays focused on tx construction +
 // post-broadcast bookkeeping; the routing dance lives in wallet/dispatch.
-const { summarizeAttempts } = require('../wallet/cap-accounting');
+const { summarizeAttempts, capAccountingFields } = require('../wallet/cap-accounting');
 const {
-    capAccountingFields,
     routeAndSign,
     signCancelViaBurner,
     signZeroCapTxViaBurner,
@@ -95,9 +94,9 @@ const {
 // rollout (live smoke → default flip → V1 deletion) lands in subsequent PRs.
 const triggerV2 = require('../jupiter/trigger-v2');
 
-// BAT-255: Safe number-to-decimal-string conversion (imported from index.js shared state)
-let numberToDecimalString;
-function _setNumberToDecimalString(fn) { numberToDecimalString = fn; }
+// BAT-255 / BAT-1735: the shared amount conversion (pure module), the same one the cap preflight
+// reads, so routing and execution see the same amount.
+const { amountToDecimalString } = require('../caps/amount');
 
 // Q5 (BAT-1013-followup): minimal fee-payer extractor for unsigned txs. Used
 // by solana_swap to detect sponsored-fee Ultra txs where account[0] is the
@@ -663,9 +662,12 @@ async function _jupiterTriggerCreateV2(input, _chatId) {
         // BAT-1735: a ledger stop (spending record not ok, or a failed status
         // read) is NOT an over-cap: it refuses _allowMainFallback and its
         // message carries the repair step, never a main-wallet hint.
-        const v2LedgerStop = _ledgerStop(routingHint);
+        const v2LedgerStop = _routeStop(routingHint);
         if (v2LedgerStop) {
-            log(`[Jupiter Trigger V2] burner spending stopped (${routingHint.reason}) — refusing before side effects`, 'WARN');
+            // An input error (invalid_amount) is the user's amount, not a stopped spending record.
+            if (routingHint.inputError !== true) {
+                log(`[Jupiter Trigger V2] burner spending stopped (${routingHint.reason}) — refusing before side effects`, 'WARN');
+            }
             return { ...v2LedgerStop, capName: routingHint.capName };
         }
         if (routingHint.routingDecision === 'burner' && routingHint.underCap === false) {
@@ -707,7 +709,7 @@ async function _jupiterTriggerCreateV2(input, _chatId) {
         // 5. Parse inputAmount → raw atomic units (BigInt-safe).
         let inputAmountAtomic;
         try {
-            inputAmountAtomic = parseInputAmountToLamports(numberToDecimalString(input.inputAmount), inputToken.decimals);
+            inputAmountAtomic = parseInputAmountToLamports(amountToDecimalString(input.inputAmount), inputToken.decimals);
         } catch (e) {
             return { error: 'Invalid input amount', details: e.message };
         }
@@ -1468,7 +1470,7 @@ const handlers = {
         } else if (sourcePref === 'burner') {
             // Explicit burner — still subject to cap math (over-cap → reject).
             routingHint = await routeFor('solana_send', input);
-            const sendLedgerStop = _ledgerStop(routingHint);
+            const sendLedgerStop = _routeStop(routingHint);
             if (sendLedgerStop) return sendLedgerStop; // BAT-1735
             if (routingHint.routingDecision !== 'burner') {
                 return {
@@ -1480,7 +1482,7 @@ const handlers = {
             // 'auto' (default): existing behavior — cap-based routing.
             routingHint = await routeFor('solana_send', input);
             // BAT-1735: a ledger stop never falls through to main.
-            const autoLedgerStop = _ledgerStop(routingHint);
+            const autoLedgerStop = _routeStop(routingHint);
             if (autoLedgerStop) return autoLedgerStop;
         }
 
@@ -1513,7 +1515,7 @@ const handlers = {
 
         // Step 3: Build unsigned transaction.
         // BAT-255: BigInt-safe parsing avoids floating-point precision loss.
-        const lamports = parseInputAmountToLamports(numberToDecimalString(amount), 9); // SOL has 9 decimals
+        const lamports = parseInputAmountToLamports(amountToDecimalString(amount), 9); // SOL has 9 decimals
         let unsignedTx;
         try {
             unsignedTx = buildSolTransferTx(sourceAddress, to, lamports, recentBlockhash);
@@ -1666,7 +1668,7 @@ const handlers = {
             if (!isUsdc) return { error: 'unsupported_cap_asset', reason: 'source="burner" only supports USDC autonomously. For other tokens omit source (routes to main) or use source="main".' };
             routingHint = await routeFor('solana_send_token', input);
             // BAT-1735: pass the ledger stop through (its own code + repair step).
-            const tokLedgerStop = _ledgerStop(routingHint);
+            const tokLedgerStop = _routeStop(routingHint);
             if (tokLedgerStop) return tokLedgerStop;
             if (routingHint.routingDecision !== 'burner') {
                 return { error: 'burner_not_configured', reason: 'source="burner" requested but no burner is configured. Set one up in Settings > Burner Wallet, or use source="main".' };
@@ -1680,13 +1682,13 @@ const handlers = {
                 // burner spending record is usable; a stopped record stops it here too
                 // (only an explicit source="main" proceeds, which never reaches this branch).
                 const uncappedHint = await routeFor('solana_send_token', input);
-                const uncappedLedgerStop = _ledgerStop(uncappedHint);
+                const uncappedLedgerStop = _routeStop(uncappedHint);
                 if (uncappedLedgerStop) return uncappedLedgerStop;
                 routingHint = { routingDecision: 'main', underCap: true };
             } else {
                 routingHint = await routeFor('solana_send_token', input);
                 // BAT-1735: a ledger stop is not an over-cap — no main hint.
-                const autoTokLedgerStop = _ledgerStop(routingHint);
+                const autoTokLedgerStop = _routeStop(routingHint);
                 if (autoTokLedgerStop) return autoTokLedgerStop;
                 if (routingHint.routingDecision === 'burner' && !routingHint.underCap) {
                     return { error: 'over_burner_cap', reason: 'Amount exceeds the burner USDC cap. Use source="main" to send this amount from your main wallet (MWA).' };
@@ -1883,7 +1885,7 @@ const handlers = {
             if (inputToken.decimals === null) return { error: `Cannot determine decimals for input token ${input.inputToken}. Use a known symbol or verified mint.` };
 
             // Convert human amount to raw (smallest unit) — BigInt-safe path avoids floating-point rounding
-            const amountRaw = parseInputAmountToLamports(numberToDecimalString(input.amount), inputToken.decimals);
+            const amountRaw = parseInputAmountToLamports(amountToDecimalString(input.amount), inputToken.decimals);
             const slippageBps = input.slippageBps || 100;
 
             const quote = await jupiterQuote(inputToken.address, outputToken.address, amountRaw, slippageBps);
@@ -1935,7 +1937,7 @@ const handlers = {
         const routingHint = await routeFor('solana_swap', input);
         // BAT-1735: a ledger stop ends the swap here — no Jupiter order is
         // fetched and nothing is re-routed to the main wallet.
-        const swapLedgerStop = _ledgerStop(routingHint);
+        const swapLedgerStop = _routeStop(routingHint);
         if (swapLedgerStop) return swapLedgerStop;
 
         let userPublicKey;
@@ -2104,7 +2106,7 @@ const handlers = {
             // Jupiter Ultra flow: gasless, RPC-less swaps
             // BAT-255: use BigInt-safe parsing (same as trigger/DCA) to avoid
             // floating-point precision loss (e.g., 0.1 + 0.2 !== 0.3 in JS)
-            const amountRaw = parseInputAmountToLamports(numberToDecimalString(input.amount), inputToken.decimals);
+            const amountRaw = parseInputAmountToLamports(amountToDecimalString(input.amount), inputToken.decimals);
 
             // Step 1: Get Ultra order (quote + unsigned tx in one call)
             // Ultra signed payloads have ~2 min TTL — track timing for re-quote
@@ -2524,7 +2526,7 @@ const handlers = {
                 // BAT-1735 Part 2: every burner attempt that reserved reports what it did to the cap,
                 // including a slippage failure that is retried (a signed attempt counts).
                 if (capAttempts && result.wallet === 'burner' && result.capAccounting) {
-                    capAttempts.push({ attempt: _swapAttempt, accounting: result.capAccounting, atomic: result.capAtomic ?? null });
+                    capAttempts.push({ attempt: _swapAttempt, accounting: result.capAccounting, atomic: result.capAtomic ?? null, capName: result.capName ?? null });
                 }
                 if (!result.ok) {
                     const _slip = result.wallet === 'burner' && _isSlippageRetryable(result.reason);
@@ -2650,7 +2652,7 @@ const handlers = {
             const routingHint = await _routeForTrigger('jupiter_trigger_create', input);
             // BAT-1735: a ledger stop ends the order before any Jupiter call;
             // the V1 path's later force-main fallbacks can't be reached from it.
-            const v1LedgerStop = _ledgerStop(routingHint);
+            const v1LedgerStop = _routeStop(routingHint);
             if (v1LedgerStop) return v1LedgerStop;
 
             // 2. Get wallet address — burner pubkey if routing=burner, MWA pubkey otherwise.
@@ -2673,7 +2675,7 @@ const handlers = {
             // 3. Validate and convert input amount (makingAmount in raw units)
             let makingAmount;
             try {
-                makingAmount = parseInputAmountToLamports(numberToDecimalString(input.inputAmount), inputToken.decimals);
+                makingAmount = parseInputAmountToLamports(amountToDecimalString(input.inputAmount), inputToken.decimals);
             } catch (e) {
                 return { error: 'Invalid input amount', details: e.message };
             }
@@ -2687,7 +2689,7 @@ const handlers = {
             // Use parseInputAmountToLamports + BigInt to avoid all floating-point precision issues
             let takingAmount;
             try {
-                const makingLamports = parseInputAmountToLamports(numberToDecimalString(input.inputAmount), inputToken.decimals);
+                const makingLamports = parseInputAmountToLamports(amountToDecimalString(input.inputAmount), inputToken.decimals);
                 const makingBig = BigInt(makingLamports);
                 // Convert triggerPrice to a 12-decimal-place integer via string parsing (no FP math)
                 let priceStr;
@@ -3212,7 +3214,7 @@ const handlers = {
             // BAT-1735: DCA is always signed by the main wallet, but it is
             // cap-checked by design — an unevaluable cap (ledger stop) fails
             // closed here too, not only at the confirmation gate.
-            const dcaLedgerStop = _ledgerStop(dcaRoutingHint);
+            const dcaLedgerStop = _routeStop(dcaRoutingHint);
             if (dcaLedgerStop) return dcaLedgerStop;
 
             // 2. Get wallet address — burner pubkey if routing=burner, MWA pubkey otherwise.
@@ -3258,7 +3260,7 @@ const handlers = {
             // Use BigInt math to avoid floating-point precision issues
             let totalInAmount;
             try {
-                const perCycleLamports = parseInputAmountToLamports(numberToDecimalString(input.amountPerCycle), inputToken.decimals);
+                const perCycleLamports = parseInputAmountToLamports(amountToDecimalString(input.amountPerCycle), inputToken.decimals);
                 const perCycleBig = BigInt(perCycleLamports);
                 totalInAmount = (perCycleBig * BigInt(numberOfOrders)).toString();
             } catch (e) {
@@ -4077,7 +4079,8 @@ handlers.solana_swap = async function solana_swap(input, chatId) {
     if (capAttempts.length === 0 || !res || typeof res !== 'object') return res;
     // The per-attempt summary replaces the single-dispatch fields forwardDispatchError added.
     const { capAccounting: _a, capAccountingNote: _n, ...rest } = res;
-    return { ...rest, ...summarizeAttempts(capAttempts, res.success === true) };
+    // A retryable failure here is a definite on-chain one (slippage): only a cap record is in doubt.
+    return { ...rest, ...summarizeAttempts(capAttempts, res.success === true, { definiteFailure: res.retryable === true }) };
 };
 
-module.exports = { tools, handlers, _setNumberToDecimalString, _inferTriggerMint, _extractFeePayerBase58 };
+module.exports = { tools, handlers, _inferTriggerMint, _extractFeePayerBase58 };

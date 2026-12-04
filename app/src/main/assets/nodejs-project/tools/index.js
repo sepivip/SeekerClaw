@@ -72,9 +72,8 @@ function setMcpExecuteTool(fn) {
 const pendingConfirmations = new Map(); // chatId -> { resolve, timer }
 const lastToolUseTime = new Map();      // toolName -> timestamp
 
-// BAT-255: Safe number-to-decimal-string conversion (String(1e-7) is "1e-7"). BAT-1735: shared
-// with the cap preflight (caps/amount.js) so routing and execution read the same amount.
-const { numberToDecimalString } = require('../caps/amount');
+// BAT-255 / BAT-1735: amount conversion lives in caps/amount.js, shared by the cap preflight and
+// tools/solana.js (which requires it directly), so routing and execution read the same amount.
 
 // BAT-582 R1: BigInt → decimal string for confirmation-message display.
 // Inverse of caps/preflight's _decimalToAtomic; formats `atomicBig` (BigInt)
@@ -176,7 +175,6 @@ function _formatDcaTotalDeposit(amountPerCycle, totalCycles, inputToken) {
 
 // ── Wire cross-module dependencies ───────────────────────────────────────────
 
-solanaMod._setNumberToDecimalString(numberToDecimalString);
 memoryMod._setFormatBytes(fileMod.formatBytes);
 // DeerFlow P2: tool_search needs access to ALL tools (static + MCP).
 // Default to static TOOLS; main.js upgrades this after MCP is initialized.

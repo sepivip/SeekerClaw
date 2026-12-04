@@ -26,7 +26,9 @@
 //     during a recovery hold and with caps at 0), signs, and releases it.
 //   - BAT-1735 Part 2: Kotlin decides whether a spend counts against the cap
 //     from its own ledger (a SIGNED hold always counts, even on release). Every
-//     exit after the reservation carries `capAccounting` (wallet/cap-accounting).
+//     routeAndSign exit after the reservation carries `capAccounting`
+//     (wallet/cap-accounting). The zero-amount cancel / sign-in helpers report
+//     nothing: their reservations never count.
 //   - Single canonical writer for cap state: only Android writes; Node calls
 //     bridge endpoints. No Node module touches CrossProcessStore directly.
 //
@@ -56,9 +58,10 @@ const { androidBridgeCall } = require('../bridge');
 const { CAP_RAISE_HINT } = require('./cap-hint');
 const { isBridgeLedgerError, isStatusBlockReason, ledgerMessage } = require('./ledger-state');
 const { accountingFromBridge, capAccountingFields, UNCONFIRMED, COUNTED } = require('./cap-accounting');
+const { INVALID_AMOUNT_MESSAGE } = require('../caps/amount');
 const { log } = require('../config');
 
-// BAT-1735: the zero-amount reservation name a cancel uses (CapEnforcer.Names.CANCEL_PREFIX).
+// BAT-1735: the zero-amount reservation name a cancel uses (CapEnforcer.Names.CANCEL_SOL).
 const CANCEL_CAP_NAME = 'burner.cancel.sol';
 
 // BAT-1735: a bridge mutation refused for a ledger reason (ledger_busy, storage_failure,
@@ -117,6 +120,11 @@ function _bridgeError(res, fallbackError, fallbackReason) {
  *     broadcastResult?: any,
  *     error?: string,
  *     reason?: string,
+ *     policyClass?: string,
+ *     capAccounting?: 'counted' | 'not_counted' | 'unconfirmed', // BAT-1735: every burner exit after the reservation
+ *     capAtomic?: string | null,   // the reserved amount, in capName's unit
+ *     capName?: string | null,
+ *     capStage?: 'sign',           // the failure came back from the sign step: nothing was sent
  * }>}
  *
  * NOTE: this helper assumes the confirmation gate in ai.js has already
@@ -145,10 +153,12 @@ async function routeAndSign({ toolName, toolArgs, unsignedTxBase64, broadcastVia
             underCap: forceRouting.underCap !== undefined ? forceRouting.underCap : true,
             principalAtomic: forceRouting.principalAtomic !== undefined ? forceRouting.principalAtomic : null,
             capName: forceRouting.capName !== undefined ? forceRouting.capName : null,
-            // BAT-1735: keep the ledger stop the caller observed.
+            // BAT-1735: keep the ledger stop (or input error) the caller observed.
             reason: forceRouting.reason,
             ledgerBlocked: forceRouting.ledgerBlocked === true,
             spendBlockedUntilMs: forceRouting.spendBlockedUntilMs,
+            inputError: forceRouting.inputError === true,
+            message: forceRouting.message,
         };
     } else {
         try {
@@ -176,7 +186,7 @@ async function routeAndSign({ toolName, toolArgs, unsignedTxBase64, broadcastVia
     if (route.routingDecision === 'burner' && route.underCap === false) {
         // BAT-1735 (Codex decision 2): an amount that can't be read exactly is an input error.
         if (route.inputError === true || route.reason === 'invalid_amount') {
-            return { ok: false, wallet: 'burner', error: 'invalid_amount', reason: route.message || 'invalid amount' };
+            return { ok: false, wallet: 'burner', error: 'invalid_amount', reason: route.message || INVALID_AMOUNT_MESSAGE };
         }
         if (route.ledgerBlocked === true || isStatusBlockReason(route.reason)) {
             return {
@@ -244,8 +254,9 @@ async function routeAndSign({ toolName, toolArgs, unsignedTxBase64, broadcastVia
     if (!reservationId) {
         return { ok: false, wallet: 'burner', error: 'reserve_failed', reason: 'no reservationId returned' };
     }
-    // The amount reserved (atomic units), reported with the accounting (the swap retry loop).
+    // The amount reserved (atomic units of capName), reported with the accounting (the swap retry loop).
     const capAtomic = route.principalAtomic == null ? null : String(route.principalAtomic);
+    const capName = route.capName == null ? null : String(route.capName);
 
     // 4b. Sign-only via burner. The Phase 4 stub of /burner/sign-and-send
     // returns 501; we explicitly use sign-transaction + Node-side broadcast
@@ -278,16 +289,18 @@ async function routeAndSign({ toolName, toolArgs, unsignedTxBase64, broadcastVia
                 policyClass: signed && signed.policyClass,
                 capAccounting,
                 capAtomic,
+                capName,
+                capStage: 'sign',
             };
         }
         signedTxBase64 = signed.signedTxBase64;
         if (!signedTxBase64) {
             const capAccounting = await _release(reservationId, 'no_signed_tx');
-            return { ok: false, wallet: 'burner', error: 'sign_failed', reason: 'no signedTxBase64 in response', capAccounting, capAtomic };
+            return { ok: false, wallet: 'burner', error: 'sign_failed', reason: 'no signedTxBase64 in response', capAccounting, capAtomic, capName, capStage: 'sign' };
         }
     } catch (e) {
         const capAccounting = await _release(reservationId, 'sign_threw');
-        return { ok: false, wallet: 'burner', error: 'sign_failed', reason: e.message, capAccounting, capAtomic };
+        return { ok: false, wallet: 'burner', error: 'sign_failed', reason: e.message, capAccounting, capAtomic, capName, capStage: 'sign' };
     }
 
     // 4c. Broadcast via caller-supplied callback. Caller knows which
@@ -307,11 +320,12 @@ async function routeAndSign({ toolName, toolArgs, unsignedTxBase64, broadcastVia
                 reason: broadcastResult && broadcastResult.reason ? broadcastResult.reason : 'broadcast returned no result',
                 capAccounting,
                 capAtomic,
+                capName,
             };
         }
     } catch (e) {
         const capAccounting = await _release(reservationId, 'broadcast_threw');
-        return { ok: false, wallet: 'burner', error: 'broadcast_failed', reason: e.message, capAccounting, capAtomic };
+        return { ok: false, wallet: 'burner', error: 'broadcast_failed', reason: e.message, capAccounting, capAtomic, capName };
     }
 
     // 4d. Commit on success — anchor the spend in the daily ledger.
@@ -323,26 +337,31 @@ async function routeAndSign({ toolName, toolArgs, unsignedTxBase64, broadcastVia
         (typeof broadcastResult.signature === 'string' && broadcastResult.signature.length > 0)
             ? broadcastResult.signature
             : null;
-    const capAccounting = await _commit(reservationId, commitSignature, flowName);
-    return { ok: true, wallet: 'burner', signature: broadcastResult.signature, broadcastResult, capAccounting, capAtomic };
+    const capAccounting = await commitReservation(reservationId, commitSignature, `[${flowName}] commit after successful broadcast`);
+    return { ok: true, wallet: 'burner', signature: broadcastResult.signature, broadcastResult, capAccounting, capAtomic, capName };
 }
 
-// BAT-1735 Part 2: commit a broadcast spend and report what it did to the cap. No retry: an
-// unconfirmed commit leaves the signed hold pending, where it keeps counting, and the sweep counts
-// it after its TTL. The broadcast already happened, so the result stays a success either way.
-async function _commit(reservationId, signature, flowName) {
+/**
+ * BAT-1735 Part 2: commit a completed spend and report what it did to the cap ('counted' or
+ * 'unconfirmed'; a commit never answers "not counted"). No retry: an unconfirmed commit leaves the
+ * signed hold pending, where it keeps counting, and the sweep counts it after its TTL. The spend
+ * already happened, so the caller's result stays a success either way. `logPrefix` keeps each
+ * caller's WARN text (documented in DIAGNOSTICS): `<prefix> failed: …` / `<prefix> not confirmed: …`.
+ */
+async function commitReservation(reservationId, signature, logPrefix) {
     let res = null;
     try {
         res = await androidBridgeCall('/burner/commit', { reservationId, signature }, 5000);
     } catch (e) {
-        log(`[${flowName}] commit after successful broadcast failed: ${e.message}`, 'WARN');
+        log(`${logPrefix} failed: ${e.message}`, 'WARN');
         return UNCONFIRMED;
     }
     const accounting = accountingFromBridge(res);
     if (accounting !== COUNTED) {
         // ledger_busy / storage_failure / ledger_unreadable, or reservation_not_found for an id
         // whose earlier commit wrote without confirming (Codex decision 3): still held or counted.
-        log(`[${flowName}] commit after successful broadcast not confirmed: ${(res && res.error) || 'no counted flag'}; accounting unconfirmed`, 'WARN');
+        log(`${logPrefix} not confirmed: ${(res && res.error) || 'no counted flag'}; accounting unconfirmed`, 'WARN');
+        return UNCONFIRMED;
     }
     return accounting;
 }
@@ -377,17 +396,9 @@ async function signCancelViaBurner({ unsignedTxBase64, broadcast, flowName = 'ca
     // wallet is active (the only check a cancel needs) without touching cap
     // state. BAT-1735: allowed during a recovery hold and with every cap at 0, so
     // an open order can still be cancelled after a spending-record reset.
-    const reserveRes = await androidBridgeCall('/burner/reserve', {
-        name: CANCEL_CAP_NAME,
-        atomicAmount: '0',
-        ttlMs: 60000,
-    }, 5000);
-    if (!reserveRes || reserveRes.error || !reserveRes.reservationId) {
-        return {
-            ok: false,
-            wallet: 'burner',
-            ..._bridgeError(reserveRes, 'reserve_failed', 'cancel reservation failed'),
-        };
+    const reserveRes = await _cancelReserve();
+    if (!reserveRes.ok) {
+        return { ok: false, wallet: 'burner', error: reserveRes.error, reason: reserveRes.reason };
     }
     const reservationId = reserveRes.reservationId;
 
@@ -452,30 +463,39 @@ async function signCancelViaBurner({ unsignedTxBase64, broadcast, flowName = 'ca
     // Release the cancel reservation — cancels don't consume principal,
     // so we deliberately release (not commit). The zero-amount reservation
     // never affected cap state; release just clears the pending entry.
-    await _release(reservationId, 'cancel_complete');
+    await releaseReservation(reservationId, 'cancel_complete', `[${flowName}] release after successful cancel`);
 
     return { ok: true, wallet: 'burner', signature: broadcastResult.signature, broadcastResult };
 }
 
-// BAT-1735 Part 2: end a reservation that did not complete and report what it did to the cap.
-// Kotlin decides from its own ledger, never from `reason`: a SIGNED hold is counted, an unsigned
-// (or zero-amount) one dropped. Returns 'counted' | 'not_counted' | 'unconfirmed'. An unconfirmed
-// release (refused, or the call failed) leaves the hold pending, where it keeps counting; the TTL
-// sweep then counts a signed hold and drops an unsigned one. No retry.
-async function _release(reservationId, reason) {
+/**
+ * BAT-1735 Part 2: end a reservation and report what it did to the cap. Kotlin decides from its
+ * own ledger, never from `reason`: a SIGNED hold is counted, an unsigned (or zero-amount) one
+ * dropped. Returns 'counted' | 'not_counted' | 'unconfirmed'. An unconfirmed release (refused, or
+ * the call failed) leaves the hold pending, where it keeps counting; the TTL sweep then counts a
+ * signed hold and drops an unsigned one. No retry. `logPrefix` keeps each caller's WARN text
+ * (documented in DIAGNOSTICS): `<prefix> failed: …` / `<prefix> not confirmed: …`.
+ */
+async function releaseReservation(reservationId, reason, logPrefix = null) {
     if (!reservationId) return UNCONFIRMED;
+    const prefix = logPrefix || `[wallet/dispatch] release(${reservationId})`;
     let res = null;
     try {
         res = await androidBridgeCall('/burner/release', { reservationId, reason: String(reason || 'released') }, 5000);
     } catch (e) {
-        log(`[wallet/dispatch] release(${reservationId}) failed: ${e.message}`, 'WARN');
+        log(`${prefix} failed: ${e.message}`, 'WARN');
         return UNCONFIRMED;
     }
     const accounting = accountingFromBridge(res);
     if (accounting === UNCONFIRMED) {
-        log(`[wallet/dispatch] release(${reservationId}) not confirmed: ${(res && res.error) || 'no counted flag'}; accounting unconfirmed`, 'WARN');
+        log(`${prefix} not confirmed: ${(res && res.error) || 'no counted flag'}; accounting unconfirmed`, 'WARN');
     }
     return accounting;
+}
+
+// A failed spend's release (wallet/dispatch's own log prefix).
+function _release(reservationId, reason) {
+    return releaseReservation(reservationId, reason);
 }
 
 /**
@@ -520,8 +540,10 @@ async function recordJupiterOwnership(orderId, creatorWalletRole, flowName = 'ju
  *     challenges where the "broadcast" is just POSTing to /auth/verify).
  *   - No ownership tracking (no order ID exists yet for auth or for
  *     create-deposit).
- *   - 0-amount reservation: confirms burner is configured but never
- *     touches cap state; always released, never committed.
+ *   - 0-amount reservation: never touches cap state; always released,
+ *     never committed. It needs a configured per-tx cap, except with
+ *     `purpose: 'cancel'` (the cancel reservation needs only an active
+ *     burner wallet, BAT-1735).
  *
  * Returns { ok: true, signedTxBase64 } or { ok: false, error, reason }.
  *
@@ -621,7 +643,7 @@ async function signZeroCapTxViaBurner({ unsignedTxBase64, flowName = 'zero-cap-s
     }
 
     // Always release — zero-cap reservation never accumulates spend.
-    await _release(reservationId, `${flowName}_complete`);
+    await releaseReservation(reservationId, `${flowName}_complete`, `[${flowName}] release after zero-cap sign`);
 
     return { ok: true, signedTxBase64 };
 }
@@ -653,6 +675,7 @@ module.exports = {
     signZeroCapTxViaBurner,
     recordJupiterOwnership,
     forwardDispatchError,
-    capAccountingFields,
+    releaseReservation,
+    commitReservation,
     CANCEL_CAP_NAME,
 };

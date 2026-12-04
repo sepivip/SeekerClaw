@@ -69,14 +69,18 @@ class CapEnforcer internal constructor(
     }
 
     /**
-     * BAT-1735 (Codex decision, PR #477): reservation names with this prefix are zero-amount
-     * CANCEL reservations (`burner.cancel.sol`). Node uses them only to cancel a burner-owned
-     * order (ownership checked first) and for the zero-value auth that cancel needs. They are
-     * allowed during a recovery hold and with every cap at 0, so the user can still cancel an open
-     * order after resetting the spending record. They never carry an amount.
+     * BAT-1735 (Codex decision, PR #477): the zero-amount CANCEL reservation names. Node uses them
+     * only to cancel a burner-owned order (ownership checked first) and for the zero-value auth that
+     * cancel needs. They are allowed during a recovery hold and with every cap at 0, so the user can
+     * still cancel an open order after resetting the spending record. They never carry an amount,
+     * and they can't sign a partially-signed (cosigned) transaction. Only these two exact names
+     * qualify; anything else is an ordinary cap name.
      */
     object Names {
-        const val CANCEL_PREFIX = "burner.cancel."
+        const val CANCEL_SOL = "burner.cancel.sol"
+        const val CANCEL_USDC = "burner.cancel.usdc"
+
+        fun isCancel(name: String?): Boolean = name == CANCEL_SOL || name == CANCEL_USDC
     }
 
     /** `/burner/status` `ledger` values (BAT-1735 §2). Only [OK] and [RETIRED] allow routing. */
@@ -107,8 +111,8 @@ class CapEnforcer internal constructor(
     }
 
     sealed class MarkResult {
-        /** Durably marked signed under [generation]; the caller may sign. */
-        data class Marked(val generation: String) : MarkResult()
+        /** Durably marked signed under [generation]; the caller may sign. [name] is its cap name. */
+        data class Marked(val generation: String, val name: String = "") : MarkResult()
         object NotFound : MarkResult()
         object NotPending : MarkResult()
         object Expired : MarkResult()
@@ -186,18 +190,20 @@ class CapEnforcer internal constructor(
     // ------------------------------------------------------------------ disposed-id ring
 
     /**
-     * In-memory ring of reservation ids this process disposed of (counted or dropped) with a
-     * CONFIRMED write, never for an id it did not find. Lets a replay answer truthfully instead
-     * of "not found". Bounded FIFO, [DISPOSED_RING_MAX]. Not persisted: after a restart an old id
-     * is unknown, and its accounting is reported as unconfirmed (BAT-1735 §E).
-     *
+     * How a reservation left the ledger.
      * [COUNTED]: its amount went into spent (commit, a signed release, or the sweep).
      * [RELEASED]: dropped by a release (never signed, or zero amount).
      * [SWEPT]: dropped by the sweep (never signed, or zero amount).
      */
     private enum class Disposal { COUNTED, RELEASED, SWEPT }
 
-    // A late commit of a dropped id must not read as the idempotent commit success.
+    /**
+     * In-memory ring of reservation ids this process disposed of (counted or dropped) with a
+     * CONFIRMED write, never for an id it did not find. Lets a replay answer truthfully instead
+     * of "not found" (a late commit of a dropped id must not read as the idempotent success).
+     * Bounded FIFO, [DISPOSED_RING_MAX]. Not persisted: after a restart an old id is unknown, and
+     * its accounting is reported as unconfirmed (BAT-1735 §E).
+     */
     private val disposedIds: java.util.LinkedHashMap<String, Disposal> = java.util.LinkedHashMap()
 
     private fun rememberDisposed(reservationId: String, how: Disposal) {
@@ -254,9 +260,9 @@ class CapEnforcer internal constructor(
         atomicAmount: BigInteger,
         ttlMs: Long = 60_000L,
     ): ReserveResult {
-        // Zero-amount reservations are valid for cancel flows (Jupiter trigger/DCA cancel): they
-        // are ownership-gated, not principal-gated, so they skip the cap math but still need a
-        // configured burner. Negative amounts are rejected.
+        // Zero-amount reservations skip the cap math. An ordinary cap name still needs a per-tx cap
+        // above 0; a cancel name ([Names.isCancel]) needs only an active wallet (BAT-1735).
+        // Negative amounts are rejected.
         if (atomicAmount < BigInteger.ZERO) return ReserveResult.Rejected(Reasons.INVALID_AMOUNT)
         val tx = ledger.transaction(clock) { read, now ->
             refusalFor(read)?.let { return@transaction Step(Change.None, ReserveResult.Rejected(it)) }
@@ -277,7 +283,7 @@ class CapEnforcer internal constructor(
         now: Long,
     ): Step<ReserveResult> {
         fun reject(reason: String) = Step<ReserveResult>(Change.None, ReserveResult.Rejected(reason))
-        if (name.startsWith(Names.CANCEL_PREFIX)) {
+        if (Names.isCancel(name)) {
             // A cancel moves no principal: no cap or hold applies. What still applies: an active
             // wallet (checked by the caller) and the burner-policy check on what it signs.
             if (atomicAmount.signum() != 0) return reject(Reasons.INVALID_AMOUNT)
@@ -344,7 +350,7 @@ class CapEnforcer internal constructor(
                         entry.signed != false -> MarkResult.AlreadySigned
                         s.lifecycle != Lifecycle.ACTIVE || entry.generation != s.generation -> MarkResult.WalletReset
                         entry.expiresAtMs <= now -> MarkResult.Expired
-                        else -> MarkResult.Marked(s.generation!!)
+                        else -> MarkResult.Marked(s.generation!!, entry.name)
                     }
                 }
             }
@@ -476,7 +482,9 @@ class CapEnforcer internal constructor(
      *     unmarked), or a zero amount → dropped, not counted;
      *   - signed, or a v2.4.0 hold (`signed == null`) → COUNTED, exactly as a commit. The bytes
      *     may have landed (a timed-out broadcast, a settle error after the send, Ultra `Failed`).
-     * Idempotent: an id with nothing pending answers from the ring ([ReleaseResult.Gone]).
+     * Idempotent: an id with nothing pending answers from the ring ([ReleaseResult.Gone]). For a
+     * dropped id the ring answer is "not counted"; [commit] of the same id is refused instead
+     * (NotFound / Expired): a commit of a hold that never signed is an anomaly, not a replay.
      */
     suspend fun release(reservationId: String, @Suppress("unused") reason: String): ReleaseResult {
         val tx = ledger.transaction(clock, onConfirmed = { r: ReleaseResult ->

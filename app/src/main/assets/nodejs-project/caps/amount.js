@@ -14,7 +14,11 @@
 function numberToDecimalString(n) {
     const s = String(n);
     if (!s.includes('e') && !s.includes('E')) return s;
-    return n.toFixed(20).replace(/\.?0+$/, '');
+    const out = n.toFixed(20).replace(/\.?0+$/, '');
+    // A non-zero value below 20 fractional digits would print as "0": keep its exponent form,
+    // which every decimal parser refuses, so it is never read as a zero amount.
+    if (n !== 0 && /^-?0?$/.test(out)) return s;
+    return out;
 }
 
 /**
@@ -31,4 +35,10 @@ function amountToDecimalString(v) {
     return String(v).trim();
 }
 
-module.exports = { numberToDecimalString, amountToDecimalString };
+// BAT-1735: the one message for a SOL / USDC amount that can't be read exactly (routing,
+// the confirmation gate, and the dispatch backstop all use it).
+const INVALID_AMOUNT_MESSAGE =
+    'That amount can\'t be used: give it as a plain decimal with at most 9 decimal places for SOL ' +
+    'or 6 for USDC (for example 0.0005). Nothing was signed.';
+
+module.exports = { numberToDecimalString, amountToDecimalString, INVALID_AMOUNT_MESSAGE };

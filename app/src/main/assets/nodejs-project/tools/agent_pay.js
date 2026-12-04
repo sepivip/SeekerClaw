@@ -58,7 +58,9 @@ const { getWallet } = require('../wallet');
 const { detectProtocol } = require('../payment');
 const { wouldReserve } = require('../caps/preflight');
 const { classifyBurnerStatus, isBridgeLedgerError, isStatusBlockReason, ledgerMessage } = require('../wallet/ledger-state');
-const { accountingFromBridge, capAccountingFields, UNCONFIRMED, COUNTED } = require('../wallet/cap-accounting');
+const { capAccountingFields } = require('../wallet/cap-accounting');
+// BAT-1735 Part 2: the shared release / commit (wallet/dispatch has no dependency on agent_pay).
+const { releaseReservation, commitReservation } = require('../wallet/dispatch');
 // R-pr373-r2-1: redact secret-shaped values before logging upstream
 // response bodies. The 402 challenge body SHOULD only contain public
 // protocol fields (payTo, asset, amount, facilitator pubkey), but a
@@ -562,7 +564,8 @@ const tools = [
             'BAT-1735: also refuses, before any network request, while the burner\'s spending record is stopped — ' +
             '`ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable` or ' +
             '`bridge_unreachable`; `ledger_busy`, `storage_failure` or `wallet_reset` can come back later, at reserve or sign ' +
-            '(after the first, unpaid request to the URL; nothing was paid). Relay the `reason` (the repair step in Settings → Burner Wallet, ' +
+            '(after the first, unpaid request to the URL; nothing was paid, though a `wallet_reset` after signing still counts the amount ' +
+            'against today\'s cap: see `capAccounting`). Relay the `reason` (the repair step in Settings → Burner Wallet, ' +
             'or try again). agent_pay is burner-only: there is no main-wallet alternative.',
         input_schema: {
             type: 'object',
@@ -970,7 +973,7 @@ async function _handle(input /* , chatId */) {
         return {
             error: 'sign_failed',
             reason: 'Could not build expectedDelta for burner policy gate; refusing to sign without destination verification',
-            ...capAccountingFields({ ok: false, capAccounting }),
+            ...capAccountingFields({ ok: false, capAccounting, capStage: 'sign' }),
         };
     }
 
@@ -996,17 +999,17 @@ async function _handle(input /* , chatId */) {
                 // inline — a SECURITY reject must reach the AI tool loop's
                 // deterministic block, not be confabulated by the model.
                 policyClass: signed && signed.policyClass,
-                ...capAccountingFields({ ok: false, capAccounting }),
+                ...capAccountingFields({ ok: false, capAccounting, capStage: 'sign' }),
             };
         }
         signedTxBase64 = signed.signedTxBase64;
         if (!signedTxBase64) {
             const capAccounting = await _release(reservationId, 'no_signed_tx');
-            return { error: 'sign_failed', reason: 'no signedTxBase64 in response', ...capAccountingFields({ ok: false, capAccounting }) };
+            return { error: 'sign_failed', reason: 'no signedTxBase64 in response', ...capAccountingFields({ ok: false, capAccounting, capStage: 'sign' }) };
         }
     } catch (e) {
         const capAccounting = await _release(reservationId, 'sign_threw');
-        return { error: 'sign_failed', reason: e.message, ...capAccountingFields({ ok: false, capAccounting }) };
+        return { error: 'sign_failed', reason: e.message, ...capAccountingFields({ ok: false, capAccounting, capStage: 'sign' }) };
     }
 
     // 10. Settle: replay the same request (same method, same body for POST,
@@ -1027,7 +1030,14 @@ async function _handle(input /* , chatId */) {
         bodyJsonStr,
         idempotencyKey,
     };
-    const settled = await protocol.settle(originalRequest, signedTxBase64, paymentMeta, { _fetchWithLimits });
+    // BAT-1735: a throw here comes after signing, so it is a failed settle (the release counts the
+    // signed hold) and still reports its cap accounting.
+    let settled;
+    try {
+        settled = await protocol.settle(originalRequest, signedTxBase64, paymentMeta, { _fetchWithLimits });
+    } catch (e) {
+        settled = { error: 'settle_failed', reason: e.message };
+    }
     if (!settled || settled.error) {
         // BAT-1735 Part 2: the payment was SIGNED, so Kotlin counts this release. Any answer after
         // the send (402 again, an HTTP error, a timeout) may still have moved the USDC: the server
@@ -1054,20 +1064,7 @@ async function _handle(input /* , chatId */) {
     // 11. Commit on success — anchor the spend in the daily ledger. BAT-1735 Part 2: no retry. An
     //     unconfirmed commit leaves the signed hold pending, where it keeps counting, and the TTL
     //     sweep counts it. The payment already settled, so the result stays a success.
-    let capAccounting;
-    try {
-        const commitRes = await androidBridgeCall('/burner/commit', {
-            reservationId,
-            signature: settled.signature || null,
-        }, 5000);
-        capAccounting = accountingFromBridge(commitRes);
-        if (capAccounting !== COUNTED) {
-            log(`[agent_pay] commit after settle not confirmed: ${(commitRes && commitRes.error) || 'no counted flag'}; accounting unconfirmed`, 'WARN');
-        }
-    } catch (e) {
-        capAccounting = UNCONFIRMED;
-        log(`[agent_pay] commit after settle failed: ${e.message}`, 'WARN');
-    }
+    const capAccounting = await commitReservation(reservationId, settled.signature || null, '[agent_pay] commit after settle');
 
     return {
         ..._toolResponse(settled.response || settled, {
@@ -1245,22 +1242,9 @@ async function _checkBurnerUsdcBalance(burnerPubkey58, demandAtomic) {
 }
 
 // BAT-1735 Part 2: Kotlin decides from its own ledger whether this counts (a SIGNED hold does,
-// whatever the reason). Returns 'counted' | 'not_counted' | 'unconfirmed'; same as
-// wallet/dispatch's helper. No retry: an unconfirmed release leaves the hold pending (it counts).
-async function _release(reservationId, reason) {
-    if (!reservationId) return UNCONFIRMED;
-    let res = null;
-    try {
-        res = await androidBridgeCall('/burner/release', { reservationId, reason: String(reason || 'released') }, 5000);
-    } catch (e) {
-        log(`[agent_pay] release(${reservationId}) failed: ${e.message}`, 'WARN');
-        return UNCONFIRMED;
-    }
-    const accounting = accountingFromBridge(res);
-    if (accounting === UNCONFIRMED) {
-        log(`[agent_pay] release(${reservationId}) not confirmed: ${(res && res.error) || 'no counted flag'}; accounting unconfirmed`, 'WARN');
-    }
-    return accounting;
+// whatever the reason). Returns 'counted' | 'not_counted' | 'unconfirmed'.
+function _release(reservationId, reason) {
+    return releaseReservation(reservationId, reason, `[agent_pay] release(${reservationId})`);
 }
 
 const handlers = {

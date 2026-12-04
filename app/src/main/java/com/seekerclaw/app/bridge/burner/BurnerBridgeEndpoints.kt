@@ -457,7 +457,8 @@ class BurnerBridgeEndpoints internal constructor(
     @androidx.annotation.VisibleForTesting
     internal fun signTransactionInner(reservationId: String, txBytes: ByteArray, allowPartiallySigned: Boolean = false): EndpointResult {
         return runBlocking {
-            val generation = when (val m = capEnforcer.markSigned(reservationId)) {
+            val marked = capEnforcer.markSigned(reservationId)
+            val generation = when (val m = marked) {
                 is CapEnforcer.MarkResult.Marked -> m.generation
                 CapEnforcer.MarkResult.NotFound ->
                     return@runBlocking errorResp(400, ErrorCodes.RESERVATION_NOT_FOUND, "reservation not found")
@@ -473,6 +474,14 @@ class BurnerBridgeEndpoints internal constructor(
                     return@runBlocking errorResp(500, codeForRejection(m.code), "ledger not available for signing")
             }
 
+            // BAT-1735: a cancel reservation (no cap, allowed during a recovery hold) signs only a
+            // burner-only transaction, never a cosigned (partially-signed) one.
+            if (allowPartiallySigned && marked is CapEnforcer.MarkResult.Marked &&
+                CapEnforcer.Names.isCancel(marked.name)
+            ) {
+                unmarkAfterFailedSign(reservationId)
+                return@runBlocking invalidInput("a cancel reservation can't sign a partially-signed transaction")
+            }
             beforeSignForTest?.invoke(reservationId)
             val signed = try {
                 keyVault.signTransaction(BURNER_ID, txBytes, allowPartiallySigned)
