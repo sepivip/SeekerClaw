@@ -87,6 +87,9 @@ const LOAD_TARGETS = [
     // BAT-1735: burner ledger-state classifier + repair messages (no deps, no IO at load).
     'wallet/ledger-state.js',
     'caps/capped-assets.js',
+    // BAT-1735 Part 2: pure (no deps, no IO at load).
+    'caps/amount.js',
+    'wallet/cap-accounting.js',
     'telegram-commands.js',
     // BAT-514: both modules are pure (functions only, no top-level
     // side effects). internal-control-server.js's HTTP listener is

@@ -121,6 +121,12 @@ function _mainWalletConfirm() {
     return { policy: 'confirm', wallet: 'main' };
 }
 
+// BAT-1735: same text as caps/preflight INVALID_AMOUNT_MESSAGE (policy.js has no bridge deps,
+// so it can't require preflight).
+const INVALID_AMOUNT_GATE_MESSAGE =
+    'That amount can\'t be used: give it as a plain decimal with at most 9 decimal places for SOL ' +
+    'or 6 for USDC (for example 0.0005). Nothing was signed.';
+
 // Jupiter cancel tools route by creator-role (ownership-gated).
 const JUPITER_CANCEL_TOOLS = new Set([
     'jupiter_trigger_cancel',
@@ -566,6 +572,13 @@ function getConfirmationPolicy(toolName, args, walletState) {
         // routing === 'burner'
         if (ws.underCap === true) {
             return 'none';
+        }
+        // BAT-1735 (Codex decision 2): a SOL / USDC amount that can't be read exactly is an input
+        // error, not an over-cap: no cap-raise or main-wallet hint. An explicit main selection keeps
+        // its confirmation (the handler then refuses the amount itself).
+        if (ws.routeReason === 'invalid_amount') {
+            if (_isExplicitMainSelection(toolName, a)) return _mainWalletConfirm();
+            return { policy: 'block', reason: 'invalid_amount', message: INVALID_AMOUNT_GATE_MESSAGE };
         }
         // Over cap — agent must EITHER raise the cap OR opt into main wallet
         // fallback by passing _allowMainFallback: true (then this branch

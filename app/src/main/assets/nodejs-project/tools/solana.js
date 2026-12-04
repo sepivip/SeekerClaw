@@ -13,9 +13,10 @@ const { classifyBurnerStatus, ledgerMessage, isGenuineOverCap } = require('../wa
 
 // BAT-1735 (contract v2.2 §2): a burner route stopped by the spending record (ledger) — or by a
 // failed status read — returns its own code and repair step. It is never re-routed to the main
-// wallet and the message never mentions the main wallet.
+// wallet and the message never mentions the main wallet. A SOL / USDC amount that can't be read
+// exactly (`inputError`, Codex decision 2 on PR #477) stops here too: it is not "uncapped".
 function _ledgerStop(routingHint) {
-    if (!routingHint || routingHint.ledgerBlocked !== true) return null;
+    if (!routingHint || (routingHint.ledgerBlocked !== true && routingHint.inputError !== true)) return null;
     return {
         error: routingHint.reason,
         reason: routingHint.message || ledgerMessage(routingHint.reason, routingHint.spendBlockedUntilMs),
@@ -26,10 +27,18 @@ function _ledgerStop(routingHint) {
 // spend STOPS (pre-fix several handlers silently fell back to the main wallet's address). The
 // fresh status read is classified ledger-first, so a Wipe / Import that started after routing
 // reports its repair step.
-async function _burnerPubkeyOrStop(timeoutMs = 5000) {
+//
+// `forCancel: true` (a cancel of a burner-owned order, Codex decision on PR #477): a recovery hold
+// does not stop it. A cancel moves no principal, and after a spending-record reset the user must
+// still be able to cancel an open order. Every other ledger state still stops it.
+async function _burnerPubkeyOrStop({ timeoutMs = 5000, forCancel = false } = {}) {
     let bs = null;
     try { bs = await androidBridgeCall('/burner/status', {}, timeoutMs); } catch (_) { bs = null; }
     const ls = classifyBurnerStatus(bs);
+    if (forCancel && ls.ledger === 'recovery_hold' && bs && bs.configured === true
+        && typeof bs.pubkey === 'string' && bs.pubkey) {
+        return { pubkey: bs.pubkey };
+    }
     if (ls.blockReason) {
         return { stop: { error: ls.blockReason, reason: ledgerMessage(ls.blockReason, ls.spendBlockedUntilMs) } };
     }
@@ -70,7 +79,9 @@ const {
 // tools record ownership via recordJupiterOwnership after a successful
 // broadcast. The tool handler stays focused on tx construction +
 // post-broadcast bookkeeping; the routing dance lives in wallet/dispatch.
+const { summarizeAttempts } = require('../wallet/cap-accounting');
 const {
+    capAccountingFields,
     routeAndSign,
     signCancelViaBurner,
     signZeroCapTxViaBurner,
@@ -258,7 +269,7 @@ const tools = [
     },
     {
         name: 'solana_swap',
-        description: 'Swap tokens using Jupiter Ultra (gasless, no SOL needed for fees). **Routing (BAT-582)**: under burner per-tx + daily caps for the input asset -> silent burner sign; burner not configured -> Main wallet popup; over cap -> refused (`burner_cap_exceeded`): lower the amount, or the user raises caps in Settings → Burner Wallet. **Burner spending stopped (BAT-1735)**: if the burner spending record is not usable the call is refused with `ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable`, `bridge_unreachable` or `ledger_busy` — relay the `reason` (it is the repair step: Settings → Burner Wallet, or try again / wait until 00:00 UTC). These are NOT over-cap: never suggest the main wallet or `_allowMainFallback` for them. **Conversions (BAT-1057)**: the burner can also convert a token it already HOLDS (incl. fee-free Token-2022 like PYUSD) back to USDC/SOL from the burner (after ONE confirmation from the system gate — spending a non-cap token is never silent), with the order\'s minimum output held to the burner USDC/SOL caps and a 1% price-impact limit; fee-bearing/unverifiable Token-2022 or high-impact conversions are refused with guidance to use the main wallet app. **Slippage (BAT-1061)**: a burner swap that signs but fails on-chain with a transient slippage/price-check error (0x1771) is auto-re-quoted + retried internally (bounded); if it still returns error:"execute_failed" with retryable:true, the market moved — ask the user to retry via a FRESH solana_quote (show it, then call solana_swap — the system gate handles approval per policy) before calling solana_swap again, do NOT call it a burner/Token-2022 limitation or route to main. **Conversion quote flakiness (BAT-1062)**: error:"conversion_quote_unverifiable" with retryable:true means Jupiter returned routes without a readable price-impact/minOut (intermittent, NOT high impact) — also auto-re-quoted internally; if still returned, ask the user to retry, do NOT route to main. (A genuine readable >1% impact stays terminal → main wallet.) Always show the quote first; do NOT run your own yes/no confirmation or Telegram Confirm/Cancel buttons — the system confirmation gate asks the user for YES when policy requires it.',
+        description: 'Swap tokens using Jupiter Ultra (gasless, no SOL needed for fees). **Routing (BAT-582)**: under burner per-tx + daily caps for the input asset -> silent burner sign; burner not configured -> Main wallet popup; over cap -> refused (`burner_cap_exceeded`): lower the amount, or the user raises caps in Settings → Burner Wallet. **Burner spending stopped (BAT-1735)**: if the burner spending record is not usable the call is refused with `ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable`, `bridge_unreachable` or `ledger_busy` — relay the `reason` (it is the repair step: Settings → Burner Wallet, or try again / wait until 00:00 UTC). These are NOT over-cap: never suggest the main wallet or `_allowMainFallback` for them. **Conversions (BAT-1057)**: the burner can also convert a token it already HOLDS (incl. fee-free Token-2022 like PYUSD) back to USDC/SOL from the burner (after ONE confirmation from the system gate — spending a non-cap token is never silent), with the order\'s minimum output held to the burner USDC/SOL caps and a 1% price-impact limit; fee-bearing/unverifiable Token-2022 or high-impact conversions are refused with guidance to use the main wallet app. **Slippage (BAT-1061)**: a burner swap that signs but fails on-chain with a transient slippage/price-check error (0x1771) is auto-re-quoted + retried internally (bounded; each burner attempt that was signed counts against today\'s burner cap, listed in capAccountingAttempts); if it still returns error:"execute_failed" with retryable:true, the market moved — ask the user to retry via a FRESH solana_quote (show it, then call solana_swap — the system gate handles approval per policy) before calling solana_swap again, do NOT call it a burner/Token-2022 limitation or route to main. **Conversion quote flakiness (BAT-1062)**: error:"conversion_quote_unverifiable" with retryable:true means Jupiter returned routes without a readable price-impact/minOut (intermittent, NOT high impact) — also auto-re-quoted internally; if still returned, ask the user to retry, do NOT route to main. (A genuine readable >1% impact stays terminal → main wallet.) Always show the quote first; do NOT run your own yes/no confirmation or Telegram Confirm/Cancel buttons — the system confirmation gate asks the user for YES when policy requires it.',
         input_schema: {
             type: 'object',
             properties: {
@@ -338,7 +349,7 @@ const tools = [
     },
     {
         name: 'jupiter_trigger_cancel',
-        description: 'Cancel an active limit or stop order on Jupiter. Requires the order ID from jupiter_trigger_list. Requires Jupiter API key. **Routing (BAT-582)**: cancels for orders the burner created -> silent burner sign; cancels for main-wallet orders (or unknown ownership) -> Main wallet popup. Cancels do not consume cap principal.',
+        description: 'Cancel an active limit or stop order on Jupiter. Requires the order ID from jupiter_trigger_list. Requires Jupiter API key. **Routing (BAT-582)**: cancels for orders the burner created -> silent burner sign; cancels for main-wallet orders (or unknown ownership) -> Main wallet popup. Cancels do not consume cap principal, and a burner-owned cancel still works while burner spending is paused after a spending-record reset (`recovery_hold`) and with caps at 0.',
         input_schema: {
             type: 'object',
             properties: {
@@ -376,7 +387,7 @@ const tools = [
     },
     {
         name: 'jupiter_dca_cancel',
-        description: 'Cancel an active DCA (recurring) order on Jupiter. Stops all future executions. Requires the order ID from jupiter_dca_list. Requires Jupiter API key. **Routing (BAT-582)**: cancels for orders the burner created -> silent burner sign; cancels for main-wallet orders (or unknown ownership) -> Main wallet popup. Cancels do not consume cap principal.',
+        description: 'Cancel an active DCA (recurring) order on Jupiter. Stops all future executions. Requires the order ID from jupiter_dca_list. Requires Jupiter API key. **Routing (BAT-582)**: cancels for orders the burner created -> silent burner sign; cancels for main-wallet orders (or unknown ownership) -> Main wallet popup. Cancels do not consume cap principal, and a burner-owned cancel still works while burner spending is paused after a spending-record reset (`recovery_hold`) and with caps at 0.',
         input_schema: {
             type: 'object',
             properties: {
@@ -493,13 +504,16 @@ const tools = [
  * Build signers object for trigger-v2.authenticate() based on wallet role.
  * signMessage is null in PR B (see "MESSAGE-CHALLENGE DEFERRED" above).
  */
-function _buildAuthSigners(walletRole) {
+// `purpose: 'cancel'` (BAT-1735): the burner's auth for a cancel of its own order uses the cancel
+// reservation, which a recovery hold and zero caps do not refuse.
+function _buildAuthSigners(walletRole, { purpose = null } = {}) {
     if (walletRole === 'burner') {
         return {
             signTransaction: async (txB64) => {
                 const r = await signZeroCapTxViaBurner({
                     unsignedTxBase64: txB64,
                     flowName: 'trigger-v2-auth',
+                    purpose,
                 });
                 if (!r.ok) return forwardDispatchError(r);
                 return r.signedTxBase64;
@@ -967,17 +981,19 @@ async function _jupiterTriggerCreateV2(input, _chatId) {
                     return { signature: submitRes.txSignature, trigger: submitRes };
                 }
                 // Ambiguous-no-recovery: deposit MAY have moved funds. Conservative —
-                // treat as broadcast success so the burner cap is committed
-                // (over-count is safer than under-count). Surface a clear warning
-                // including the depositRequestId so the user can reconcile via
-                // Jupiter UI.
+                // treat as broadcast success so the burner reservation is committed
+                // (over-count is safer than under-count; BAT-1735 counts it even
+                // past its TTL). Surface a clear warning including the
+                // depositRequestId so the user can reconcile via Jupiter UI. Whether
+                // the cap took it is reported as `capAccounting`.
                 if (submitRes.error === 'create_ambiguous_no_recovery') {
                     submitWarning =
                         `Trigger V2 create response was lost AND /orders/history showed no matching order. ` +
                         `Deposit may still be in flight in Jupiter's vault. Check Jupiter UI for ` +
                         `depositRequestId=${depositRequestId}. ` +
-                        `Your wallet's burner cap has been committed conservatively — if the deposit ` +
-                        `did NOT land on-chain, the cap will regenerate at the next daily window.`;
+                        `If this went through the burner, its amount counts against today's burner cap ` +
+                        `(see capAccounting); if the deposit did NOT land on-chain, the cap frees up at ` +
+                        `the next UTC day.`;
                     return { signature: null, trigger: submitRes };
                 }
                 return { error: submitRes.error, reason: submitRes.reason };
@@ -1037,6 +1053,7 @@ async function _jupiterTriggerCreateV2(input, _chatId) {
             vaultAddress,
             recovered: orderResult.recovered === true || undefined,
             warnings: warnings.length > 0 ? warnings : undefined,
+            ...capAccountingFields(dispatchResult),
         };
     } catch (e) {
         return { error: e.message };
@@ -1160,8 +1177,9 @@ async function _jupiterTriggerCancelV2(input, _chatId) {
         if (creatorRole === 'burner') {
             // BAT-1735 (G3): a burner-owned order is cancelled by the burner or not at all. A failed
             // status read or a stopped spending record stops here with its repair step; the main
-            // wallet is not the order's maker, so falling back to it never helped.
-            const bp = await _burnerPubkeyOrStop();
+            // wallet is not the order's maker, so falling back to it never helped. A recovery hold
+            // does not stop a cancel.
+            const bp = await _burnerPubkeyOrStop({ forCancel: true });
             if (bp.stop) return bp.stop;
             walletAddress = bp.pubkey;
         }
@@ -1172,7 +1190,7 @@ async function _jupiterTriggerCancelV2(input, _chatId) {
 
         // 3. Authenticate the relevant wallet (cached per-pubkey).
         const walletRole = creatorRole === 'burner' ? 'burner' : 'main';
-        const authSigners = _buildAuthSigners(walletRole);
+        const authSigners = _buildAuthSigners(walletRole, { purpose: 'cancel' });
         const authResult = await triggerV2.authenticate(walletAddress, authSigners);
         if (!authResult.ok) return forwardDispatchError(authResult);
         const token = authResult.token;
@@ -1199,6 +1217,7 @@ async function _jupiterTriggerCancelV2(input, _chatId) {
             const signRes = await signZeroCapTxViaBurner({
                 unsignedTxBase64: step1.transaction,
                 flowName: 'jupiter_trigger_cancel_v2',
+                purpose: 'cancel',
             });
             if (!signRes.ok) return forwardDispatchError(signRes);
             signedCancelB64 = signRes.signedTxBase64;
@@ -1571,7 +1590,7 @@ const handlers = {
         if (!result.ok) {
             return forwardDispatchError(result);
         }
-        return { signature: result.signature, success: true, wallet: result.wallet };
+        return { signature: result.signature, success: true, wallet: result.wallet, ...capAccountingFields(result) };
     },
 
     // BAT-1036: autonomous classic-SPL token transfer from burner OR main.
@@ -1774,7 +1793,7 @@ const handlers = {
         if (!result.ok) {
             return forwardDispatchError(result);
         }
-        return { signature: result.signature, success: true, wallet: result.wallet, mint, amount: amountStr, recipient: to, createdRecipientAta: createRecipientAta };
+        return { signature: result.signature, success: true, wallet: result.wallet, mint, amount: amountStr, recipient: to, createdRecipientAta: createRecipientAta, ...capAccountingFields(result) };
     },
 
     async solana_price(input, chatId) {
@@ -1904,7 +1923,9 @@ const handlers = {
         }
     },
 
-    async solana_swap(input, chatId) {
+    // BAT-1735 Part 2: `capAttempts` collects one {attempt, accounting, atomic} per burner attempt;
+    // the exported handler (below the handlers object) wraps this and rolls them into the result.
+    async solana_swap(input, chatId, capAttempts = null) {
         // BAT-582 Phase 5: route swaps through wallet dispatch. Burner
         // pubkey is the swap taker when routing=burner; main wallet's
         // pubkey is the taker for the v1.0 path. Jupiter Ultra signs the
@@ -2500,6 +2521,11 @@ const handlers = {
                     },
                 });
 
+                // BAT-1735 Part 2: every burner attempt that reserved reports what it did to the cap,
+                // including a slippage failure that is retried (a signed attempt counts).
+                if (capAttempts && result.wallet === 'burner' && result.capAccounting) {
+                    capAttempts.push({ attempt: _swapAttempt, accounting: result.capAccounting, atomic: result.capAtomic ?? null });
+                }
                 if (!result.ok) {
                     const _slip = result.wallet === 'burner' && _isSlippageRetryable(result.reason);
                     if (_slip && _swapAttempt <= MAX_SWAP_RETRIES) {
@@ -2872,7 +2898,8 @@ const handlers = {
                 triggerPrice: input.triggerPrice,
                 expiryTime: expiryTime,
                 wallet: dispatchResult.wallet,
-                warnings: warnings.length > 0 ? warnings : undefined
+                warnings: warnings.length > 0 ? warnings : undefined,
+                ...capAccountingFields(dispatchResult),
             };
         } catch (e) {
             return { error: e.message };
@@ -3007,8 +3034,9 @@ const handlers = {
             if (creatorRole === 'burner') {
                 // BAT-1735 (G3): a burner-owned order is cancelled by the burner or not at all. A failed
                 // status read or a stopped spending record stops here with its repair step; the main
-                // wallet is not the order's maker, so falling back to it never helped.
-                const bp = await _burnerPubkeyOrStop();
+                // wallet is not the order's maker, so falling back to it never helped. A recovery hold
+                // does not stop a cancel.
+                const bp = await _burnerPubkeyOrStop({ forCancel: true });
                 if (bp.stop) return bp.stop;
                 walletAddress = bp.pubkey;
             }
@@ -3386,7 +3414,8 @@ const handlers = {
                 cycleInterval: input.cycleInterval,
                 totalCycles: numberOfOrders,
                 wallet: dispatchResult.wallet,
-                warnings: warnings.length > 0 ? warnings : undefined
+                warnings: warnings.length > 0 ? warnings : undefined,
+                ...capAccountingFields(dispatchResult),
             };
         } catch (e) {
             return { error: e.message };
@@ -3523,8 +3552,9 @@ const handlers = {
             if (creatorRole === 'burner') {
                 // BAT-1735 (G3): a burner-owned order is cancelled by the burner or not at all. A failed
                 // status read or a stopped spending record stops here with its repair step; the main
-                // wallet is not the order's maker, so falling back to it never helped.
-                const bp = await _burnerPubkeyOrStop();
+                // wallet is not the order's maker, so falling back to it never helped. A recovery hold
+                // does not stop a cancel.
+                const bp = await _burnerPubkeyOrStop({ forCancel: true });
                 if (bp.stop) return bp.stop;
                 walletAddress = bp.pubkey;
             }
@@ -4034,6 +4064,20 @@ const handlers = {
             return { error: e.message };
         }
     },
+};
+
+// BAT-1735 Part 2 (contract v2.2 §4): the swap's slippage retry signs up to three burner attempts,
+// and each signed attempt counts against the cap even when it failed. Wrap the handler so EVERY exit
+// (success, a later attempt's error, a throw) reports all of them: `capAccountingAttempts` plus one
+// summary `capAccounting` ('unconfirmed' if any attempt was). A main-wallet swap reports nothing.
+const _solanaSwapCore = handlers.solana_swap;
+handlers.solana_swap = async function solana_swap(input, chatId) {
+    const capAttempts = [];
+    const res = await _solanaSwapCore(input, chatId, capAttempts);
+    if (capAttempts.length === 0 || !res || typeof res !== 'object') return res;
+    // The per-attempt summary replaces the single-dispatch fields forwardDispatchError added.
+    const { capAccounting: _a, capAccountingNote: _n, ...rest } = res;
+    return { ...rest, ...summarizeAttempts(capAttempts, res.success === true) };
 };
 
 module.exports = { tools, handlers, _setNumberToDecimalString, _inferTriggerMint, _extractFeePayerBase58 };

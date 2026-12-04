@@ -58,6 +58,7 @@ const { getWallet } = require('../wallet');
 const { detectProtocol } = require('../payment');
 const { wouldReserve } = require('../caps/preflight');
 const { classifyBurnerStatus, isBridgeLedgerError, isStatusBlockReason, ledgerMessage } = require('../wallet/ledger-state');
+const { accountingFromBridge, capAccountingFields, UNCONFIRMED, COUNTED } = require('../wallet/cap-accounting');
 // R-pr373-r2-1: redact secret-shaped values before logging upstream
 // response bodies. The 402 challenge body SHOULD only contain public
 // protocol fields (payTo, asset, amount, facilitator pubkey), but a
@@ -965,10 +966,11 @@ async function _handle(input /* , chatId */) {
     // the only safe response is to release the reservation and refuse
     // to sign. The agent reports the failure to the user.
     if (!payExpectedDelta) {
-        await _release(reservationId, 'expected_delta_build_failed');
+        const capAccounting = await _release(reservationId, 'expected_delta_build_failed');
         return {
             error: 'sign_failed',
             reason: 'Could not build expectedDelta for burner policy gate; refusing to sign without destination verification',
+            ...capAccountingFields({ ok: false, capAccounting }),
         };
     }
 
@@ -979,7 +981,8 @@ async function _handle(input /* , chatId */) {
         signOpts.expectedDelta = payExpectedDelta;
         const signed = await burner.signer().signTransaction(txBase64, signOpts);
         if (!signed || signed.error) {
-            await _release(reservationId, signed && signed.error ? signed.error : 'sign_failed');
+            // BAT-1735 Part 2: Kotlin counts this only if it already signed.
+            const capAccounting = await _release(reservationId, signed && signed.error ? signed.error : 'sign_failed');
             const signErr = signed && signed.error ? signed.error : 'sign_failed';
             return {
                 error: signErr,
@@ -993,16 +996,17 @@ async function _handle(input /* , chatId */) {
                 // inline — a SECURITY reject must reach the AI tool loop's
                 // deterministic block, not be confabulated by the model.
                 policyClass: signed && signed.policyClass,
+                ...capAccountingFields({ ok: false, capAccounting }),
             };
         }
         signedTxBase64 = signed.signedTxBase64;
         if (!signedTxBase64) {
-            await _release(reservationId, 'no_signed_tx');
-            return { error: 'sign_failed', reason: 'no signedTxBase64 in response' };
+            const capAccounting = await _release(reservationId, 'no_signed_tx');
+            return { error: 'sign_failed', reason: 'no signedTxBase64 in response', ...capAccountingFields({ ok: false, capAccounting }) };
         }
     } catch (e) {
-        await _release(reservationId, 'sign_threw');
-        return { error: 'sign_failed', reason: e.message };
+        const capAccounting = await _release(reservationId, 'sign_threw');
+        return { error: 'sign_failed', reason: e.message, ...capAccountingFields({ ok: false, capAccounting }) };
     }
 
     // 10. Settle: replay the same request (same method, same body for POST,
@@ -1025,7 +1029,10 @@ async function _handle(input /* , chatId */) {
     };
     const settled = await protocol.settle(originalRequest, signedTxBase64, paymentMeta, { _fetchWithLimits });
     if (!settled || settled.error) {
-        await _release(reservationId, settled && settled.error ? settled.error : 'settle_failed');
+        // BAT-1735 Part 2: the payment was SIGNED, so Kotlin counts this release. Any answer after
+        // the send (402 again, an HTTP error, a timeout) may still have moved the USDC: the server
+        // is agent-chosen and can take the payment and still refuse.
+        const capAccounting = await _release(reservationId, settled && settled.error ? settled.error : 'settle_failed');
         // BAT-664 device-test diagnostic. When x402.settle() surfaces a
         // `diag` block (currently emitted only on payment_rejected — the
         // server-returned-402-again case), dump it so we can see WHY
@@ -1040,33 +1047,37 @@ async function _handle(input /* , chatId */) {
         return {
             error: settled && settled.error ? settled.error : 'settle_failed',
             reason: settled && settled.reason ? settled.reason : 'settle returned no result',
+            ...capAccountingFields({ ok: false, capAccounting }),
         };
     }
 
-    // 11. Commit on success — anchor the spend in the daily ledger.
+    // 11. Commit on success — anchor the spend in the daily ledger. BAT-1735 Part 2: no retry. An
+    //     unconfirmed commit leaves the signed hold pending, where it keeps counting, and the TTL
+    //     sweep counts it. The payment already settled, so the result stays a success.
+    let capAccounting;
     try {
         const commitRes = await androidBridgeCall('/burner/commit', {
             reservationId,
             signature: settled.signature || null,
         }, 5000);
-        // BAT-1735: a refusal (ledger_busy / storage_failure / ledger_unreadable)
-        // arrives as a body, not a throw. The payment already settled, so the
-        // result is unchanged; the refusal is logged.
-        if (commitRes && commitRes.error) {
-            log(`[agent_pay] commit after settle refused: ${commitRes.error}`, 'WARN');
+        capAccounting = accountingFromBridge(commitRes);
+        if (capAccounting !== COUNTED) {
+            log(`[agent_pay] commit after settle not confirmed: ${(commitRes && commitRes.error) || 'no counted flag'}; accounting unconfirmed`, 'WARN');
         }
     } catch (e) {
-        // Commit failure is logged but doesn't unwind a successful payment.
-        // The TTL sweep will release the reservation eventually.
+        capAccounting = UNCONFIRMED;
         log(`[agent_pay] commit after settle failed: ${e.message}`, 'WARN');
     }
 
-    return _toolResponse(settled.response || settled, {
-        amount_atomic_usdc: demandAtomic.toString(),
-        recipient: paymentMeta.recipient || null,
-        signature: settled.signature || null,
-        protocol: protocol.name,
-    });
+    return {
+        ..._toolResponse(settled.response || settled, {
+            amount_atomic_usdc: demandAtomic.toString(),
+            recipient: paymentMeta.recipient || null,
+            signature: settled.signature || null,
+            protocol: protocol.name,
+        }),
+        ...capAccountingFields({ ok: true, capAccounting }),
+    };
 }
 
 // Build the protocol-facing view of a fetched response. Keeps the protocol
@@ -1233,16 +1244,23 @@ async function _checkBurnerUsdcBalance(burnerPubkey58, demandAtomic) {
     };
 }
 
+// BAT-1735 Part 2: Kotlin decides from its own ledger whether this counts (a SIGNED hold does,
+// whatever the reason). Returns 'counted' | 'not_counted' | 'unconfirmed'; same as
+// wallet/dispatch's helper. No retry: an unconfirmed release leaves the hold pending (it counts).
 async function _release(reservationId, reason) {
-    if (!reservationId) return;
+    if (!reservationId) return UNCONFIRMED;
+    let res = null;
     try {
-        const res = await androidBridgeCall('/burner/release', { reservationId, reason: String(reason || 'released') }, 5000);
-        if (res && res.error) {
-            log(`[agent_pay] release(${reservationId}) refused: ${res.error}`, 'WARN'); // BAT-1735
-        }
+        res = await androidBridgeCall('/burner/release', { reservationId, reason: String(reason || 'released') }, 5000);
     } catch (e) {
         log(`[agent_pay] release(${reservationId}) failed: ${e.message}`, 'WARN');
+        return UNCONFIRMED;
     }
+    const accounting = accountingFromBridge(res);
+    if (accounting === UNCONFIRMED) {
+        log(`[agent_pay] release(${reservationId}) not confirmed: ${(res && res.error) || 'no counted flag'}; accounting unconfirmed`, 'WARN');
+    }
+    return accounting;
 }
 
 const handlers = {
