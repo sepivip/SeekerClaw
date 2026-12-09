@@ -268,6 +268,18 @@ const RESEND_INVITE = /\b(try again|retry|resend|send it again)\b/i;
         const unknown = acct.summarizeAttempts([A(1, 'unconfirmed', 'slippage_failed'), A(2, 'unconfirmed', 'unknown')], false);
         assert.match(unknown.capAccountingNote, /Do not send it again/);
     });
+    await check('CodeRabbit #479: a COUNTED attempt with an unknown outcome keeps the caution (unconfirmed summary)', async () => {
+        const r = acct.summarizeAttempts([A(1, 'unconfirmed', 'slippage_failed'), A(2, 'counted', 'unknown')], false);
+        assert.strictEqual(r.capAccounting, 'unconfirmed');
+        assert.match(r.capAccountingNote, /Do not send it again/);
+    });
+    await check('a counted failed attempt with an unknown outcome adds a check-before-resending caution (counted summary)', async () => {
+        const r = acct.summarizeAttempts([A(1, 'counted', 'slippage_failed'), A(2, 'counted', 'unknown')], false);
+        assert.strictEqual(r.capAccounting, 'counted');
+        assert.match(r.capAccountingNote, /^2 attempts were signed before they failed.* Attempt 2 may or may not have gone through: check the wallet/);
+        const clean = acct.summarizeAttempts([A(1, 'counted', 'slippage_failed'), A(2, 'counted', 'slippage_failed')], false);
+        assert.doesNotMatch(clean.capAccountingNote, /may or may not|check the wallet/, 'typed failures need no caution');
+    });
 
     console.log('F. dust (Codex decision 2)');
     await check('one conversion that never rounds: 5e-7 → "0.0000005"; its inexact neighbours keep every digit', async () => {

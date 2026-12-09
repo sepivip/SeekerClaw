@@ -138,10 +138,11 @@ function summarizeAttempts(attempts, ok) {
         // The swap went through; an EARLIER failed attempt is the one in doubt.
         note = 'The swap went through.' + earlierSentence;
     } else if (summary === UNCONFIRMED) {
-        // The swap failed. Only when every unconfirmed attempt is KNOWN not to have moved principal
-        // (typed slippage failure, or not submitted) may the note drop the no-resend caution.
+        // The swap failed. Only when EVERY attempt (whatever its accounting) is KNOWN not to have
+        // moved principal (typed slippage failure, or not submitted) may the note drop the
+        // no-resend caution: a counted attempt with an unknown outcome may have landed too.
         const unconfirmed = attempts.filter(a => a.accounting === UNCONFIRMED);
-        const known = unconfirmed.every(a => a.outcome === SLIPPAGE_FAILED || a.outcome === NOT_SUBMITTED);
+        const known = attempts.every(a => a.outcome === SLIPPAGE_FAILED || a.outcome === NOT_SUBMITTED);
         note = known
             ? `${_capitalize(unconfirmed.map(_describeFailedAttempt).join('; '))}; only how ` +
               `${unconfirmed.length === 1 ? 'it was' : 'they were'} recorded against today\'s burner cap is ` +
@@ -153,6 +154,12 @@ function summarizeAttempts(attempts, ok) {
             ? 'One attempt was signed before it failed, so its amount counts against today\'s burner cap.'
             : `${countedFailures.length} attempts were signed before they failed, so their amounts count ` +
                 'against today\'s burner cap.';
+        // A failed attempt whose outcome is unknown may have landed: keep the caution.
+        const uncertain = countedFailures.filter(a => a.outcome !== SLIPPAGE_FAILED && a.outcome !== NOT_SUBMITTED);
+        if (uncertain.length > 0) {
+            note += ` ${_capitalize(uncertain.map(_describeFailedAttempt).join('; '))}: check the wallet ` +
+                'balance or recent transactions before sending it again.';
+        }
     }
     if (note) out.capAccountingNote = note;
     return out;
