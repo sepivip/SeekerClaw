@@ -22,8 +22,8 @@
 //   - Burner key NEVER in Node. getWallet('burner').signer() is a thin
 //     bridge wrapper; it doesn't see key bytes.
 //   - Cancels don't consume principal but ARE ownership-gated. A cancel
-//     reserves a zero-amount `burner.cancel.sol` reservation (BAT-1735: allowed
-//     during a recovery hold and with caps at 0), signs, and releases it.
+//     reserves a zero-amount `burner.pertx.sol` reservation (it still needs a
+//     per-tx cap above 0), signs, and releases it.
 //   - BAT-1735 Part 2: Kotlin decides whether a spend counts against the cap
 //     from its own ledger (a SIGNED hold always counts, even on release). Every
 //     routeAndSign exit after the reservation carries `capAccounting`
@@ -60,9 +60,6 @@ const { isBridgeLedgerError, isStatusBlockReason, ledgerMessage } = require('./l
 const { accountingFromBridge, capAccountingFields, UNCONFIRMED, COUNTED } = require('./cap-accounting');
 const { INVALID_AMOUNT_MESSAGE } = require('../caps/amount');
 const { log } = require('../config');
-
-// BAT-1735: the zero-amount reservation name a cancel uses (CapEnforcer.Names.CANCEL_SOL).
-const CANCEL_CAP_NAME = 'burner.cancel.sol';
 
 // BAT-1735: a bridge mutation refused for a ledger reason (ledger_busy, storage_failure,
 // ledger_unreadable, lifecycle_incomplete, record_missing, recovery_hold, wallet_reset,
@@ -124,7 +121,8 @@ function _bridgeError(res, fallbackError, fallbackReason) {
  *     capAccounting?: 'counted' | 'not_counted' | 'unconfirmed', // BAT-1735: every burner exit after the reservation
  *     capAtomic?: string | null,   // the reserved amount, in capName's unit
  *     capName?: string | null,
- *     capStage?: 'sign',           // the failure came back from the sign step: nothing was sent
+ *     capStage?: 'sign',           // the failure came back from the sign step: this attempt was not submitted
+ *     executionOutcome?: 'slippage_failed', // a TYPED on-chain slippage failure from the broadcast callback
  * }>}
  *
  * NOTE: this helper assumes the confirmation gate in ai.js has already
@@ -321,6 +319,10 @@ async function routeAndSign({ toolName, toolArgs, unsignedTxBase64, broadcastVia
                 capAccounting,
                 capAtomic,
                 capName,
+                // BAT-1735: only the broadcast callback's TYPED outcome is carried (a confirmed on-chain
+                // slippage failure); every other failure has none and stays "may have landed".
+                ...(broadcastResult && broadcastResult.executionOutcome === 'slippage_failed'
+                    ? { executionOutcome: 'slippage_failed' } : {}),
             };
         }
     } catch (e) {
@@ -372,10 +374,10 @@ async function commitReservation(reservationId, signature, logPrefix) {
  *
  * Per contract v1.4 "Cap principal per tool": cancel tools "reserve `0`
  * and are ownership-gated". Implementation:
- *   1. Reserve atomicAmount=0 under `burner.cancel.sol` — Android's
- *      CapEnforcer.reserve requires an active burner wallet but no cap
- *      and no recovery-hold check (BAT-1735: a user can still cancel an
- *      open order after a spending-record reset). Returns a reservationId.
+ *   1. Reserve with atomicAmount=0 — Android's CapEnforcer.reserve
+ *      verifies the burner is configured (refuses on null/zero per-tx
+ *      cap → "burner_not_configured") but skips per-tx and daily window
+ *      math entirely. Returns a reservationId.
  *   2. /burner/sign-transaction with the reservationId.
  *   3. Caller broadcasts (Jupiter Trigger / DCA cancel API).
  *   4. /burner/release — a zero-amount reservation is dropped, never
@@ -392,13 +394,19 @@ async function signCancelViaBurner({ unsignedTxBase64, broadcast, flowName = 'ca
         return { ok: false, wallet: 'burner', error: 'no_burner_wallet', reason: 'getWallet("burner") returned null' };
     }
 
-    // Reserve atomicAmount=0 under the cancel name. This verifies the burner
-    // wallet is active (the only check a cancel needs) without touching cap
-    // state. BAT-1735: allowed during a recovery hold and with every cap at 0, so
-    // an open order can still be cancelled after a spending-record reset.
-    const reserveRes = await _cancelReserve();
-    if (!reserveRes.ok) {
-        return { ok: false, wallet: 'burner', error: reserveRes.error, reason: reserveRes.reason };
+    // Reserve atomicAmount=0 — verifies burner is configured (sole sanity
+    // check we want for cancels) without touching cap state.
+    const reserveRes = await androidBridgeCall('/burner/reserve', {
+        name: 'burner.pertx.sol',
+        atomicAmount: '0',
+        ttlMs: 60000,
+    }, 5000);
+    if (!reserveRes || reserveRes.error || !reserveRes.reservationId) {
+        return {
+            ok: false,
+            wallet: 'burner',
+            ..._bridgeError(reserveRes, 'reserve_failed', 'cancel reservation failed'),
+        };
     }
     const reservationId = reserveRes.reservationId;
 
@@ -540,10 +548,8 @@ async function recordJupiterOwnership(orderId, creatorWalletRole, flowName = 'ju
  *     challenges where the "broadcast" is just POSTing to /auth/verify).
  *   - No ownership tracking (no order ID exists yet for auth or for
  *     create-deposit).
- *   - 0-amount reservation: never touches cap state; always released,
- *     never committed. It needs a configured per-tx cap, except with
- *     `purpose: 'cancel'` (the cancel reservation needs only an active
- *     burner wallet, BAT-1735).
+ *   - 0-amount reservation: confirms burner is configured but never
+ *     touches cap state; always released, never committed.
  *
  * Returns { ok: true, signedTxBase64 } or { ok: false, error, reason }.
  *
@@ -586,24 +592,12 @@ async function _zeroCapReserveAny() {
     };
 }
 
-// BAT-1735: a cancel reservation (zero amount, the cancel name). Allowed during a recovery hold and
-// with every cap at 0; still refused for a wallet that is not active.
-async function _cancelReserve() {
-    const res = await androidBridgeCall('/burner/reserve', { name: CANCEL_CAP_NAME, atomicAmount: '0', ttlMs: 60000 }, 5000);
-    if (res && !res.error && res.reservationId) {
-        return { ok: true, reservationId: res.reservationId, capName: CANCEL_CAP_NAME };
-    }
-    return { ok: false, ..._bridgeError(res, 'reserve_failed', 'cancel reservation failed') };
-}
-
-// `purpose: 'cancel'` (a V2 cancel of a burner-owned order, and the auth that cancel needs) reserves
-// under the cancel name. Every other zero-cap sign still needs a configured cap.
-async function signZeroCapTxViaBurner({ unsignedTxBase64, flowName = 'zero-cap-sign', expectedDelta = null, purpose = null }) {
+async function signZeroCapTxViaBurner({ unsignedTxBase64, flowName = 'zero-cap-sign', expectedDelta = null }) {
     const burner = getWallet('burner');
     if (!burner) {
         return { ok: false, error: 'no_burner_wallet', reason: 'getWallet("burner") returned null' };
     }
-    const reserveRes = purpose === 'cancel' ? await _cancelReserve() : await _zeroCapReserveAny();
+    const reserveRes = await _zeroCapReserveAny();
     if (!reserveRes.ok) {
         return { ok: false, error: reserveRes.error, reason: reserveRes.reason };
     }
@@ -677,5 +671,4 @@ module.exports = {
     forwardDispatchError,
     releaseReservation,
     commitReservation,
-    CANCEL_CAP_NAME,
 };

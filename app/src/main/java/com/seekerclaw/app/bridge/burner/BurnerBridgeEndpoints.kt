@@ -379,9 +379,8 @@ class BurnerBridgeEndpoints internal constructor(
         // BAT-582 Phase 5: zero-amount reservations are valid for cancel
         // flows (Jupiter trigger/DCA cancel are ownership-gated, not
         // principal-gated, so they don't consume cap state). CapEnforcer
-        // skips the cap math when atomicAmount==0 but still requires a
-        // per-tx cap, except for a `burner.cancel.*` reservation (BAT-1735),
-        // which needs only an active wallet. Negative amounts remain invalid.
+        // skips the cap math when atomicAmount==0 but still verifies the
+        // burner is configured. Negative amounts remain invalid.
         if (atomicAmount < BigInteger.ZERO) {
             return invalidInput("atomicAmount must be >= 0")
         }
@@ -457,8 +456,7 @@ class BurnerBridgeEndpoints internal constructor(
     @androidx.annotation.VisibleForTesting
     internal fun signTransactionInner(reservationId: String, txBytes: ByteArray, allowPartiallySigned: Boolean = false): EndpointResult {
         return runBlocking {
-            val marked = capEnforcer.markSigned(reservationId)
-            val generation = when (val m = marked) {
+            val generation = when (val m = capEnforcer.markSigned(reservationId)) {
                 is CapEnforcer.MarkResult.Marked -> m.generation
                 CapEnforcer.MarkResult.NotFound ->
                     return@runBlocking errorResp(400, ErrorCodes.RESERVATION_NOT_FOUND, "reservation not found")
@@ -474,14 +472,6 @@ class BurnerBridgeEndpoints internal constructor(
                     return@runBlocking errorResp(500, codeForRejection(m.code), "ledger not available for signing")
             }
 
-            // BAT-1735: a cancel reservation (no cap, allowed during a recovery hold) signs only a
-            // burner-only transaction, never a cosigned (partially-signed) one.
-            if (allowPartiallySigned && marked is CapEnforcer.MarkResult.Marked &&
-                CapEnforcer.Names.isCancel(marked.name)
-            ) {
-                unmarkAfterFailedSign(reservationId)
-                return@runBlocking invalidInput("a cancel reservation can't sign a partially-signed transaction")
-            }
             beforeSignForTest?.invoke(reservationId)
             val signed = try {
                 keyVault.signTransaction(BURNER_ID, txBytes, allowPartiallySigned)

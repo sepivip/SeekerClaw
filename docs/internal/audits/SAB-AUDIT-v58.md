@@ -107,3 +107,19 @@ None from this audit. (The review rounds' code findings are fixed in the PR.) Pr
 ## Remaining Gaps
 
 None on the audited surface. The internal cancel reservation name (`burner.cancel.sol`) is deliberately not in DIAGNOSTICS: the user never sees it.
+
+## Addendum (2026-12-09): Codex review 6437e5c8 changes, re-checked
+
+Codex did not sign off `726d6751`. The owner then chose to **defer the cancel-after-reset exception** (BAT-1775). The audited surface changed as follows; each item was re-checked against its door and target.
+
+- **Cancels:** they are back to Part 1 behaviour. A burner-owned cancel stops on `recovery_hold` and needs a per-transaction cap above 0.
+  - Restored to the Part 1 text: the `jupiter_trigger_cancel` / `jupiter_dca_cancel` descriptions, the `ai.js` `recovery_hold` item and kill-switch line, the DIAGNOSTICS `recovery_hold` row (it again says to set a per-transaction cap to cancel), the "Burner spending stopped" rule line, and the kill-switch section.
+  - Removed: the "Cancelling after a spending-record reset" paragraph.
+  - The Section A item "Kill switch" and the Section C rows for the two cancel tools now match Part 1 (✅).
+- **Swap accounting:** the notes now follow each attempt's typed outcome (`succeeded` / `slippage_failed` / `not_submitted` / `unknown`).
+  - DIAGNOSTICS documents `outcome` in `capAccountingAttempts`, and the two exceptions to "never suggest sending again".
+  - The `ai.js` door says "that attempt was not submitted or failed on-chain" (✅).
+- **Dust:** `5e-7` is still read as 500 lamports. Its inexact neighbours (`5.000000000000001e-7`, `4.999999999999999e-7`) are now `invalid_amount` too. The DIAGNOSTICS `invalid_amount` text needs no change (✅).
+- **No new log sites.**
+
+**The audited-surface score stays 66/66 (100%) post-fix.** No new gaps.

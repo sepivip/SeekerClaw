@@ -68,6 +68,7 @@ jobs:
         run: |
           set -e
           for t in \
+            agent-pay-cap-accounting \
             agent-pay-no-burner \
             agent-pay-post \
             agent-pay-preflight-balance \

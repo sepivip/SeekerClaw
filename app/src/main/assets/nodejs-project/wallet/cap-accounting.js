@@ -27,33 +27,49 @@ function accountingFromBridge(res) {
     return UNCONFIRMED;
 }
 
-// What the agent should say.
-//   - `stage: 'sign'`: the failure came back from the SIGN step, so Node never received signed
-//     bytes and nothing was sent. If the app had already signed (its handoff then refused, e.g.
-//     `wallet_reset`), the hold still counts: a safety rule, and the note says so plainly.
+// What one attempt is known to have done ON-CHAIN, independent of how the cap recorded it
+// (Codex review 6437e5c8 #3: the accounting status and the execution outcome are separate facts).
+// Only typed signals set it, never free-text error matching:
+//   - SUCCEEDED: the dispatch succeeded;
+//   - NOT_SUBMITTED: the failure came back from the sign step, so Node never received signed bytes
+//     and did not submit this attempt;
+//   - SLIPPAGE_FAILED: the burner's broadcast callback positively identified a terminal on-chain
+//     slippage failure (Jupiter Ultra `status: 'Failed'` with a slippage code), so only fees moved;
+//   - UNKNOWN: anything else (an RPC or timeout error, an untyped failure): it may have landed.
+const SUCCEEDED = 'succeeded';
+const NOT_SUBMITTED = 'not_submitted';
+const SLIPPAGE_FAILED = 'slippage_failed';
+const UNKNOWN = 'unknown';
+
+/** The execution outcome of one dispatch result (see above). */
+function attemptOutcome(dispatchResult) {
+    if (!dispatchResult) return UNKNOWN;
+    if (dispatchResult.ok === true) return SUCCEEDED;
+    if (dispatchResult.capStage === 'sign') return NOT_SUBMITTED;
+    if (dispatchResult.executionOutcome === SLIPPAGE_FAILED) return SLIPPAGE_FAILED;
+    return UNKNOWN;
+}
+
+// What the agent should say about ONE dispatch.
+//   - `stage: 'sign'`: the failure came back from the SIGN step, so this attempt was not
+//     submitted. If the app had already signed (its handoff then refused, e.g. `wallet_reset`),
+//     the hold still counts: a safety rule, and the note says so plainly.
 //   - otherwise a failure came after the bytes left: a counted one may have landed, and an
-//     unconfirmed one is never a reason to send again, unless the failure itself is definite
-//     (`definiteFailure`: a swap attempt Jupiter reports failed on-chain), where only the cap
-//     record is in doubt.
-function capAccountingNote(accounting, ok, { stage = null, definiteFailure = false } = {}) {
+//     unconfirmed one is never a reason to send again.
+function capAccountingNote(accounting, ok, { stage = null } = {}) {
     if (stage === 'sign') {
         if (accounting === COUNTED) {
-            return 'Nothing was sent: the burner discarded the signed transaction. Because it had ' +
-                'already signed it, its amount still counts against today\'s burner cap until the ' +
-                'next UTC day (a safety rule).';
+            return 'This attempt was not submitted: the burner discarded the signed transaction. ' +
+                'Because it had already signed it, its amount still counts against today\'s burner ' +
+                'cap until the next UTC day (a safety rule).';
         }
         if (accounting === UNCONFIRMED) {
-            return 'Nothing was sent. The burner did not confirm how this attempt was recorded ' +
+            return 'This attempt was not submitted. The burner did not confirm how it was recorded ' +
                 'against today\'s cap, so the amount may still be held against the cap until it clears.';
         }
         return null;
     }
     if (accounting === UNCONFIRMED) {
-        if (definiteFailure) {
-            return 'This attempt failed on-chain (nothing moved but network fees); only how it was ' +
-                'recorded against today\'s burner cap is unconfirmed, and the amount may still be ' +
-                'held against the cap until it clears.';
-        }
         return 'The burner did not confirm how this spend was recorded against today\'s cap. ' +
             'The amount may still be held against the cap until it clears. Do not send it again: ' +
             'check the wallet balance or recent transactions first.';
@@ -79,14 +95,27 @@ function capAccountingFields(dispatchResult) {
     return out;
 }
 
+// How one failed attempt is described, from its typed outcome only.
+function _describeFailedAttempt(a) {
+    if (a.outcome === SLIPPAGE_FAILED) return `attempt ${a.attempt} failed on-chain (nothing moved but network fees)`;
+    if (a.outcome === NOT_SUBMITTED) return `attempt ${a.attempt} was not submitted`;
+    return `attempt ${a.attempt} may or may not have gone through`;
+}
+
+function _capitalize(t) { return t.charAt(0).toUpperCase() + t.slice(1); }
+
 /**
- * Roll up a list of per-attempt `{ attempt, accounting, atomic, capName }` (the swap retry loop)
- * into the tool result: `capAccountingAttempts` plus one summary `capAccounting` — 'unconfirmed'
- * if ANY attempt was unconfirmed, else 'counted' if any attempt counted, else 'not_counted'.
- * `atomic` is in the unit of `capName` (lamports for `.sol`, USDC micro-units for `.usdc`).
- * `definiteFailure`: the tool's final failure is a definite on-chain one (retryable slippage).
+ * Roll up a list of per-attempt `{ attempt, accounting, outcome, atomic, capName }` (the swap retry
+ * loop) into the tool result: `capAccountingAttempts` plus one summary `capAccounting` —
+ * 'unconfirmed' if ANY attempt was unconfirmed, else 'counted' if any attempt counted, else
+ * 'not_counted'. `atomic` is in the unit of `capName` (lamports for `.sol`, USDC micro-units for
+ * `.usdc`); `outcome` is the attempt's typed execution outcome ([attemptOutcome]).
+ *
+ * The note never states more than the outcomes say: a failure is "on-chain, only fees moved" only
+ * for a typed slippage outcome, and "not submitted" only for a sign-step failure. Anything else keeps
+ * the check-before-resubmitting caution.
  */
-function summarizeAttempts(attempts, ok, { definiteFailure = false } = {}) {
+function summarizeAttempts(attempts, ok) {
     if (!Array.isArray(attempts) || attempts.length === 0) return {};
     let summary = NOT_COUNTED;
     if (attempts.some(a => a.accounting === UNCONFIRMED)) summary = UNCONFIRMED;
@@ -95,26 +124,29 @@ function summarizeAttempts(attempts, ok, { definiteFailure = false } = {}) {
     const countedFailures = attempts.filter((a, i) => a.accounting === COUNTED && !(ok === true && i === attempts.length - 1));
     let note = null;
     const last = attempts[attempts.length - 1];
+    const earlierUnconfirmed = attempts.slice(0, -1).filter(a => a.accounting === UNCONFIRMED);
+    const earlierSentence = earlierUnconfirmed.length === 0 ? '' :
+        ` ${_capitalize(earlierUnconfirmed.map(_describeFailedAttempt).join('; '))}; how ` +
+        `${earlierUnconfirmed.length === 1 ? 'it was' : 'they were'} recorded against today\'s burner cap is ` +
+        'unconfirmed, and the amount may still be held against the cap until it clears.';
     if (summary === UNCONFIRMED && ok === true && last.accounting === UNCONFIRMED) {
         // The swap WENT THROUGH; only recording it against the cap is unconfirmed (its commit).
         note = 'The swap went through, but the burner did not confirm it recorded the amount against ' +
-            'today\'s cap; the amount may still be held against the cap until it clears. Do not repeat the swap.';
-        const earlierUnconfirmed = attempts.slice(0, -1).filter(a => a.accounting === UNCONFIRMED).length;
-        if (earlierUnconfirmed > 0) {
-            note += earlierUnconfirmed === 1
-                ? ' An earlier attempt also failed on-chain (nothing moved but network fees), and how it was ' +
-                  'recorded against the cap is unconfirmed too.'
-                : ` ${earlierUnconfirmed} earlier attempts also failed on-chain (nothing moved but network fees), ` +
-                  'and how they were recorded against the cap is unconfirmed too.';
-        }
+            'today\'s cap; the amount may still be held against the cap until it clears. Do not repeat the swap.' +
+            earlierSentence;
     } else if (summary === UNCONFIRMED && ok === true) {
-        // The swap went through; an EARLIER attempt (a retried on-chain failure) is the one in doubt.
-        note = 'The swap went through. An earlier attempt failed on-chain (nothing moved but network fees); ' +
-            'only how it was recorded against today\'s burner cap is unconfirmed, and its amount may still be ' +
-            'held against the cap until it clears.';
+        // The swap went through; an EARLIER failed attempt is the one in doubt.
+        note = 'The swap went through.' + earlierSentence;
     } else if (summary === UNCONFIRMED) {
-        // Retried attempts fail on-chain (slippage); a final failure may not (a timeout).
-        note = capAccountingNote(UNCONFIRMED, ok, { definiteFailure });
+        // The swap failed. Only when every unconfirmed attempt is KNOWN not to have moved principal
+        // (typed slippage failure, or not submitted) may the note drop the no-resend caution.
+        const unconfirmed = attempts.filter(a => a.accounting === UNCONFIRMED);
+        const known = unconfirmed.every(a => a.outcome === SLIPPAGE_FAILED || a.outcome === NOT_SUBMITTED);
+        note = known
+            ? `${_capitalize(unconfirmed.map(_describeFailedAttempt).join('; '))}; only how ` +
+              `${unconfirmed.length === 1 ? 'it was' : 'they were'} recorded against today\'s burner cap is ` +
+              'unconfirmed, and the amount may still be held against the cap until it clears.'
+            : capAccountingNote(UNCONFIRMED, false);
     } else if (countedFailures.length > 0) {
         // A failed attempt that was signed counts: say so, so the cap drop isn't a surprise.
         note = countedFailures.length === 1
@@ -130,6 +162,11 @@ module.exports = {
     COUNTED,
     NOT_COUNTED,
     UNCONFIRMED,
+    SUCCEEDED,
+    NOT_SUBMITTED,
+    SLIPPAGE_FAILED,
+    UNKNOWN,
+    attemptOutcome,
     accountingFromBridge,
     capAccountingNote,
     capAccountingFields,

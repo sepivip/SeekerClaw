@@ -9,9 +9,9 @@
 //      success), the sign-stage note says "nothing was sent", an unconfirmed commit keeps the
 //      success (Codex decision 3) and every unconfirmed answer logs a WARN.
 //   C. releaseReservation / commitReservation (shared with agent_pay): the caller's log prefix.
-//   D. Cancels reserve under the cancel name (Codex decision 1); other zero-cap signs don't.
-//   E. summarizeAttempts (the swap retry): the summary and a note that never contradicts the
-//      outcome (Codex review of PR #479: a successful swap is never "failed on-chain").
+//   D. Cancels keep the Part 1 reservation (the cancel-after-reset exception is deferred).
+//   E. summarizeAttempts (the swap retry): notes follow each attempt's TYPED execution outcome
+//      (Codex 6437e5c8 #3); a successful swap is never "failed on-chain".
 //   F. Dust (Codex decision 2): one conversion for routing and execution; an amount that can't be
 //      read exactly is invalid_amount at routeFor, at the gate (burner or not) and in dispatch.
 //
@@ -107,7 +107,7 @@ const RESEND_INVITE = /\b(try again|retry|resend|send it again)\b/i;
     });
 
     console.log('B. routeAndSign — every burner exit after the reservation');
-    await check('sign error after Kotlin signed (wallet_reset) → counted, stage sign, note: nothing was sent', async () => {
+    await check('sign error after Kotlin signed (wallet_reset) → counted, stage sign, note: this attempt was not submitted', async () => {
         burnerSign = async () => ({ error: 'wallet_reset', reason: 'x' });
         bridgeImpl['/burner/release'] = { ok: true, counted: true };
         const r = await run(okBroadcast);
@@ -118,7 +118,7 @@ const RESEND_INVITE = /\b(try again|retry|resend|send it again)\b/i;
         assert.strictEqual(r.capName, 'burner.pertx.sol');
         const f = dispatch.forwardDispatchError(r);
         assert.strictEqual(f.capAccounting, 'counted');
-        assert.match(f.capAccountingNote, /Nothing was sent/);
+        assert.match(f.capAccountingNote, /This attempt was not submitted/);
         assert.doesNotMatch(f.capAccountingNote, /may or may not have landed/);
         assert.strictEqual(r.capAtomic !== undefined && f.capAtomic, undefined, 'capAtomic stays internal');
     });
@@ -143,7 +143,7 @@ const RESEND_INVITE = /\b(try again|retry|resend|send it again)\b/i;
         const r = await run(okBroadcast);
         assert.strictEqual(r.capAccounting, 'unconfirmed');
         assert.ok(warns().some(w => w.startsWith('[wallet/dispatch] release(res-1) failed: bridge down')), warns().join('\n'));
-        assert.match(dispatch.forwardDispatchError(r).capAccountingNote, /Nothing was sent/);
+        assert.match(dispatch.forwardDispatchError(r).capAccountingNote, /This attempt was not submitted/);
     });
     await check('broadcast error after signing → counted (it may have landed)', async () => {
         bridgeImpl['/burner/release'] = { ok: true, counted: true };
@@ -209,15 +209,15 @@ const RESEND_INVITE = /\b(try again|retry|resend|send it again)\b/i;
         assert.strictEqual(await dispatch.releaseReservation(null, 'x'), 'unconfirmed');
     });
 
-    console.log('D. cancel reservations (Codex decision 1)');
-    await check('signCancelViaBurner reserves burner.cancel.sol with a zero amount, and releases it', async () => {
+    console.log('D. cancels (the cancel-after-reset exception is deferred: Part 1 behaviour)');
+    await check('signCancelViaBurner reserves a zero amount under the SOL per-tx cap name, and releases it', async () => {
         bridgeImpl['/burner/release'] = { ok: true, counted: false };
         const r = await dispatch.signCancelViaBurner({ unsignedTxBase64: 'CANCEL', broadcast: okBroadcast, flowName: 'v1_cancel' });
         assert.strictEqual(r.ok, true);
         const res = bridgeCalls.find(c => c.endpoint === '/burner/reserve');
-        assert.deepStrictEqual([res.body.name, res.body.atomicAmount], ['burner.cancel.sol', '0']);
-        assert.strictEqual(res.body.name, dispatch.CANCEL_CAP_NAME);
+        assert.deepStrictEqual([res.body.name, res.body.atomicAmount], ['burner.pertx.sol', '0']);
         assert.ok(bridgeCalls.some(c => c.endpoint === '/burner/release'));
+        assert.strictEqual(dispatch.CANCEL_CAP_NAME, undefined, 'no cancel reservation name is exported');
     });
     await check('a successful cancel whose release is not confirmed logs the success-path label, not a failure', async () => {
         bridgeImpl['/burner/release'] = { ok: true };
@@ -226,65 +226,77 @@ const RESEND_INVITE = /\b(try again|retry|resend|send it again)\b/i;
         assert.ok(warns().some(w => w.startsWith('[v1_cancel] release after successful cancel not confirmed')), warns().join('\n'));
         assert.ok(!warns().some(w => w.startsWith('[wallet/dispatch] release(')));
     });
-    await check('signZeroCapTxViaBurner: purpose cancel → cancel name; default → a per-tx cap name', async () => {
+    await check('signZeroCapTxViaBurner reserves under a per-tx cap name, and ignores an unknown purpose argument', async () => {
         await dispatch.signZeroCapTxViaBurner({ unsignedTxBase64: 'T', flowName: 'v2_cancel', purpose: 'cancel' });
-        assert.strictEqual(bridgeCalls.find(c => c.endpoint === '/burner/reserve').body.name, 'burner.cancel.sol');
-        reset();
-        await dispatch.signZeroCapTxViaBurner({ unsignedTxBase64: 'T', flowName: 'v2_auth' });
         assert.strictEqual(bridgeCalls.find(c => c.endpoint === '/burner/reserve').body.name, 'burner.pertx.sol');
     });
 
-    console.log('E. summarizeAttempts (the swap retry)');
-    const A = (attempt, accounting) => ({ attempt, accounting, atomic: '1000', capName: 'burner.pertx.sol' });
-    await check('two counted failed attempts then a counted success → counted, a plural note', async () => {
-        const s = acct.summarizeAttempts([A(1, 'counted'), A(2, 'counted'), A(3, 'counted')], true);
-        assert.strictEqual(s.capAccounting, 'counted');
-        assert.strictEqual(s.capAccountingAttempts.length, 3);
-        assert.match(s.capAccountingNote, /^2 attempts were signed before they failed/);
+    console.log('E. summarizeAttempts (the swap retry): notes follow each attempt\'s TYPED outcome');
+    const A = (attempt, accounting, outcome) => ({ attempt, accounting, outcome, atomic: '1000', capName: 'burner.pertx.sol' });
+    await check('attemptOutcome: only typed signals (ok, sign stage, the callback\'s slippage outcome); free text is unknown', async () => {
+        assert.strictEqual(acct.attemptOutcome({ ok: true }), 'succeeded');
+        assert.strictEqual(acct.attemptOutcome({ ok: false, capStage: 'sign' }), 'not_submitted');
+        assert.strictEqual(acct.attemptOutcome({ ok: false, executionOutcome: 'slippage_failed' }), 'slippage_failed');
+        assert.strictEqual(acct.attemptOutcome({ ok: false, reason: '0x1771 SlippageToleranceExceeded' }), 'unknown');
+        assert.strictEqual(acct.attemptOutcome(null), 'unknown');
     });
-    await check('one counted failed attempt → the singular note', async () => {
-        const s = acct.summarizeAttempts([A(1, 'counted'), A(2, 'counted')], true);
-        assert.match(s.capAccountingNote, /^One attempt was signed before it failed/);
+    await check('counted failed attempts then a success → counted, singular / plural note', async () => {
+        const one = acct.summarizeAttempts([A(1, 'counted', 'slippage_failed'), A(2, 'counted', 'succeeded')], true);
+        assert.strictEqual(one.capAccounting, 'counted');
+        assert.match(one.capAccountingNote, /^One attempt was signed before it failed/);
+        const two = acct.summarizeAttempts([A(1, 'counted', 'slippage_failed'), A(2, 'counted', 'slippage_failed'), A(3, 'counted', 'succeeded')], true);
+        assert.match(two.capAccountingNote, /^2 attempts were signed before they failed/);
     });
     await check('a successful swap whose own commit is unconfirmed is NEVER called a failed transaction', async () => {
-        for (const atts of [[A(1, 'unconfirmed')], [A(1, 'counted'), A(2, 'unconfirmed')]]) {
-            const s = acct.summarizeAttempts(atts, true);
-            assert.strictEqual(s.capAccounting, 'unconfirmed');
-            assert.match(s.capAccountingNote, /^The swap went through/);
-            assert.doesNotMatch(s.capAccountingNote, /failed on-chain|nothing moved/);
-            assert.match(s.capAccountingNote, /Do not repeat the swap/);
-        }
+        const s1 = acct.summarizeAttempts([A(1, 'unconfirmed', 'succeeded')], true);
+        assert.match(s1.capAccountingNote, /^The swap went through, but the burner did not confirm/);
+        assert.match(s1.capAccountingNote, /Do not repeat the swap\.$/);
+        assert.doesNotMatch(s1.capAccountingNote, /failed on-chain|not submitted/);
     });
-    await check('a successful swap whose own commit AND an earlier attempt are unconfirmed → the note names both', async () => {
-        const s = acct.summarizeAttempts([A(1, 'unconfirmed'), A(2, 'unconfirmed')], true);
-        assert.match(s.capAccountingNote, /^The swap went through, but the burner did not confirm/);
-        assert.match(s.capAccountingNote, /An earlier attempt also failed on-chain/);
-        const two = acct.summarizeAttempts([A(1, 'unconfirmed'), A(2, 'unconfirmed'), A(3, 'unconfirmed')], true);
-        assert.match(two.capAccountingNote, /2 earlier attempts also failed on-chain/);
-        const none = acct.summarizeAttempts([A(1, 'counted'), A(2, 'unconfirmed')], true);
-        assert.doesNotMatch(none.capAccountingNote, /earlier attempt/i, 'only an unconfirmed earlier attempt is mentioned');
+    await check('a successful swap with earlier unconfirmed attempts names each by its outcome', async () => {
+        const s2 = acct.summarizeAttempts([A(1, 'unconfirmed', 'slippage_failed'), A(2, 'unconfirmed', 'succeeded')], true);
+        assert.match(s2.capAccountingNote, /Do not repeat the swap\. Attempt 1 failed on-chain .*; how it was recorded/);
+        const s3 = acct.summarizeAttempts([A(1, 'unconfirmed', 'unknown'), A(2, 'counted', 'succeeded')], true);
+        assert.match(s3.capAccountingNote, /^The swap went through\. Attempt 1 may or may not have gone through/);
+        const s4 = acct.summarizeAttempts([A(1, 'unconfirmed', 'not_submitted'), A(2, 'unconfirmed', 'slippage_failed'), A(3, 'counted', 'succeeded')], true);
+        assert.match(s4.capAccountingNote, /Attempt 1 was not submitted; attempt 2 failed on-chain .*how they were recorded/);
     });
-    await check('a successful swap with an earlier unconfirmed failed attempt → went through, the earlier attempt is in doubt', async () => {
-        const s = acct.summarizeAttempts([A(1, 'unconfirmed'), A(2, 'counted')], true);
-        assert.match(s.capAccountingNote, /^The swap went through\. An earlier attempt failed on-chain/);
-    });
-    await check('a final definite (slippage) failure with an unconfirmed attempt → no "do not send" next to the retry advice', async () => {
-        const s = acct.summarizeAttempts([A(1, 'counted'), A(2, 'unconfirmed')], false, { definiteFailure: true });
-        assert.match(s.capAccountingNote, /failed on-chain/);
-        assert.doesNotMatch(s.capAccountingNote, /Do not send it again/);
-    });
-    await check('a final non-definite failure with an unconfirmed attempt → "Do not send it again"', async () => {
-        const s = acct.summarizeAttempts([A(1, 'unconfirmed')], false);
-        assert.match(s.capAccountingNote, /Do not send it again/);
+    await check('a failed swap drops the no-resend caution ONLY when every unconfirmed attempt is known not to have moved principal', async () => {
+        const known = acct.summarizeAttempts([A(1, 'counted', 'slippage_failed'), A(2, 'unconfirmed', 'slippage_failed')], false);
+        assert.match(known.capAccountingNote, /^Attempt 2 failed on-chain .*only how it was recorded/);
+        assert.doesNotMatch(known.capAccountingNote, /Do not send it again/);
+        const unknown = acct.summarizeAttempts([A(1, 'unconfirmed', 'slippage_failed'), A(2, 'unconfirmed', 'unknown')], false);
+        assert.match(unknown.capAccountingNote, /Do not send it again/);
     });
 
     console.log('F. dust (Codex decision 2)');
-    await check('one conversion: 5e-7 → "0.0000005"; a non-zero below 1e-20 never reads as 0; strings untouched', async () => {
+    await check('one conversion that never rounds: 5e-7 → "0.0000005"; its inexact neighbours keep every digit', async () => {
         assert.strictEqual(amountToDecimalString(5e-7), '0.0000005');
-        assert.strictEqual(numberToDecimalString(1e-30), '1e-30');
+        assert.strictEqual(amountToDecimalString(5.000000000000001e-7), '0.0000005000000000000001');
+        assert.strictEqual(amountToDecimalString(4.999999999999999e-7), '0.0000004999999999999999');
+        assert.strictEqual(numberToDecimalString(1e-30), '0.' + '0'.repeat(29) + '1', 'a tiny value is never read as 0');
+        assert.strictEqual(numberToDecimalString(1e-61), '1e-61', 'beyond the bound: left unparseable');
+        assert.strictEqual(numberToDecimalString(1e21), '1000000000000000000000');
         assert.strictEqual(amountToDecimalString(0), '0');
         assert.strictEqual(amountToDecimalString(' 1.5 '), '1.5');
         assert.strictEqual(amountToDecimalString(NaN), null);
+    });
+    await check('Codex 6437e5c8 #2: the neighbours of 5e-7 are invalid_amount on every SOL tool, 5e-7 itself is 500 lamports', async () => {
+        const { _decimalToAtomic } = require(path.join(BUNDLE, 'caps', 'preflight'));
+        assert.strictEqual(_decimalToAtomic(5e-7, 9), 500n);
+        for (const n of [5.000000000000001e-7, 4.999999999999999e-7, 1e-30]) {
+            assert.strictEqual(_decimalToAtomic(n, 9), null, String(n));
+            for (const [tool, args] of [['solana_send', { amount: n }], ['solana_swap', { inputToken: 'SOL', amount: n }],
+                ['jupiter_trigger_create', { inputToken: 'SOL', inputAmount: n }], ['jupiter_dca_create', { inputToken: 'SOL', amountPerCycle: n }]]) {
+                assert.strictEqual(_principalForTool(tool, args).invalidAmount, true, `${tool} ${n}`);
+            }
+        }
+    });
+    await check('preflight and execution read amounts through the SAME function (tools/solana.js imports caps/amount)', async () => {
+        const src = require('fs').readFileSync(path.join(BUNDLE, 'tools', 'solana.js'), 'utf8');
+        assert.match(src, /const \{ amountToDecimalString \} = require\('\.\.\/caps\/amount'\);/);
+        assert.doesNotMatch(src, /toFixed\(20\)|_setNumberToDecimalString/);
+        assert.strictEqual((src.match(/parseInputAmountToLamports\(amountToDecimalString\(/g) || []).length, 7, 'every execution parse goes through it');
     });
     await check('5e-7 SOL is 500 lamports for routing, on every SOL spend tool', async () => {
         const cases = [

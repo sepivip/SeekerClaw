@@ -310,67 +310,13 @@ class SignedHoldCountingTest {
         assertEquals("counted into the new day", "9000", rec.spentSol)
     }
 
-    // ------------------------------------------------------------------ cancel reservations (Codex decision 1)
-
-    private fun reserveName(name: String, amount: Long = 0) =
-        runBlocking { rig.enforcer.reserve(name, BigInteger.valueOf(amount)) }
-
-    @Test
-    fun `cancel reservation - allowed with every cap at 0, and only there with a zero amount`() {
-        assertEquals(com.seekerclaw.app.data.wallet.BurnerWalletLifecycle.Result.Ok, rig.lifecycle.import(BurnerRig.key(1), BurnerRig.pub(1)))
-        assertEquals("0", rig.record()!!.capPerTxSol)
-
-        assertTrue(reserveName(CapEnforcer.Names.CANCEL_SOL) is ReserveResult.Ok)
-        assertTrue(reserveName(CapEnforcer.Names.CANCEL_USDC) is ReserveResult.Ok)
-        assertEquals(ReserveResult.Rejected(Reasons.INVALID_AMOUNT), reserveName(CapEnforcer.Names.CANCEL_SOL, 1))
-        // An ordinary zero-amount reservation still needs a per-tx cap.
-        assertEquals(ReserveResult.Rejected(Reasons.BURNER_NOT_CONFIGURED), reserveName("burner.pertx.sol"))
-        // Only the two exact names: anything else is an ordinary cap name, and nothing is written.
-        assertEquals(ReserveResult.Rejected(Reasons.BURNER_NOT_CONFIGURED), reserveName("burner.cancel.x"))
-        assertEquals(ReserveResult.Rejected(Reasons.BURNER_NOT_CONFIGURED), reserveName("burner.cancel.foo.sol"))
-        assertTrue("the record stays readable", rig.ledger.readValidated() is ReservationLedger.Read.Present)
-    }
-
-    @Test
-    fun `cancel reservation - signs during a recovery hold, a spend does not`() {
-        rig.activeBurner()
-        rig.store.writeVerified(rig.record()!!.copy(spendBlockedUntilMs = rig.clock.get() + HOUR))
-        assertEquals(ReserveResult.Rejected(Reasons.RECOVERY_HOLD), rig.reserveResult())
-
-        val id = (reserveName(CapEnforcer.Names.CANCEL_SOL) as ReserveResult.Ok).reservationId
-        assertEquals(200, sign(id).httpStatus)
-        assertEquals(mapOf("ok" to true, "counted" to false), scrubbed(ep.handleReleaseInternal(id, "cancel_complete")))
-        assertEquals(BigInteger.ZERO, committedSol())
-    }
-
-    @Test
-    fun `cancel reservation - still refused for a wallet that is not active`() {
-        rig.activeBurner()
-        val base = rig.record()!!
-        rig.store.writeVerified(base.copy(lifecycle = Lifecycle.WIPING))
-        assertEquals(ReserveResult.Rejected(Reasons.LIFECYCLE_INCOMPLETE), reserveName(CapEnforcer.Names.CANCEL_SOL))
-        rig.store.writeVerified(base.copy(lifecycle = Lifecycle.RETIRED))
-        assertEquals(ReserveResult.Rejected(Reasons.BURNER_NOT_CONFIGURED), reserveName(CapEnforcer.Names.CANCEL_SOL))
-    }
-
-    @Test
-    fun `cancel reservation - can't sign a partially-signed (cosigned) transaction`() {
-        rig.activeBurner()
-        val id = (reserveName(CapEnforcer.Names.CANCEL_SOL) as ReserveResult.Ok).reservationId
-        val res = ep.signTransactionInner(id, ByteArray(16) { 1 }, allowPartiallySigned = true)
-        assertEquals(400, res.httpStatus)
-        assertEquals(ErrorCodes.INVALID_INPUT, res.body["error"])
-        assertEquals("the vault never signed", 0, rig.vault.signCount)
-        assertEquals("unmarked", false, rig.record()!!.pending.single { it.id == id }.signed)
-    }
-
     // ------------------------------------------------------------------ the write guard
 
     @Test
     fun `the ledger refuses to write a record its next read would call unreadable`() {
         rig.activeBurner()
         val before = rig.capsFile.readBytes()
-        val bad = rig.record()!!.copy(pending = listOf(PendingReservation("x", "burner.cancel.x", "0", 1, 2, signed = false)))
+        val bad = rig.record()!!.copy(pending = listOf(PendingReservation("x", "burner.bogus", "0", 1, 2, signed = false)))
         val tx = rig.ledger.transaction({ rig.clock.get() }) { _, _ -> Step(Change.Write(bad), Unit) }
         assertTrue("$tx", tx is TxResult.NotApplied)
         assertTrue("file unchanged", before.contentEquals(rig.capsFile.readBytes()))

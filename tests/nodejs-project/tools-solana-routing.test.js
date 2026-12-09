@@ -481,6 +481,105 @@ function _burnerOff() {
         assert.strictEqual(jupiterUltraOrderCalls, 1, 'must NOT re-quote on an ambiguous/transport failure');
     });
 
+    // ── BAT-1735 Part 2 (Codex 6437e5c8 #3): retries + accounting notes key on a TYPED outcome ──
+    const _attemptOutcomes = (r) => (r.capAccountingAttempts || []).map(a => `${a.attempt}:${a.outcome}:${a.accounting}`);
+    await check('BAT-1735: slippage then success → each attempt carries its typed outcome and accounting', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT' };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        bridgeResponses['/burner/commit'] = { ok: true, counted: true };
+        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', error: '0x1771 slippage' } : { status: 'Success', signature: 'ACCT-SIG' };
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.success, true, JSON.stringify(r));
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted', '2:succeeded:counted']);
+        assert.strictEqual(r.capAccounting, 'counted');
+        assert.strictEqual(r.capAccountingAttempts[0].capName, 'burner.pertx.sol');
+        assert.match(r.capAccountingNote, /^One attempt was signed before it failed/);
+    });
+    await check('BAT-1735: success whose earlier slippage attempt is unconfirmed → "went through", attempt 1 named as failed on-chain', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct2' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT2' };
+        bridgeResponses['/burner/release'] = { ok: true };   // no counted flag → unconfirmed
+        bridgeResponses['/burner/commit'] = { ok: true, counted: true };
+        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', error: '0x1771 slippage' } : { status: 'Success', signature: 'ACCT2-SIG' };
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.capAccounting, 'unconfirmed');
+        assert.match(r.capAccountingNote, /^The swap went through\. Attempt 1 failed on-chain/);
+    });
+    await check('BAT-1735: a successful swap whose commit is unconfirmed is never described as failed', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct3' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT3' };
+        bridgeResponses['/burner/commit'] = { error: 'ledger_busy', accounting: 'unconfirmed' };
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.success, true);
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:succeeded:unconfirmed']);
+        assert.match(r.capAccountingNote, /^The swap went through, but the burner did not confirm/);
+        assert.doesNotMatch(r.capAccountingNote, /failed on-chain|not submitted/);
+    });
+    await check('BAT-1735: exhausted slippage with unconfirmed releases → retry advice stands, no "do not send" contradiction', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct4' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT4' };
+        bridgeResponses['/burner/release'] = { ok: true };
+        mockUltraExecuteFn = () => ({ status: 'Failed', error: 'SlippageToleranceExceeded (0x1771)' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.retryable, true);
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:unconfirmed', '2:slippage_failed:unconfirmed', '3:slippage_failed:unconfirmed']);
+        assert.match(r.capAccountingNote, /^Attempt 1 failed on-chain .*; attempt 3 failed on-chain .*; only how they were recorded/);
+        assert.doesNotMatch(r.capAccountingNote, /Do not send it again/);
+    });
+    await check('BAT-1735: an ambiguous execution error (throw) → no retry, outcome unknown, the no-resend caution stays', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct5' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT5' };
+        bridgeResponses['/burner/release'] = { ok: true };
+        mockUltraExecuteFn = () => { throw new Error('network timeout — 0x1771 in the log'); };
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.ok(!r.retryable);
+        assert.strictEqual(jupiterUltraOrderCalls, 1, 'no new transaction after an ambiguous execution');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:unconfirmed']);
+        assert.match(r.capAccountingNote, /Do not send it again/);
+    });
+    await check('BAT-1735: Jupiter status Failed WITHOUT a slippage code (e.g. a timeout code) → unknown, no retry', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct6' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT6' };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        mockUltraExecuteFn = () => ({ status: 'Failed', error: '{"code":-1006,"message":"attempted but has timed out"}' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.ok(!r.retryable);
+        assert.strictEqual(jupiterUltraOrderCalls, 1);
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:counted']);
+        assert.match(r.capAccountingNote, /may or may not have landed|signed before it failed/);
+    });
+    await check('BAT-1735: a slippage-looking reason from a NON-execution failure (the sign step) never drives a retry', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct7' };
+        bridgeResponses['/burner/sign-transaction'] = { error: 'sign_failed', reason: 'SlippageToleranceExceeded 0x1771' };
+        bridgeResponses['/burner/release'] = { ok: true, counted: false };
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.ok(r.error, JSON.stringify(r));
+        assert.ok(!r.retryable, 'free text is not a typed outcome');
+        assert.strictEqual(jupiterUltraOrderCalls, 1, 'no re-quote');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:not_submitted:not_counted']);
+    });
+    await check('BAT-1735: a quote failure AFTER a counted slippage attempt still reports that attempt', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct8' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT8' };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        mockUltraOrderFn = (n) => { if (n === 2) throw new Error('Jupiter order unavailable'); return { transaction: _defaultUltraOrderTx(), requestId: 'q-' + n }; };
+        mockUltraExecuteFn = () => ({ status: 'Failed', error: '0x1771 slippage' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.ok(r.error, JSON.stringify(r));
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted']);
+        assert.strictEqual(r.capAccounting, 'counted');
+        assert.match(r.capAccountingNote, /^One attempt was signed before it failed/);
+    });
+
     await check('BAT-1061/1062: ai.js carries the swap-slippage + conversion-quote retry doors (drift guard)', () => {
         const src = require('fs').readFileSync(path.join(BUNDLE, 'ai.js'), 'utf8');
         assert.match(src, /BAT-1061/, 'ai.js must carry the BAT-1061 slippage door');

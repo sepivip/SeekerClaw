@@ -68,21 +68,6 @@ class CapEnforcer internal constructor(
         const val MAIN_THREAD = "ledger_main_thread"
     }
 
-    /**
-     * BAT-1735 (Codex decision, PR #477): the zero-amount CANCEL reservation names. Node uses them
-     * only to cancel a burner-owned order (ownership checked first) and for the zero-value auth that
-     * cancel needs. They are allowed during a recovery hold and with every cap at 0, so the user can
-     * still cancel an open order after resetting the spending record. They never carry an amount,
-     * and they can't sign a partially-signed (cosigned) transaction. Only these two exact names
-     * qualify; anything else is an ordinary cap name.
-     */
-    object Names {
-        const val CANCEL_SOL = "burner.cancel.sol"
-        const val CANCEL_USDC = "burner.cancel.usdc"
-
-        fun isCancel(name: String?): Boolean = name == CANCEL_SOL || name == CANCEL_USDC
-    }
-
     /** `/burner/status` `ledger` values (BAT-1735 §2). Only [OK] and [RETIRED] allow routing. */
     object LedgerStatus {
         const val OK = "ok"
@@ -111,8 +96,8 @@ class CapEnforcer internal constructor(
     }
 
     sealed class MarkResult {
-        /** Durably marked signed under [generation]; the caller may sign. [name] is its cap name. */
-        data class Marked(val generation: String, val name: String = "") : MarkResult()
+        /** Durably marked signed under [generation]; the caller may sign. */
+        data class Marked(val generation: String) : MarkResult()
         object NotFound : MarkResult()
         object NotPending : MarkResult()
         object Expired : MarkResult()
@@ -260,9 +245,9 @@ class CapEnforcer internal constructor(
         atomicAmount: BigInteger,
         ttlMs: Long = 60_000L,
     ): ReserveResult {
-        // Zero-amount reservations skip the cap math. An ordinary cap name still needs a per-tx cap
-        // above 0; a cancel name ([Names.isCancel]) needs only an active wallet (BAT-1735).
-        // Negative amounts are rejected.
+        // Zero-amount reservations are valid for cancel flows (Jupiter trigger/DCA cancel): they
+        // are ownership-gated, not principal-gated, so they skip the cap math but still need a
+        // configured burner. Negative amounts are rejected.
         if (atomicAmount < BigInteger.ZERO) return ReserveResult.Rejected(Reasons.INVALID_AMOUNT)
         val tx = ledger.transaction(clock) { read, now ->
             refusalFor(read)?.let { return@transaction Step(Change.None, ReserveResult.Rejected(it)) }
@@ -283,12 +268,6 @@ class CapEnforcer internal constructor(
         now: Long,
     ): Step<ReserveResult> {
         fun reject(reason: String) = Step<ReserveResult>(Change.None, ReserveResult.Rejected(reason))
-        if (Names.isCancel(name)) {
-            // A cancel moves no principal: no cap or hold applies. What still applies: an active
-            // wallet (checked by the caller) and the burner-policy check on what it signs.
-            if (atomicAmount.signum() != 0) return reject(Reasons.INVALID_AMOUNT)
-            return appendReservation(state, name, atomicAmount, ttlMs, now)
-        }
         // "0" (unset) means the burner can't spend this asset.
         val perTxCap = perTxCapFor(state, name)
         if (perTxCap == null || perTxCap.signum() == 0) return reject(Reasons.BURNER_NOT_CONFIGURED)
@@ -350,7 +329,7 @@ class CapEnforcer internal constructor(
                         entry.signed != false -> MarkResult.AlreadySigned
                         s.lifecycle != Lifecycle.ACTIVE || entry.generation != s.generation -> MarkResult.WalletReset
                         entry.expiresAtMs <= now -> MarkResult.Expired
-                        else -> MarkResult.Marked(s.generation!!, entry.name)
+                        else -> MarkResult.Marked(s.generation!!)
                     }
                 }
             }
