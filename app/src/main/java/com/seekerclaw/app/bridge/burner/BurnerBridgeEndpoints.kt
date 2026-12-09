@@ -455,6 +455,7 @@ class BurnerBridgeEndpoints internal constructor(
      */
     @androidx.annotation.VisibleForTesting
     internal fun signTransactionInner(reservationId: String, txBytes: ByteArray, allowPartiallySigned: Boolean = false): EndpointResult {
+        val signStartedNs = System.nanoTime()
         return runBlocking {
             val generation = when (val m = capEnforcer.markSigned(reservationId)) {
                 is CapEnforcer.MarkResult.Marked -> m.generation
@@ -485,7 +486,15 @@ class BurnerBridgeEndpoints internal constructor(
             }
             beforeHandoffForTest?.invoke(reservationId)
 
-            when (val h = capEnforcer.handoff(reservationId, generation)) {
+            val handoff = capEnforcer.handoff(reservationId, generation)
+            // BAT-1735 §5: mark → KeyVault sign → handoff, against Node's 15 s sign timeout (logcat only).
+            try {
+                android.util.Log.i(
+                    com.seekerclaw.app.data.caps.ReservationLedger.TIMING_TAG,
+                    "sign total=${(System.nanoTime() - signStartedNs) / 1_000_000}ms handoff=${handoff.javaClass.simpleName}",
+                )
+            } catch (_: Throwable) { /* diagnostic only */ }
+            when (val h = handoff) {
                 CapEnforcer.HandoffResult.Ok -> {
                     val signedB64 = android.util.Base64.encodeToString(signed, android.util.Base64.NO_WRAP)
                     EndpointResult(200, mapOf("signedTxBase64" to signedB64))
