@@ -428,7 +428,7 @@ function _burnerOff() {
         bridgeResponses['/burner/release'] = { ok: true };
         bridgeResponses['/burner/commit'] = { ok: true };
         mockUltraExecuteFn = (n) => n === 1
-            ? { status: 'Failed', error: '0x1771 slippage tolerance exceeded' }
+            ? { status: 'Failed', signature: 'FAILED-ATTEMPT-SIG', slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' }
             : { status: 'Success', signature: 'ULTRA-SIG-RETRY' };
         const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         if (r.error) throw new Error(`unexpected error: ${JSON.stringify(r)}`);
@@ -458,7 +458,7 @@ function _burnerOff() {
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-exhaust' };
         bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-EXHAUST' };
         bridgeResponses['/burner/release'] = { ok: true };
-        mockUltraExecuteFn = () => ({ status: 'Failed', error: 'SlippageToleranceExceeded (0x1771)' });
+        mockUltraExecuteFn = () => ({ status: 'Failed', signature: 'FAILED-ATTEMPT-SIG', slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' });
         const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         assert.strictEqual(r.error, 'execute_failed');
         assert.strictEqual(r.retryable, true, 'exhausted slippage → retryable:true');
@@ -489,7 +489,7 @@ function _burnerOff() {
         bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT' };
         bridgeResponses['/burner/release'] = { ok: true, counted: true };
         bridgeResponses['/burner/commit'] = { ok: true, counted: true };
-        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', error: '0x1771 slippage' } : { status: 'Success', signature: 'ACCT-SIG' };
+        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', signature: 'FAILED-ATTEMPT-SIG', slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' } : { status: 'Success', signature: 'ACCT-SIG' };
         const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         assert.strictEqual(r.success, true, JSON.stringify(r));
         assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted', '2:succeeded:counted']);
@@ -503,7 +503,7 @@ function _burnerOff() {
         bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT2' };
         bridgeResponses['/burner/release'] = { ok: true };   // no counted flag → unconfirmed
         bridgeResponses['/burner/commit'] = { ok: true, counted: true };
-        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', error: '0x1771 slippage' } : { status: 'Success', signature: 'ACCT2-SIG' };
+        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', signature: 'FAILED-ATTEMPT-SIG', slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' } : { status: 'Success', signature: 'ACCT2-SIG' };
         const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         assert.strictEqual(r.capAccounting, 'unconfirmed');
         assert.match(r.capAccountingNote, /^The swap went through\. Attempt 1 failed on-chain/);
@@ -524,7 +524,7 @@ function _burnerOff() {
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct4' };
         bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT4' };
         bridgeResponses['/burner/release'] = { ok: true };
-        mockUltraExecuteFn = () => ({ status: 'Failed', error: 'SlippageToleranceExceeded (0x1771)' });
+        mockUltraExecuteFn = () => ({ status: 'Failed', signature: 'FAILED-ATTEMPT-SIG', slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' });
         const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         assert.strictEqual(r.retryable, true);
         assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:unconfirmed', '2:slippage_failed:unconfirmed', '3:slippage_failed:unconfirmed']);
@@ -548,12 +548,65 @@ function _burnerOff() {
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct6' };
         bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT6' };
         bridgeResponses['/burner/release'] = { ok: true, counted: true };
-        mockUltraExecuteFn = () => ({ status: 'Failed', error: '{"code":-1006,"message":"attempted but has timed out"}' });
+        // Jupiter's documented timeout result: code -1006, slot "0", with a diagnostic that mentions slippage.
+        mockUltraExecuteFn = () => ({ status: 'Failed', signature: 'TIMEOUT-SIG', slot: '0', code: -1006, error: 'Slippage tolerance exceeded: the submitted transaction has been attempted but has timed out' });
         const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         assert.ok(!r.retryable);
         assert.strictEqual(jupiterUltraOrderCalls, 1);
         assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:counted']);
         assert.match(r.capAccountingNote, /may or may not have landed|signed before it failed/);
+    });
+    await check('BAT-1735 (Codex 8d294b14): slippage TEXT without the structured code never drives a retry', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-txt' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-TXT' };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        mockUltraExecuteFn = () => ({ status: 'Failed', error: 'SlippageToleranceExceeded (0x1771) custom program error: 6001' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.ok(!r.retryable);
+        assert.strictEqual(jupiterUltraOrderCalls, 1, 'no new transaction on text alone');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:counted']);
+    });
+    await check('BAT-1735 (Codex 8d294b14): code 6001 without landing evidence (slot "0" / no signature) stays unknown', async () => {
+        for (const ex of [
+            { status: 'Failed', signature: 'S', slot: '0', code: 6001, error: 'Slippage tolerance exceeded' },
+            { status: 'Failed', slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' },
+            { status: 'Failed', signature: 'S', slot: '368661931', code: 6002, error: 'Slippage tolerance exceeded' },
+        ]) {
+            _burnerOn();
+            jupiterUltraOrderCalls = 0;
+            bridgeResponses['/burner/reserve'] = { reservationId: 'res-ev' };
+            bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-EV' };
+            bridgeResponses['/burner/release'] = { ok: true, counted: true };
+            mockUltraExecuteFn = () => ex;
+            const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+            assert.ok(!r.retryable, JSON.stringify(ex));
+            assert.strictEqual(jupiterUltraOrderCalls, 1, JSON.stringify(ex));
+            assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:counted'], JSON.stringify(ex));
+        }
+    });
+    await check('BAT-1735 (Codex 8d294b14): a signature WITHOUT status "Success" is not a success — unknown, caution, no retry', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-nosucc' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-NOSUCC' };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        mockUltraExecuteFn = () => ({ signature: 'MAYBE-SIG', code: -1001, error: 'Unknown error' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.error, 'execute_unconfirmed', JSON.stringify(r));
+        assert.notStrictEqual(r.success, true);
+        assert.ok(!r.retryable);
+        assert.strictEqual(jupiterUltraOrderCalls, 1);
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:counted']);
+        assert.match(r.reason, /may or may not have gone through/);
+        assert.ok(!bridgeCalls.some(c => c.endpoint === '/burner/commit'), 'never committed as a success');
+    });
+    await check('BAT-1735: _isConfirmedSlippageFailure reads only structured fields', async () => {
+        const f = tools._isConfirmedSlippageFailure;
+        assert.strictEqual(f({ status: 'Failed', signature: 'S', slot: '368661931', code: 6001 }), true);
+        assert.strictEqual(f({ status: 'Failed', signature: 'S', slot: 368661931, code: '6017' }), true);
+        assert.strictEqual(f({ status: 'Failed', signature: 'S', slot: '368661931', code: -1006, error: 'Slippage tolerance exceeded' }), false);
+        assert.strictEqual(f({ status: 'Success', signature: 'S', slot: '1', code: 6001 }), false);
+        assert.strictEqual(f(null), false);
     });
     await check('BAT-1735: a slippage-looking reason from a NON-execution failure (the sign step) never drives a retry', async () => {
         _burnerOn();
@@ -572,7 +625,7 @@ function _burnerOff() {
         bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-ACCT8' };
         bridgeResponses['/burner/release'] = { ok: true, counted: true };
         mockUltraOrderFn = (n) => { if (n === 2) throw new Error('Jupiter order unavailable'); return { transaction: _defaultUltraOrderTx(), requestId: 'q-' + n }; };
-        mockUltraExecuteFn = () => ({ status: 'Failed', error: '0x1771 slippage' });
+        mockUltraExecuteFn = () => ({ status: 'Failed', signature: 'FAILED-ATTEMPT-SIG', slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' });
         const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         assert.ok(r.error, JSON.stringify(r));
         assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted']);
@@ -1394,7 +1447,7 @@ function _burnerOff() {
         const readable = jupiterUltraOrderResponse;
         mockUltraOrderFn = (n) => n === 1 ? { ...readable, priceImpact: undefined, priceImpactPct: undefined } : readable;
         bridgeResponses['/burner/release'] = { ok: true };
-        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', error: '0x1771 slippage' } : { status: 'Success', signature: 'MIXED-SIG' };
+        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', signature: 'FAILED-ATTEMPT-SIG', slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' } : { status: 'Success', signature: 'MIXED-SIG' };
         const r = await tools.handlers.solana_swap({ inputToken: 'PYUSD', outputToken: 'USDC', amount: 0.5 });
         if (r.error) throw new Error(`unexpected error: ${JSON.stringify(r)}`);
         assert.strictEqual(r.wallet, 'burner');

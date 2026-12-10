@@ -23,6 +23,25 @@ function _routeStop(routingHint) {
     };
 }
 
+// BAT-1735 (Codex review 8d294b14): positive, structured evidence that THIS burner swap attempt
+// landed and failed on-chain with a terminal slippage error, so only fees moved and a fresh order
+// may be tried. Jupiter's Ultra execute response reference (developers.jup.ag/docs/ultra/response)
+// documents a program failure as: status "Failed", the program's error code in `code` (Jupiter V6:
+// 6001 slippage tolerance exceeded; 6017 exact-out amount not matched, the other BAT-1061 slippage
+// code), the attempt's `signature`, and the `slot` it landed in. Its "attempted but expired / timed
+// out" results (-1005 / -1006) carry slot "0". So all four must hold; the `error` text is never read.
+const _TERMINAL_SLIPPAGE_CODES = new Set([6001, 6017]);
+function _isConfirmedSlippageFailure(ex) {
+    if (!ex || typeof ex !== 'object' || ex.status !== 'Failed') return false;
+    const code = typeof ex.code === 'number' ? ex.code
+        : (typeof ex.code === 'string' && /^[0-9]{1,6}$/.test(ex.code) ? Number(ex.code) : NaN);
+    if (!_TERMINAL_SLIPPAGE_CODES.has(code)) return false;
+    if (typeof ex.signature !== 'string' || ex.signature.length === 0) return false;
+    const slot = typeof ex.slot === 'number' ? ex.slot
+        : (typeof ex.slot === 'string' && /^[0-9]{1,20}$/.test(ex.slot) ? Number(ex.slot) : NaN);
+    return Number.isFinite(slot) && slot > 0;
+}
+
 // BAT-1735: resolve the burner pubkey for a burner-routed spend. When it is not available the
 // spend STOPS (pre-fix several handlers silently fell back to the main wallet's address). The
 // fresh status read is classified ledger-first, so a Wipe / Import that started after routing
@@ -2136,20 +2155,11 @@ const handlers = {
                 return o;
             };
 
-            // BAT-1061: a burner-signed Ultra swap that fails ON-CHAIN with a transient
-            // slippage / price-check error (market moved between quote and execution) is
-            // re-quoted + retried (bounded) — NEVER surfaced as a burner/Token-2022 limit.
-            // Codex-locked NARROW allowlist; vague codes deferred pending a captured response.
-            const SLIPPAGE_RETRY_PATTERNS = [
-                /\b6001\b/, /0x1771\b/i,
-                /slippage\s*tolerance\s*exceeded/i, /slippage\s*exceeded/i,
-                /min(?:imum)?\s*return\s*not\s*reached/i,
-                /\b6017\b/, /0x1781\b/i, /exact\s*out\s*amount\s*not\s*matched/i,
-            ];
-            const _isSlippageRetryable = (reason) => {
-                const _s = (typeof reason === 'string') ? reason : (reason != null ? JSON.stringify(reason) : '');
-                return SLIPPAGE_RETRY_PATTERNS.some((re) => re.test(_s));
-            };
+            // BAT-1061: a burner-signed Ultra swap that fails ON-CHAIN with a terminal
+            // slippage error (market moved between quote and execution) is re-quoted + retried
+            // (bounded) — NEVER surfaced as a burner/Token-2022 limit. BAT-1735 (Codex 8d294b14):
+            // the retry needs POSITIVE structured evidence from Jupiter, never text matching; see
+            // _isConfirmedSlippageFailure (module level).
             const MAX_SWAP_RETRIES = 2;
             // BAT-1066 (CodeRabbit #419): remediation text for the transient/retryable
             // burner signing-gate errors below (fee_payer_mismatch, expected_delta_unbuildable)
@@ -2459,18 +2469,25 @@ const handlers = {
                                 // outer slippage classifier (and the agent) see the code/reason
                                 // even when Jupiter returns a structured error object.
                                 const _exErr = (typeof ex.error === 'string') ? ex.error : (ex.error != null ? JSON.stringify(ex.error) : 'Jupiter Ultra rejected');
-                                // BAT-1735 (Codex 6437e5c8 #3): the ONE typed signal for a definite
-                                // on-chain failure: Jupiter's structured status 'Failed' AND a terminal
-                                // slippage code. 'Failed' alone is not enough (it also covers Jupiter's
-                                // "attempted but timed out" codes), so anything else stays unknown.
+                                // BAT-1735 (Codex 6437e5c8 #3, 8d294b14): the ONE typed signal for a
+                                // definite on-chain failure is Jupiter's structured program-failure
+                                // evidence for THIS attempt (_isConfirmedSlippageFailure). A timeout
+                                // code, missing evidence, or a slippage-sounding text alone stays unknown:
+                                // no automatic new transaction, and the check-before-resending caution.
                                 return {
                                     error: 'execute_failed',
                                     reason: _exErr,
-                                    ...(_isSlippageRetryable(_exErr) ? { executionOutcome: SLIPPAGE_FAILED } : {}),
+                                    ...(_isConfirmedSlippageFailure(ex) ? { executionOutcome: SLIPPAGE_FAILED } : {}),
                                 };
                             }
-                            if (!ex.signature) {
-                                return { error: 'execute_failed', reason: 'no signature in Ultra response' };
+                            // BAT-1735 (Codex 8d294b14): a signature alone is not a success. Only
+                            // Jupiter's status 'Success' with a signature is; anything else is an
+                            // unconfirmed outcome (it may have landed), never reported as done.
+                            if (ex.status !== 'Success' || !ex.signature) {
+                                return {
+                                    error: 'execute_unconfirmed',
+                                    reason: `Jupiter did not confirm the swap (status ${ex.status ?? 'none'}, code ${ex.code ?? 'none'}${ex.signature ? `, signature ${ex.signature}` : ''}). It may or may not have gone through: check the wallet before trying again.`,
+                                };
                             }
                             return { signature: ex.signature, ultra: ex };
                         }
@@ -4085,4 +4102,4 @@ handlers.solana_swap = async function solana_swap(input, chatId) {
     return { ...rest, ...summarizeAttempts(capAttempts, res.success === true) };
 };
 
-module.exports = { tools, handlers, _inferTriggerMint, _extractFeePayerBase58 };
+module.exports = { tools, handlers, _inferTriggerMint, _extractFeePayerBase58, _isConfirmedSlippageFailure };

@@ -123,3 +123,11 @@ Codex did not sign off `726d6751`. The owner then chose to **defer the cancel-af
 - **No new log sites.**
 
 **The audited-surface score stays 66/66 (100%) post-fix.** No new gaps.
+
+## Addendum 2 (2026-12-10): Codex re-review 8d294b14
+
+- **New agent-visible error `execute_unconfirmed`** (`solana_swap`: Jupiter answered without `status: "Success"`). DIAGNOSTICS has its own subsection in the Jupiter Swap section (✅).
+- **Swap retry rule:** DIAGNOSTICS now says the retry needs Jupiter's structured program-failure result (code 6001 / 6017 with a signature and a non-zero slot), never text (✅).
+- **New log lines:** Kotlin `BurnerLedger` (logcat only) and Node `[burner-timing]` (DEBUG). Neither is WARN or ERROR, so neither is in SAB scope.
+
+**The audited-surface score stays 100% post-fix.**
