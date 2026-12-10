@@ -1689,7 +1689,7 @@ After BAT-1031 (PR #402), the burner policy TRUSTS `api.jup.ag` for the deposit/
 
 ### A burner swap returns `error: "execute_unconfirmed"` (BAT-1735)
 **Symptoms:** `solana_swap` returns `error: "execute_unconfirmed"` with a `reason` naming Jupiter's status and code.
-**Diagnosis:** Jupiter answered the execute call without confirming success (no `status: "Success"`). The swap may or may not have gone through, so it is not retried and not reported as done; its amount counts against today's burner cap (`capAccounting`).
+**Diagnosis:** Jupiter answered the execute call without confirming success. Confirmation needs both `status: "Success"` and a transaction signature; a `Success` with no signature is unconfirmed too. The swap may or may not have gone through, so it is not retried and not reported as done. Its amount counts against today's burner cap when `capAccounting` is `counted`; if it is `unconfirmed`, the release was not confirmed either, so the amount may still be held or already counted.
 **Fix:** check the wallet balance or recent transactions before trying again. Do not call it a failure or a success.
 
 ### A conversion returns `error: "conversion_quote_unverifiable"` (BAT-1062)
