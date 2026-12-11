@@ -2492,14 +2492,18 @@ const handlers = {
                                 };
                             }
                             // BAT-1735 (Codex 8d294b14, efe9eccc): a signature alone is not a success.
-                            // Only Jupiter's status 'Success' with a well-formed signature is, and when
-                            // the submitted ID is known that signature must be it. Anything else is an
-                            // unconfirmed outcome (it may have landed), never reported as done.
-                            const _sigMismatch = submittedTxId !== null && ex.signature !== submittedTxId;
-                            if (ex.status !== 'Success' || !isWellFormedSignature(ex.signature) || _sigMismatch) {
+                            // Only Jupiter's status 'Success' with a well-formed signature that IS the
+                            // submitted transaction's ID counts. This route refuses any order whose fee
+                            // payer isn't the burner (fee_payer_mismatch, above), so the burner signs first
+                            // and the ID is always readable here; a null ID is defensive and fails closed.
+                            // Anything else is an unconfirmed outcome (it may have landed), never "done".
+                            const _sigUnbound = submittedTxId === null || ex.signature !== submittedTxId;
+                            if (ex.status !== 'Success' || !isWellFormedSignature(ex.signature) || _sigUnbound) {
                                 const _why = ex.status !== 'Success'
                                     ? `status ${ex.status ?? 'none'}, code ${ex.code ?? 'none'}`
-                                    : (!isWellFormedSignature(ex.signature) ? 'status Success but no valid signature' : 'status Success but for a different transaction than the one submitted');
+                                    : (!isWellFormedSignature(ex.signature) ? 'status Success but no valid signature'
+                                        : (submittedTxId === null ? 'status Success but it could not be tied to the transaction submitted'
+                                            : 'status Success but for a different transaction than the one submitted'));
                                 return {
                                     error: 'execute_unconfirmed',
                                     reason: `Jupiter did not confirm the swap (${_why}${typeof ex.signature === 'string' && ex.signature ? `, signature ${ex.signature.slice(0, 100)}` : ''}). It may or may not have gone through: check the wallet before trying again.`,

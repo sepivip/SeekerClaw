@@ -696,7 +696,11 @@ function _burnerOff() {
         assert.match(r.reason, /no valid signature/);
         assert.ok(!bridgeCalls.some(c => c.endpoint === '/burner/commit'));
     });
-    await check('BAT-1735 (Codex efe9eccc): no trustworthy submitted ID (first signature unsigned) → slippage failure stays unknown; a well-formed Success still succeeds', async () => {
+    await check('BAT-1735 (Codex efe9eccc, defensive): a signed tx whose ID cannot be read → no auto re-quote, and a Success is unconfirmed', async () => {
+        // SYNTHETIC bridge response. The real signing path can't emit it: this route refuses any
+        // order whose fee payer isn't the burner (fee_payer_mismatch), so the burner signs first and
+        // the submitted ID is always readable. This pins only the consumer's fail-closed handling of
+        // a null ID (an unsigned first slot), for both a slippage failure and a Success.
         _burnerOn();
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-noid' };
         bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-NOID', { firstSigZero: true }) };
@@ -711,13 +715,15 @@ function _burnerOff() {
         _burnerOn();
         jupiterUltraOrderCalls = 0;
         jupiterUltraExecuteCalls = [];
+        bridgeCalls.length = 0;
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-noid-ok' };
         bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-NOID-OK', { firstSigZero: true }) };
-        bridgeResponses['/burner/commit'] = { ok: true, counted: true };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
         mockUltraExecuteFn = () => ({ status: 'Success', signature: someId });
-        const ok = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
-        if (ok.error) throw new Error(`unexpected error: ${JSON.stringify(ok)}`);
-        assert.strictEqual(ok.wallet, 'burner');
+        const un = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(un.error, 'execute_unconfirmed', JSON.stringify(un));
+        assert.match(un.reason, /could not be tied to the transaction submitted/);
+        assert.ok(!bridgeCalls.some(c => c.endpoint === '/burner/commit'), 'never committed as a success');
     });
     await check('BAT-1735: a slippage-looking reason from a NON-execution failure (the sign step) never drives a retry', async () => {
         _burnerOn();
