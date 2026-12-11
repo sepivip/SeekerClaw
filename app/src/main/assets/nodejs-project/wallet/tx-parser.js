@@ -399,9 +399,45 @@ function parseTransaction(txBase64) {
     };
 }
 
+/**
+ * BAT-1735 (Codex review efe9eccc): the canonical transaction ID of a signed transaction.
+ * Solana defines it as the transaction's FIRST signature, whichever signer that is
+ * (solana.com/developers/docs/core/transactions/transaction-structure), so it is read
+ * from the submitted bytes, not from the burner's own signer position.
+ *
+ * Returns the base58 ID, or null when it can't be trusted: the bytes don't pass the
+ * strict parser, there is no signature slot, or the first slot is still all zero (a
+ * route where another party signs first, after us). Callers treat null as "can't bind
+ * a response to this transaction".
+ *
+ * @param {string} txBase64
+ * @returns {string|null}
+ */
+function transactionId(txBase64) {
+    try { parseTransaction(txBase64); } catch (_) { return null; }
+    const buf = Buffer.from(txBase64, 'base64');
+    let numSigs;
+    try { numSigs = readCompactU16(buf, 0); } catch (_) { return null; }
+    if (numSigs.value < 1 || numSigs.offset + 64 > buf.length) return null;
+    const first = buf.subarray(numSigs.offset, numSigs.offset + 64);
+    if (first.every(b => b === 0)) return null;
+    return base58Encode(first);
+}
+
+/**
+ * BAT-1735: true when `s` is a base58 string that decodes to exactly 64 bytes (the shape
+ * of a Solana transaction signature). Anything else is malformed.
+ */
+function isWellFormedSignature(s) {
+    if (typeof s !== 'string' || s.length < 32 || s.length > 100) return false;
+    try { return base58Decode(s).length === 64; } catch (_) { return false; }
+}
+
 module.exports = {
     TxParseError,
     parseTransaction,
+    transactionId,
+    isWellFormedSignature,
     readCompactU16,
     base58Encode,
     base58Decode,

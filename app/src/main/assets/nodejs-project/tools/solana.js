@@ -30,9 +30,14 @@ function _routeStop(routingHint) {
 // 6001 slippage tolerance exceeded; 6017 exact-out amount not matched, the other BAT-1061 slippage
 // code), the attempt's `signature`, and the `slot` it landed in. Its "attempted but expired / timed
 // out" results (-1005 / -1006) carry slot "0". So all four must hold; the `error` text is never read.
+// Codex efe9eccc: the evidence must also be for the transaction actually submitted. Its signature
+// must equal `submittedTxId`, the canonical ID derived from the submitted bytes (wallet/tx-parser
+// transactionId). With no trustworthy expected ID the failure stays unknown: no automatic retry.
 const _TERMINAL_SLIPPAGE_CODES = new Set([6001, 6017]);
-function _isConfirmedSlippageFailure(ex) {
+function _isConfirmedSlippageFailure(ex, submittedTxId) {
     if (!ex || typeof ex !== 'object' || ex.status !== 'Failed') return false;
+    if (typeof submittedTxId !== 'string' || submittedTxId.length === 0) return false;
+    if (ex.signature !== submittedTxId) return false;
     const code = typeof ex.code === 'number' ? ex.code
         : (typeof ex.code === 'string' && /^[0-9]{1,6}$/.test(ex.code) ? Number(ex.code) : NaN);
     if (!_TERMINAL_SLIPPAGE_CODES.has(code)) return false;
@@ -67,6 +72,8 @@ async function _burnerPubkeyOrStop(timeoutMs = 5000) {
 // BAT-1037: native-SOL-only denomination guard (pure, dependency-free module
 // so it is unit-testable without config). See tools/solana-send-guard.js.
 const { classifySolSendDenomination } = require('./solana-send-guard');
+// BAT-1735 (Codex efe9eccc): bind an execute response to the transaction actually submitted.
+const { transactionId, isWellFormedSignature } = require('../wallet/tx-parser');
 
 const {
     solanaRpc, base58Encode, buildSolTransferTx,
@@ -2463,6 +2470,10 @@ const handlers = {
                         // ctx.signed === false → main path  (txOrUnsigned is unsigned, sign via MWA)
                         if (ctx && ctx.signed) {
                             log('[Jupiter Ultra] Executing burner-signed tx...', 'INFO');
+                            // BAT-1735 (Codex efe9eccc): the canonical ID of the bytes we submit
+                            // (their first signature), or null when it can't be trusted (e.g. a route
+                            // where another party signs first). Every execute response is bound to it.
+                            const submittedTxId = transactionId(txOrUnsigned);
                             const ex = await jupiterUltraExecute(txOrUnsigned, order.requestId);
                             if (ex.status === 'Failed') {
                                 // BAT-1061: carry the raw Jupiter error as a STRING so the
@@ -2477,16 +2488,21 @@ const handlers = {
                                 return {
                                     error: 'execute_failed',
                                     reason: _exErr,
-                                    ...(_isConfirmedSlippageFailure(ex) ? { executionOutcome: SLIPPAGE_FAILED } : {}),
+                                    ...(_isConfirmedSlippageFailure(ex, submittedTxId) ? { executionOutcome: SLIPPAGE_FAILED } : {}),
                                 };
                             }
-                            // BAT-1735 (Codex 8d294b14): a signature alone is not a success. Only
-                            // Jupiter's status 'Success' with a signature is; anything else is an
+                            // BAT-1735 (Codex 8d294b14, efe9eccc): a signature alone is not a success.
+                            // Only Jupiter's status 'Success' with a well-formed signature is, and when
+                            // the submitted ID is known that signature must be it. Anything else is an
                             // unconfirmed outcome (it may have landed), never reported as done.
-                            if (ex.status !== 'Success' || !ex.signature) {
+                            const _sigMismatch = submittedTxId !== null && ex.signature !== submittedTxId;
+                            if (ex.status !== 'Success' || !isWellFormedSignature(ex.signature) || _sigMismatch) {
+                                const _why = ex.status !== 'Success'
+                                    ? `status ${ex.status ?? 'none'}, code ${ex.code ?? 'none'}`
+                                    : (!isWellFormedSignature(ex.signature) ? 'status Success but no valid signature' : 'status Success but for a different transaction than the one submitted');
                                 return {
                                     error: 'execute_unconfirmed',
-                                    reason: `Jupiter did not confirm the swap (status ${ex.status ?? 'none'}, code ${ex.code ?? 'none'}${ex.signature ? `, signature ${ex.signature}` : ''}). It may or may not have gone through: check the wallet before trying again.`,
+                                    reason: `Jupiter did not confirm the swap (${_why}${typeof ex.signature === 'string' && ex.signature ? `, signature ${ex.signature.slice(0, 100)}` : ''}). It may or may not have gone through: check the wallet before trying again.`,
                                 };
                             }
                             return { signature: ex.signature, ultra: ex };

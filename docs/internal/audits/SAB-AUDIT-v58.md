@@ -131,3 +131,11 @@ Codex did not sign off `726d6751`. The owner then chose to **defer the cancel-af
 - **New log lines:** Kotlin `BurnerLedger` (logcat only) and Node `[burner-timing]` (DEBUG). Neither is WARN or ERROR, so neither is in SAB scope.
 
 **The audited-surface score stays 100% post-fix.**
+
+## Addendum 3 (2026-12-11): Codex re-review efe9eccc
+
+- **Retry rule, bound to the submitted transaction:** an automatic re-quote now also needs the failure's signature to equal the submitted transaction's ID (its first signature, read from the signed bytes). With no trustworthy ID the failure stays unknown. DIAGNOSTICS' slippage subsection says so (✅).
+- **`execute_unconfirmed` widened:** a `Success` with a malformed signature, or with another transaction's signature, is unconfirmed too. The `reason` text names which case it is, and the DIAGNOSTICS subsection lists both (✅).
+- **No new log sites, no prompt or tool-description change.**
+
+**The audited-surface score stays 100% post-fix.**
