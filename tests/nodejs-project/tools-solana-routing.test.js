@@ -723,7 +723,14 @@ function _burnerOff() {
         const un = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         assert.strictEqual(un.error, 'execute_unconfirmed', JSON.stringify(un));
         assert.match(un.reason, /could not be tied to the transaction submitted/);
+        assert.ok(!un.retryable);
+        assert.strictEqual(jupiterUltraExecuteCalls.length, 1, 'one execute');
+        assert.strictEqual(jupiterUltraOrderCalls, 1, 'no fresh order');
         assert.ok(!bridgeCalls.some(c => c.endpoint === '/burner/commit'), 'never committed as a success');
+        // Signed-hold accounting: the attempt is released and the release counts it.
+        assert.ok(bridgeCalls.some(c => c.endpoint === '/burner/release'), 'the signed hold is released');
+        assert.deepStrictEqual(_attemptOutcomes(un), ['1:unknown:counted']);
+        assert.strictEqual(un.capAccounting, 'counted');
     });
     await check('BAT-1735: a slippage-looking reason from a NON-execution failure (the sign step) never drives a retry', async () => {
         _burnerOn();
