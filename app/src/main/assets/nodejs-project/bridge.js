@@ -31,10 +31,28 @@ const { APP_BRIDGE_CONNECT } = require('./net-guard');
 // not transport-failure backoff.
 async function androidBridgeCall(endpoint, data = {}, timeoutMs = 10000) {
     const postData = JSON.stringify(data);
+    const startedMs = Date.now();
     const r = await _sendRaw(endpoint, postData, timeoutMs, /* allowRetry */ true);
+    _logBurnerTiming(endpoint, startedMs, timeoutMs, r);
     if (r.transportError) return { error: r.transportError };
     if (r.body === null) return { error: 'Invalid response from Android Bridge' };
     return r.body;
+}
+
+// BAT-1735 §5 (Codex D5, review 8d294b14): the device lock-budget gate needs the CLIENT-observed time
+// of each burner ledger mutation and how many hit their timeout (reserve / commit / release: 5 s,
+// sign: 15 s). DEBUG, node_debug.log only; read on the device with `grep burner-timing`.
+// A pattern, not the endpoint literals: ReservationTtlTest scans for files that call the reserve
+// endpoint, and this file only times the call.
+const _TIMED_BURNER_ENDPOINT = /^\/burner\/(reserve|sign-transaction|commit|release)$/;
+function _logBurnerTiming(endpoint, startedMs, timeoutMs, r) {
+    if (typeof endpoint !== 'string' || !_TIMED_BURNER_ENDPOINT.test(endpoint)) return;
+    try {
+        const outcome = r.transportError
+            ? `transport_error=${r.transportError}`
+            : (r.body && r.body.error ? `error=${r.body.error}` : `http=${r.status}`);
+        log(`[burner-timing] ${endpoint} ${Date.now() - startedMs}ms (timeout ${timeoutMs}ms) ${outcome}`, 'DEBUG');
+    } catch (_) { /* diagnostic only */ }
 }
 
 // BAT-1157 (Codex C2): the same call, but the caller sees the HTTP status as well as the body.

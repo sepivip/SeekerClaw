@@ -68,10 +68,12 @@ jobs:
         run: |
           set -e
           for t in \
+            agent-pay-cap-accounting \
             agent-pay-no-burner \
             agent-pay-post \
             agent-pay-preflight-balance \
             burner-cancel-zero-amount \
+            burner-cap-accounting \
             burner-ledger-fail-closed \
             burner-signer \
             burner-signer-simulator \
