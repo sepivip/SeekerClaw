@@ -97,6 +97,7 @@ jobs:
             verify-swap-transaction \
             burner-policy \
             burner-policy-carveout \
+            burner-policy-ultra-sol-fee-replay \
             tools-solana-routing \
             solana-send-guard \
             solana-dca-routing \

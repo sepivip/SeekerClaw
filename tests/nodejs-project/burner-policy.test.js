@@ -3014,6 +3014,305 @@ async function runAsync(name, fn) {
         assert.match(reason, /simulation failed on-chain:/);
     });
 
+    // ─── BAT-1735 fee amendment (v2 dc3d3313 + v3 ba857db1; Codex sign-off 58cb3073) ───
+    //
+    // On a burner swap that pays out native SOL the burner is the fee payer AND
+    // the credit holder: its SOL delta is the output minus the network fee. The
+    // policy grants exactly the fee written in the signed bytes (strict decoder)
+    // and then holds the WHOLE swap's fee to the owner's ceiling: within 10% of
+    // the guaranteed SOL output and within 0.01 SOL. The numbers below are the
+    // two real Ultra orders captured read-only from the Saga burner on 2026-12-15
+    // (order A: priority 1 107 453; order B: priority 20 786).
+    console.log();
+    console.log('BAT-1735: network fee decoder, allowance and whole-swap ceiling');
+    const show = (o) => JSON.stringify(o, (_k, v) => (typeof v === 'bigint' ? `${v}n` : v));
+
+    const COMPUTE_BUDGET = 'ComputeBudget111111111111111111111111111111';
+    const cbLimit = (n) => { const b = Buffer.alloc(5); b[0] = 2; b.writeUInt32LE(n, 1); return b; };
+    const cbPrice = (n) => { const b = Buffer.alloc(9); b[0] = 3; b.writeBigUInt64LE(BigInt(n), 1); return b; };
+    const cbHeap = (n) => { const b = Buffer.alloc(5); b[0] = 1; b.writeUInt32LE(n, 1); return b; };
+    const cbLoaded = (n) => { const b = Buffer.alloc(5); b[0] = 4; b.writeUInt32LE(n, 1); return b; };
+    // A parsed-shape transaction for the pure decoder. `cb` = ComputeBudget data
+    // buffers in order; `extraPrograms` = more programs, each called once.
+    const parsedWith = (cb, { sigs = 1, extraPrograms = [] } = {}) => {
+        const keys = [BURNER, COMPUTE_BUDGET, JUPITER_V6, ...extraPrograms];
+        return {
+            numRequiredSignatures: sigs,
+            staticAccountKeys: keys,
+            instructions: [
+                ...cb.map(d => ({ programIdIdx: 1, accountIdxs: [], dataBytes: d })),
+                { programIdIdx: 2, accountIdxs: [0], dataBytes: Buffer.from([0xAB]) },
+                ...extraPrograms.map((_, i) => ({ programIdIdx: 3 + i, accountIdxs: [], dataBytes: Buffer.from([0x01]) })),
+            ],
+        };
+    };
+
+    check('BAT-1735 decoder: order A (184 096 CU × 6 015 625 µL) → 1 112 453 lamports', () => {
+        const r = policy.decodeComputeBudgetFee(parsedWith([cbLimit(184096), cbPrice(6015625)]));
+        assert.strictEqual(r.ok, true, show(r));
+        assert.strictEqual(r.priorityFeeLamports, 1107453n);
+        assert.strictEqual(r.signatureFeeLamports, 5000n);
+        assert.strictEqual(r.feeLamports, 1112453n);
+    });
+    check('BAT-1735 decoder: order B (49 398 CU × 420 779 µL) → 25 786 lamports', () => {
+        const r = policy.decodeComputeBudgetFee(parsedWith([cbLimit(49398), cbPrice(420779)]));
+        assert.strictEqual(r.ok, true, show(r));
+        assert.strictEqual(r.feeLamports, 25786n);
+    });
+    check('BAT-1735 decoder: priority rounds UP (1 µL × 1 CU → 1 lamport)', () => {
+        const r = policy.decodeComputeBudgetFee(parsedWith([cbLimit(1), cbPrice(1)]));
+        assert.strictEqual(r.priorityFeeLamports, 1n);
+    });
+    check('BAT-1735 decoder: no ComputeBudget, limit-only, and price 0 → signature fee only', () => {
+        for (const cb of [[], [cbLimit(200000)], [cbLimit(200000), cbPrice(0)]]) {
+            const r = policy.decodeComputeBudgetFee(parsedWith(cb));
+            assert.strictEqual(r.ok, true, show(r));
+            assert.strictEqual(r.feeLamports, 5000n);
+        }
+    });
+    check('BAT-1735 decoder: heap-frame and loaded-data-size instructions are accepted with no fee effect', () => {
+        const r = policy.decodeComputeBudgetFee(parsedWith([cbHeap(262144), cbLoaded(65536), cbLimit(49398), cbPrice(420779)]));
+        assert.strictEqual(r.ok, true, show(r));
+        assert.strictEqual(r.feeLamports, 25786n);
+    });
+    check('BAT-1735 decoder: signature fee scales with numRequiredSignatures', () => {
+        const r = policy.decodeComputeBudgetFee(parsedWith([], { sigs: 2 }));
+        assert.strictEqual(r.feeLamports, 10000n);
+    });
+    check('BAT-1735 decoder: limit exactly 1 400 000 accepted', () => {
+        const r = policy.decodeComputeBudgetFee(parsedWith([cbLimit(1400000), cbPrice(1)]));
+        assert.strictEqual(r.ok, true, show(r));
+    });
+    const decoderRejects = [
+        ['tag 0 (RequestUnitsDeprecated)', parsedWith([Buffer.from([0, 1, 0, 0, 0, 1, 0, 0, 0])])],
+        ['unknown tag 5', parsedWith([Buffer.from([5, 0, 0, 0, 0])])],
+        ['empty data', parsedWith([Buffer.alloc(0)])],
+        ['limit with wrong length', parsedWith([Buffer.from([2, 1, 0, 0])])],
+        ['price with wrong length', parsedWith([cbLimit(1000), Buffer.from([3, 1, 0, 0, 0])])],
+        ['duplicate limit', parsedWith([cbLimit(1000), cbLimit(2000)])],
+        ['duplicate price', parsedWith([cbLimit(1000), cbPrice(1), cbPrice(2)])],
+        ['duplicate heap frame', parsedWith([cbHeap(32768), cbHeap(32768)])],
+        ['duplicate loaded-data size', parsedWith([cbLoaded(1), cbLoaded(1)])],
+        ['price without a limit', parsedWith([cbPrice(1000)])],
+        ['limit above 1.4M', parsedWith([cbLimit(1400001), cbPrice(1)])],
+        ['Ed25519 precompile', parsedWith([], { extraPrograms: ['Ed25519SigVerify111111111111111111111111111'] })],
+        ['secp256k1 precompile', parsedWith([], { extraPrograms: ['KeccakSecp256k11111111111111111111111111111'] })],
+        ['secp256r1 precompile', parsedWith([], { extraPrograms: ['Secp256r1SigVerify1111111111111111111111111'] })],
+    ];
+    for (const [label, parsed] of decoderRejects) {
+        check(`BAT-1735 decoder fails closed (security): ${label}`, () => {
+            const r = policy.decodeComputeBudgetFee(parsed);
+            assert.strictEqual(r.ok, false, `expected reject, got ${show(r)}`);
+            assert.strictEqual(r.error, 'simulation_delta_mismatch');
+            assert.strictEqual(r.class, 'security');
+        });
+    }
+    check('BAT-1735 decoder fails closed: program index outside the static keys (no lookup-table programs)', () => {
+        const parsed = parsedWith([cbLimit(1000)]);
+        parsed.instructions.push({ programIdIdx: parsed.staticAccountKeys.length, accountIdxs: [], dataBytes: Buffer.from([1]) });
+        const r = policy.decodeComputeBudgetFee(parsed);
+        assert.strictEqual(r.error, 'simulation_delta_mismatch');
+        assert.match(r.reason, /outside the static account keys/);
+    });
+
+    // ── Ceiling (pure) ──
+    check('BAT-1735 ceiling: total exactly 10% of the minimum passes; +1 lamport → percent breach', () => {
+        assert.strictEqual(policy._checkSwapFeeCeiling(100000n, 0n, 1000000n), null);
+        const r = policy._checkSwapFeeCeiling(100001n, 0n, 1000000n);
+        assert.strictEqual(r.error, 'network_fee_too_high');
+        assert.strictEqual(r.class, 'availability');
+        assert.strictEqual(r.breach, 'percent');
+        assert.match(r.reason, /more than 10% of the SOL you'd receive/);
+        assert.match(r.reason, /Nothing was sent\./);
+    });
+    check('BAT-1735 ceiling: exactly 0.01 SOL passes; +1 lamport → absolute-only breach, distinct wording', () => {
+        assert.strictEqual(policy._checkSwapFeeCeiling(10000000n, 0n, 1000000000n), null);
+        const r = policy._checkSwapFeeCeiling(10000001n, 0n, 1000000000n);
+        assert.strictEqual(r.breach, 'absolute');
+        assert.match(r.reason, /above the 0\.01 SOL fee limit/);
+        assert.doesNotMatch(r.reason, /10% of the SOL/);
+    });
+    check('BAT-1735 ceiling: a zero minimum always trips it', () => {
+        assert.strictEqual(policy._checkSwapFeeCeiling(5000n, 0n, 0n).breach, 'percent');
+    });
+    check('BAT-1735 ceiling: earlier attempts count; wording says "this attempt wasn\'t sent" and names the earlier fee', () => {
+        // 4% + 4% passes alone; 4% + 4% + 4% (attempt three, constant minimum) must not.
+        assert.strictEqual(policy._checkSwapFeeCeiling(40000n, 40000n, 1000000n), null);
+        const r = policy._checkSwapFeeCeiling(40000n, 80000n, 1000000n);
+        assert.strictEqual(r.error, 'network_fee_too_high');
+        assert.strictEqual(r.totalFeeLamports, '120000');
+        assert.match(r.reason, /This attempt wasn't sent\./);
+        assert.doesNotMatch(r.reason, /Nothing was sent/);
+        assert.match(r.reason, /0\.00008 SOL already paid by an earlier attempt/);
+    });
+    check('BAT-1735 ceiling: an absolute-only breach reached through earlier attempts', () => {
+        const r = policy._checkSwapFeeCeiling(4000000n, 7000000n, 1000000000n);
+        assert.strictEqual(r.breach, 'absolute');
+        assert.match(r.reason, /This attempt wasn't sent\./);
+    });
+    check('BAT-1735: lamports → SOL text is exact', () => {
+        assert.strictEqual(policy._lamportsToSolString(1112453n), '0.001112453');
+        assert.strictEqual(policy._lamportsToSolString(10000000n), '0.01');
+        assert.strictEqual(policy._lamportsToSolString(2000000000n), '2');
+    });
+
+    // ── Full validateBurnerTx (order-shaped transactions + mocked simulation) ──
+    const feeSwapTx = (limit, price, extraIx = []) => buildTx({
+        accountKeys: [BURNER, JUPITER_V6, BURNER_USDC_ATA, COMPUTE_BUDGET, TOKEN_PROGRAM],
+        numRequiredSignatures: 1,
+        instructions: [
+            { programIdIdx: 3, accountIdxs: [], dataBytes: cbLimit(limit) },
+            { programIdIdx: 3, accountIdxs: [], dataBytes: cbPrice(price) },
+            { programIdIdx: 1, accountIdxs: [0, 2], dataBytes: Buffer.from([0xAB]) },
+            ...extraIx,
+        ],
+    });
+    const PRE_SOL = 2_000_000_000;
+    const solSwapSim = (solDelta) => mockSimulator({
+        accounts: {
+            [BURNER_USDC_ATA]: {
+                pre: splTokenAccountInfo({ mint: USDC, owner: BURNER, amountAtomic: '100000' }),
+                post: splTokenAccountInfo({ mint: USDC, owner: BURNER, amountAtomic: '0' }),
+            },
+            [BURNER]: { pre: nativeAccountInfo({ lamports: PRE_SOL }), post: nativeAccountInfo({ lamports: PRE_SOL + solDelta }) },
+        },
+    });
+    const solSwapDelta = (minOut, extra = {}) => Object.assign({
+        kind: 'jupiter_swap_immediate',
+        signerMode: 'burner_only',
+        burnerDebit: { account: BURNER_USDC_ATA, mint: USDC, atomicAmount: '100000' },
+        burnerCreditMin: { account: BURNER, mint: 'native_sol', atomicAmount: String(minOut) },
+        burnerOwnedAccounts: [BURNER_USDC_ATA],
+        toleranceBps: 56,
+    }, extra);
+    // Order B: minimum 1 801 065, 56 bps, fee 25 786 → adjusted floor
+    // 1 801 065 × 9 944 / 10 000 − 25 786 = 1 765 193 (Codex 1c12e715).
+    const B_MIN = 1801065, B_FLOOR = 1765193;
+
+    await runAsync('BAT-1735 order B: the observed delta (1 779 313) passes with the fee allowed', async () => {
+        const r = await policy.validateBurnerTx(feeSwapTx(49398, 420779), solSwapDelta(B_MIN),
+            { burnerPubkey: BURNER, simulator: solSwapSim(1779313) });
+        assert.strictEqual(r.ok, true, show(r));
+        assert.strictEqual(r.networkFeeLamports, '25786');
+    });
+    await runAsync('BAT-1735 order B: delta exactly at the adjusted floor passes', async () => {
+        const r = await policy.validateBurnerTx(feeSwapTx(49398, 420779), solSwapDelta(B_MIN),
+            { burnerPubkey: BURNER, simulator: solSwapSim(B_FLOOR) });
+        assert.strictEqual(r.ok, true, show(r));
+    });
+    await runAsync('BAT-1735 order B: adjusted floor − 1 lamport → simulation_delta_mismatch naming the allowance', async () => {
+        const r = await policy.validateBurnerTx(feeSwapTx(49398, 420779), solSwapDelta(B_MIN),
+            { burnerPubkey: BURNER, simulator: solSwapSim(B_FLOOR - 1) });
+        assert.strictEqual(r.error, 'simulation_delta_mismatch');
+        assert.strictEqual(r.class, 'security');
+        assert.match(r.reason, /feeAllowance=25786/);
+        assert.match(r.reason, new RegExp(`below floor ${B_FLOOR}\\b`));
+    });
+    await runAsync('BAT-1735 order A: fee 1 112 453 on a 1 800 717 minimum → network_fee_too_high (availability)', async () => {
+        const r = await policy.validateBurnerTx(feeSwapTx(184096, 6015625), solSwapDelta(1800717),
+            { burnerPubkey: BURNER, simulator: solSwapSim(692272) });
+        assert.strictEqual(r.error, 'network_fee_too_high', show(r));
+        assert.strictEqual(r.class, 'availability');
+        assert.strictEqual(r.breach, 'percent');
+        assert.doesNotMatch(r.reason, /tamper|audit|security/i);
+    });
+    await runAsync('BAT-1735 tampered AND expensive: a drain beyond the fee is security class, never availability', async () => {
+        // Order A's fee, and the burner also loses one lamport below the adjusted floor.
+        const floorA = Math.floor(1800717 * 9944 / 10000) - 1112453;
+        const r = await policy.validateBurnerTx(feeSwapTx(184096, 6015625), solSwapDelta(1800717),
+            { burnerPubkey: BURNER, simulator: solSwapSim(floorA - 1) });
+        assert.strictEqual(r.error, 'simulation_delta_mismatch');
+        assert.strictEqual(r.class, 'security');
+    });
+    await runAsync('BAT-1735 tampered AND expensive: an injected drainer opcode with a raised price is security class', async () => {
+        const approve = { programIdIdx: 4, accountIdxs: [2, 0, 0], dataBytes: Buffer.concat([Buffer.from([4]), Buffer.alloc(8, 0xFF)]) };
+        const r = await policy.validateBurnerTx(feeSwapTx(184096, 6015625, [approve]), solSwapDelta(1800717),
+            { burnerPubkey: BURNER, simulator: solSwapSim(692272) });
+        assert.strictEqual(r.ok, false);
+        assert.strictEqual(r.class, 'security', show(r));
+        assert.strictEqual(r.error, 'drainer_approve', show(r));
+    });
+    await runAsync('BAT-1735 earlier attempts tighten the ceiling: order B + prior fees over 10% → refused, "this attempt wasn\'t sent"', async () => {
+        const r = await policy.validateBurnerTx(feeSwapTx(49398, 420779), solSwapDelta(B_MIN, { priorAttemptFeeLamports: '160000' }),
+            { burnerPubkey: BURNER, simulator: solSwapSim(1779313) });
+        assert.strictEqual(r.error, 'network_fee_too_high', show(r));
+        assert.strictEqual(r.totalFeeLamports, '185786');
+        assert.match(r.reason, /This attempt wasn't sent\./);
+    });
+    await runAsync('BAT-1735 earlier attempts never loosen the floor: a huge prior fee does not let a drained delta pass', async () => {
+        const r = await policy.validateBurnerTx(feeSwapTx(49398, 420779), solSwapDelta(B_MIN, { priorAttemptFeeLamports: '0' }),
+            { burnerPubkey: BURNER, simulator: solSwapSim(B_FLOOR - 1) });
+        assert.strictEqual(r.error, 'simulation_delta_mismatch');
+        const r2 = await policy.validateBurnerTx(feeSwapTx(49398, 420779), solSwapDelta(B_MIN, { priorAttemptFeeLamports: '900000' }),
+            { burnerPubkey: BURNER, simulator: solSwapSim(B_FLOOR - 1) });
+        assert.strictEqual(r2.error, 'simulation_delta_mismatch', 'the prior total must not enter the simulation allowance');
+    });
+    await runAsync('BAT-1735 an unpriceable fee on the SOL-output path is refused before simulation (security)', async () => {
+        let simulated = false;
+        const tx = buildTx({
+            accountKeys: [BURNER, JUPITER_V6, BURNER_USDC_ATA, COMPUTE_BUDGET],
+            numRequiredSignatures: 1,
+            instructions: [
+                { programIdIdx: 3, accountIdxs: [], dataBytes: cbPrice(420779) },   // price, no limit
+                { programIdIdx: 1, accountIdxs: [0, 2], dataBytes: Buffer.from([0xAB]) },
+            ],
+        });
+        const r = await policy.validateBurnerTx(tx, solSwapDelta(B_MIN),
+            { burnerPubkey: BURNER, simulator: async () => { simulated = true; throw new Error('must not simulate'); } });
+        assert.strictEqual(r.error, 'simulation_delta_mismatch');
+        assert.strictEqual(simulated, false);
+    });
+
+    // ── Scope: the allowance reaches ONLY a burner-paid native-SOL credit on the burner ──
+    check('BAT-1735 scope: buildAccountChecks attaches feeAllowance to the burner native-SOL credit only', () => {
+        const solChecks = policy._buildAccountChecks(solSwapDelta(B_MIN), BURNER, 25786n);
+        const credit = solChecks.find(c => c.role === 'credit');
+        assert.strictEqual(credit.deltaTolerance.feeAllowance, 25786n);
+        const usdcOut = policy._buildAccountChecks({
+            kind: 'jupiter_swap_immediate', signerMode: 'burner_only',
+            burnerDebit: { account: BURNER, mint: 'native_sol', atomicAmount: '1000000' },
+            burnerCreditMin: { account: BURNER_USDC_ATA, mint: USDC, atomicAmount: '100000' },
+            burnerOwnedAccounts: [BURNER_USDC_ATA], toleranceBps: 56,
+        }, BURNER, 25786n);
+        for (const c of usdcOut) assert.strictEqual(c.deltaTolerance.feeAllowance, undefined, `role ${c.role} got an allowance`);
+    });
+    await runAsync('BAT-1735 scope: a SOL-output swap with NO ComputeBudget still gets only the 5 000-lamport signature fee', async () => {
+        const tx = buildTx({
+            accountKeys: [BURNER, JUPITER_V6, BURNER_USDC_ATA],
+            numRequiredSignatures: 1,
+            instructions: [{ programIdIdx: 1, accountIdxs: [0, 2], dataBytes: Buffer.from([0xAB]) }],
+        });
+        const base = Math.floor(B_MIN * 9944 / 10000);
+        const ok = await policy.validateBurnerTx(tx, solSwapDelta(B_MIN), { burnerPubkey: BURNER, simulator: solSwapSim(base - 5000) });
+        assert.strictEqual(ok.ok, true, show(ok));
+        const bad = await policy.validateBurnerTx(tx, solSwapDelta(B_MIN), { burnerPubkey: BURNER, simulator: solSwapSim(base - 5001) });
+        assert.strictEqual(bad.error, 'simulation_delta_mismatch');
+    });
+
+    // ── priorAttemptFeeLamports shape ──
+    const priorShapeCases = [
+        ['not a digit string', solSwapDelta(B_MIN, { priorAttemptFeeLamports: '-5' })],
+        ['a number, not a string', solSwapDelta(B_MIN, { priorAttemptFeeLamports: 5000 })],
+        ['on a USDC-output swap', Object.assign(solSwapDelta(B_MIN, { priorAttemptFeeLamports: '0' }), {
+            burnerCreditMin: { account: BURNER_USDC_ATA, mint: USDC, atomicAmount: '1' } })],
+        ['on a sponsored swap', solSwapDelta(B_MIN, { priorAttemptFeeLamports: '0', signerMode: 'sponsored' })],
+        ['on a non-swap kind', { kind: 'solana_send', signerMode: 'burner_only', priorAttemptFeeLamports: '0',
+            burnerDebit: { account: BURNER, mint: 'native_sol', atomicAmount: '1' },
+            recipient: { account: FACILITATOR, mint: 'native_sol' } }],
+    ];
+    for (const [label, delta] of priorShapeCases) {
+        check(`BAT-1735 priorAttemptFeeLamports refused ${label} (expected_delta_invalid_shape)`, () => {
+            const r = policy._validateExpectedDeltaShape(delta);
+            assert.strictEqual(r.error, 'expected_delta_invalid_shape', show(r));
+        });
+    }
+    await runAsync('BAT-1735 priorAttemptFeeLamports refused when the native-SOL credit is not the burner itself', async () => {
+        const r = await policy.validateBurnerTx(feeSwapTx(49398, 420779),
+            solSwapDelta(B_MIN, { priorAttemptFeeLamports: '0', burnerCreditMin: { account: FACILITATOR, mint: 'native_sol', atomicAmount: String(B_MIN) } }),
+            { burnerPubkey: BURNER, simulator: solSwapSim(1779313) });
+        assert.strictEqual(r.error, 'expected_delta_invalid_shape', show(r));
+    });
+
     console.log();
     console.log(`Result: ${pass} passed, ${fail} failed`);
     if (fail > 0) process.exit(1);
