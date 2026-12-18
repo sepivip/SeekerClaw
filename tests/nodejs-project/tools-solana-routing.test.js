@@ -255,6 +255,8 @@ let lastValidateBurnerTxArgs = null;
 // BAT-1735: a test may plug policy behaviour in (e.g. the REAL whole-swap fee
 // ceiling) to see how the swap loop reacts to a refusal before signing.
 let mockValidateBurnerTxFn = null;
+// BAT-1735: reservation lifecycle violations seen by the per-ID ledger mock (solOutSetup).
+let _ledgerViolations = [];
 const burnerPolicyPath = require.resolve(path.join(BUNDLE, 'wallet', 'burner-policy.js'));
 // BAT-1735: tools/solana.js prices each submitted burner attempt with the REAL
 // strict fee decoder (whole-swap fee ceiling). Load the real module first and
@@ -342,6 +344,7 @@ async function check(label, fn) {
     mockJupiterPriceFn = null;
     lastValidateBurnerTxArgs = null;
     mockValidateBurnerTxFn = null;
+    _ledgerViolations = [];
     jupiterTriggerExecuteCalls = [];
     jupiterRecurringExecuteCalls = [];
     jupiterUltraExecuteCalls = [];
@@ -349,7 +352,11 @@ async function check(label, fn) {
     mockUltraExecuteFn = null;
     mockUltraOrderFn = null;
     bridgeResponses = {};
-    try { await fn(); passes++; console.log(`  ✓ ${label}`); }
+    try {
+        await fn();
+        assert.deepStrictEqual(_ledgerViolations, [], 'reservation lifecycle violations');
+        passes++; console.log(`  ✓ ${label}`);
+    }
     catch (e) { failures++; console.error(`  ✗ ${label}\n    ${e.stack || e.message}`); }
 }
 
@@ -1809,17 +1816,31 @@ function _burnerOff() {
     function solOutSetup({ fees = [40000], mins = ['1000000'], outAmount = '1500000', releaseCounted = true, refusedReleaseCounted = false } = {}) {
         _burnerOn();
         mockTokenAccountsFn = () => _heldTokenAccts('10', 6);
-        bridgeResponses['/burner/reserve'] = { reservationId: 'res-solout' };
+        // CodeRabbit (review 6412386472): every reservation has its own ID and its own
+        // lifecycle, so a handler that signs, commits or releases the WRONG reservation
+        // (e.g. attempt 1's again after attempt 2 is refused) is caught, not hidden.
+        // Closing an unknown or already-closed ID is answered like the bridge would
+        // (an error, no `counted`) and recorded in _ledgerViolations.
+        const ledger = new Map();   // id → 'held' | 'signed' | 'closed'
+        let nextId = 0;
+        bridgeResponses['/burner/reserve'] = () => { const id = `res-solout-${++nextId}`; ledger.set(id, 'held'); return { reservationId: id }; };
         // The burner signs the exact order bytes (a fee-bearing transaction per attempt).
-        bridgeResponses['/burner/sign-transaction'] = (body) => ({ signedTxBase64: body.txBase64 });
-        bridgeResponses['/burner/commit'] = { ok: true, counted: true };
-        let releases = 0;
-        bridgeResponses['/burner/release'] = () => {
-            releases++;
-            // A signed attempt's hold counts; a refused (unsigned) attempt's does not.
-            const signedSoFar = bridgeCalls.filter(c => c.endpoint === '/burner/sign-transaction').length;
-            return signedSoFar >= releases ? { ok: true, counted: releaseCounted } : { ok: true, ...(refusedReleaseCounted === null ? {} : { counted: refusedReleaseCounted }) };
+        bridgeResponses['/burner/sign-transaction'] = (body) => {
+            if (ledger.get(body.reservationId) !== 'held') { _ledgerViolations.push(`sign ${body.reservationId} (${ledger.get(body.reservationId) || 'unknown'})`); return { error: 'reservation_not_found' }; }
+            ledger.set(body.reservationId, 'signed');
+            return { signedTxBase64: body.txBase64 };
         };
+        const close = (op, body, ok) => {
+            const st = ledger.get(body.reservationId);
+            if (st !== 'held' && st !== 'signed') { _ledgerViolations.push(`${op} ${body.reservationId} (${st || 'unknown'})`); return { error: 'reservation_not_found' }; }
+            ledger.set(body.reservationId, 'closed');
+            return ok(st === 'signed');
+        };
+        bridgeResponses['/burner/commit'] = (body) => close('commit', body, () => ({ ok: true, counted: true }));
+        // A signed attempt's hold counts; a refused (never signed) attempt's does not.
+        bridgeResponses['/burner/release'] = (body) => close('release', body, (signed) => (signed
+            ? { ok: true, counted: releaseCounted }
+            : { ok: true, ...(refusedReleaseCounted === null ? {} : { counted: refusedReleaseCounted }) }));
         mockUltraOrderFn = (n) => ({
             transaction: feeTxFor(`SOLOUT-${n}`, fees[Math.min(n - 1, fees.length - 1)]),
             requestId: `ultra-solout-${n}`,
@@ -1916,6 +1937,9 @@ function _burnerOff() {
         assert.strictEqual(jupiterUltraExecuteCalls.length, 2);
         assert.strictEqual(_signs(), 2, 'stopped before the third bridge sign');
         assert.strictEqual(lastValidateBurnerTxArgs.expectedDelta.priorAttemptFeeLamports, '80000', 'BOTH earlier fees, not only the last');
+        const ids = (ep) => bridgeCalls.filter(c => c.endpoint === ep).map(c => c.body.reservationId);
+        assert.deepStrictEqual(ids('/burner/sign-transaction'), ['res-solout-1', 'res-solout-2']);
+        assert.deepStrictEqual(ids('/burner/release'), ['res-solout-1', 'res-solout-2', 'res-solout-3'], 'each attempt releases its OWN reservation');
         assert.strictEqual(r.failedAttemptFeesLamports, '80000');
         assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted', '2:slippage_failed:counted', '3:not_submitted:not_counted']);
     });
@@ -1991,7 +2015,11 @@ function _burnerOff() {
     await check('BAT-1735 a submitted attempt whose fee can\'t be priced from its signed bytes → no automatic retry; still a confirmed slippage failure', async () => {
         solOutSetup({ fees: [10000] });
         // The bridge hands back bytes the strict decoder can't price (a price without a limit).
-        bridgeResponses['/burner/sign-transaction'] = () => ({ signedTxBase64: burnerFeeTx('UNPRICED', null, 5000) });
+        const _ledgerSign = bridgeResponses['/burner/sign-transaction'];
+        bridgeResponses['/burner/sign-transaction'] = (body) => {
+            const r = _ledgerSign(body);
+            return r.error ? r : { signedTxBase64: burnerFeeTx('UNPRICED', null, 5000) };
+        };
         mockUltraExecuteFn = () => SLIP;
         const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
         assert.strictEqual(r.error, 'execute_failed', JSON.stringify(r));
