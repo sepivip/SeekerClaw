@@ -93,10 +93,10 @@ const { readAccountInfo, tokenDelta, lamportsDelta } = require('./spl-token-layo
 // uses tokenDelta for delta computation.
 const SPL_MINT_AGNOSTIC = '__spl_mint_agnostic__';
 
-// ─── Reject codes (locked: REJECT_CODES.length must equal 29) ─────────────
+// ─── Reject codes (locked: REJECT_CODES.length must equal 30) ─────────────
 //
-// Length changelog (chronological — current count is 29; the drift-guard test
-// asserts 29 and the ai.js system-prompt door states 29):
+// Length changelog (chronological — current count is 30; the drift-guard test
+// asserts 30 and the ai.js system-prompt door states 30):
 //   - 26  baseline (BAT-1013).
 //   - 29  BAT-1013-followup: +3 fail-closed paths shipped with producers —
 //         `drainer_burn` (B2: SPL Burn/BurnChecked on a burner-owned account),
@@ -113,6 +113,12 @@ const SPL_MINT_AGNOSTIC = '__spl_mint_agnostic__';
 //         burner-owned SPL account that loses balance across the simulated tx
 //         (ALT-resolved or undeclared-static drain). Producer + fixtures ship
 //         in the same PR.
+//   - 30  BAT-1735 (fee amendment v2+v3): +1 — `network_fee_too_high`
+//         (availability), the owner's whole-swap network-fee ceiling on a burner
+//         swap that pays out native SOL: the fee written in the signed bytes, plus
+//         every earlier submitted attempt's fee, must stay within 10% of the
+//         guaranteed SOL output and within 0.01 SOL. Checked LAST, after every
+//         security check.
 
 const REJECT_CODES = Object.freeze([
     // Structural / parsing
@@ -155,11 +161,16 @@ const REJECT_CODES = Object.freeze([
     // across the simulated tx — an undeclared-static or ALT-resolved burner
     // ATA drain that the declared-account delta checks above do not cover.
     'drainer_undeclared_burner_ata',
+    // BAT-1735: whole-swap network-fee ceiling on a burner SOL-output swap.
+    // Availability, but NOT a main-wallet fallback case (a main-wallet swap pays
+    // the same network fee): wait for a fresh quote.
+    'network_fee_too_high',
 ]);
 
 // Each rejection code's class — drives agent guidance in DIAGNOSTICS.md
 // (Tier 4, Phase 5). Per Codex amendment #6: security-class rejections
-// MUST NOT recommend MWA retry; availability-class MAY ask the user.
+// MUST NOT recommend MWA retry; availability-class MAY ask the user
+// (except network_fee_too_high: the main wallet pays the same fee — BAT-1735).
 const REJECT_CLASS = Object.freeze({
     // security: refuse; surface reason verbatim; NO MWA retry suggestion
     drainer_set_authority: 'security',
@@ -181,13 +192,14 @@ const REJECT_CLASS = Object.freeze({
     token_2022_undeclared: 'security',
     token_2022_extension_unsupported: 'security',   // NEW (B3)
     token_2022_send_unsupported: 'security',        // NEW (C6/B3)
-    // availability: ask user; offer explicit MWA fallback
+    // availability: ask user; offer explicit MWA fallback (not for network_fee_too_high)
     simulation_failed: 'availability',
     simulation_returned_error: 'availability',
     simulation_metadata_missing: 'availability',
     tx_unparseable: 'availability',
     policy_parse_uncertainty: 'availability',
     alt_unresolved: 'availability',
+    network_fee_too_high: 'availability',          // BAT-1735: wait + fresh quote; no MWA fallback
     // contract-gap: internal bug; report as bug, do not retry/bypass
     expected_delta_required: 'contract_gap',
     expected_delta_invalid_kind: 'contract_gap',
@@ -203,6 +215,15 @@ const TOKEN_2022_PROGRAM_ID = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
 const ATA_PROGRAM_ID = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
 const COMPUTE_BUDGET_PROGRAM_ID = 'ComputeBudget111111111111111111111111111111';
 const MEMO_PROGRAM_ID = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
+// BAT-1735: signature-verification precompiles. Their signatures add to a
+// transaction's fee, so the fee decoder refuses any transaction that calls one
+// (it can't be priced from the ComputeBudget instructions alone). IDs verified
+// against anza-xyz/solana-sdk sdk-ids/src/lib.rs (2026-12-18).
+const PRECOMPILE_PROGRAM_IDS = Object.freeze([
+    'Ed25519SigVerify111111111111111111111111111',
+    'KeccakSecp256k11111111111111111111111111111',
+    'Secp256r1SigVerify1111111111111111111111111',
+]);
 // Wrapped-SOL native mint — used to derive the canonical burner wSOL ATA when
 // validating an expectedDelta.wsolAtaExemption (BAT-1027 hardening).
 const NATIVE_MINT_BASE58 = 'So11111111111111111111111111111111111111112';
@@ -944,6 +965,25 @@ function validateExpectedDeltaShape(expectedDelta) {
         return null;
     };
 
+    // BAT-1735 (fee amendment v3): the running total of earlier submitted
+    // attempts' network fees. It only TIGHTENS the fee ceiling (never the
+    // simulation allowance), and is meaningful only on a burner-paid swap that
+    // pays out native SOL; anywhere else it is a contract bug. The credit
+    // account == burner binding needs the pubkey and lives in validateBurnerTx.
+    if (expectedDelta.priorAttemptFeeLamports !== undefined) {
+        if (!isBigintAtomicString(expectedDelta.priorAttemptFeeLamports)) {
+            return reject('expected_delta_invalid_shape',
+                'priorAttemptFeeLamports must be a non-negative integer string');
+        }
+        const _cm = expectedDelta.burnerCreditMin;
+        if (expectedDelta.kind !== 'jupiter_swap_immediate'
+            || expectedDelta.signerMode !== 'burner_only'
+            || !_cm || typeof _cm !== 'object' || _cm.mint !== 'native_sol') {
+            return reject('expected_delta_invalid_shape',
+                'priorAttemptFeeLamports is only valid on a burner_only jupiter_swap_immediate that credits native SOL');
+        }
+    }
+
     switch (expectedDelta.kind) {
         case 'jupiter_swap_immediate': {
             const dErr = requireBurnerDebit(expectedDelta.burnerDebit);
@@ -1218,6 +1258,146 @@ function auxiliarySolDelta(simValue, combinedIndex) {
 // is signing something other than the declared no-movement contract.
 const ZERO_VALUE_SOL_HEADROOM_LAMPORTS = 10_000_000n;
 
+// ─── BAT-1735: network fee written in the signed bytes ────────────────────
+//
+// On a burner swap that pays out native SOL, the burner is the fee payer AND
+// the credit holder, so its SOL delta is the swap output minus the network fee.
+// The credit check grants exactly that fee — derived ONLY from the bytes being
+// signed, never from Jupiter's response fields — and the owner's ceiling bounds
+// it (fee amendment v2 dc3d3313 + v3 ba857db1, Codex sign-off 58cb3073).
+//
+// fee = SIGNATURE_FEE_LAMPORTS × numRequiredSignatures
+//     + ceil(cuPrice µlamports × cuLimit / 1_000_000)
+// Priority is charged on the REQUESTED limit, so this is exactly what the burner
+// can be charged. The 5000-lamport base is a current network assumption, not a
+// value encoded in the bytes.
+const SIGNATURE_FEE_LAMPORTS = 5000n;
+const MAX_COMPUTE_UNIT_LIMIT = 1_400_000n;
+// Owner decision (Beka, 2026-12-15/18): refuse when the whole swap's network
+// fee exceeds 10% of the guaranteed SOL output, or 0.01 SOL (the same absolute
+// bound the burner's other SOL paths use).
+const SWAP_FEE_MAX_SHARE_DIVISOR = 10n;
+const SWAP_FEE_MAX_LAMPORTS = ZERO_VALUE_SOL_HEADROOM_LAMPORTS;
+
+// ComputeBudget instruction tags → exact data length (tag byte included).
+const _CB_SET_HEAP_FRAME = 1;            // RequestHeapFrame(u32)               — no fee effect
+const _CB_SET_LIMIT = 2;                 // SetComputeUnitLimit(u32)
+const _CB_SET_PRICE = 3;                 // SetComputeUnitPrice(u64 µlamports)
+const _CB_SET_LOADED_DATA = 4;           // SetLoadedAccountsDataSizeLimit(u32) — no fee effect
+const _CB_DATA_LEN = Object.freeze({ 1: 5, 2: 5, 3: 9, 4: 5 });
+
+/**
+ * Decode the network fee a parsed transaction can charge its fee payer.
+ * Strict and fail-closed: anything it cannot price exactly is a
+ * `simulation_delta_mismatch` (security) reject — including tag 0
+ * (RequestUnitsDeprecated), an unknown tag, wrong-length data, a duplicate of
+ * any instruction, a price without a limit (the runtime's default allowance is
+ * per-instruction, not 200k), a limit above 1.4M (the runtime would clamp it;
+ * the policy refuses it), any signature precompile, and any program index
+ * outside the static keys (a program ID can never come from a lookup table).
+ *
+ * @param {{ staticAccountKeys: string[], numRequiredSignatures: number, instructions: Array<{programIdIdx:number,dataBytes:Buffer}> }} parsed
+ * @returns {{ ok: true, feeLamports: bigint, signatureFeeLamports: bigint, priorityFeeLamports: bigint, cuLimit: bigint|null, cuPriceMicroLamports: bigint|null } | object} accept or reject
+ */
+function decodeComputeBudgetFee(parsed) {
+    const bad = (why) => reject('simulation_delta_mismatch', `network fee could not be priced from the signed bytes: ${why}`);
+    if (!parsed || !Array.isArray(parsed.staticAccountKeys) || !Array.isArray(parsed.instructions)
+        || !Number.isInteger(parsed.numRequiredSignatures) || parsed.numRequiredSignatures < 1) {
+        return bad('transaction shape unreadable');
+    }
+    const keys = parsed.staticAccountKeys;
+    const seen = new Set();
+    let cuLimit = null;
+    let cuPrice = null;
+    for (let i = 0; i < parsed.instructions.length; i++) {
+        const ix = parsed.instructions[i];
+        const idx = ix && ix.programIdIdx;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= keys.length) {
+            return bad(`instruction[${i}] program index ${idx} is outside the static account keys`);
+        }
+        const program = keys[idx];
+        if (PRECOMPILE_PROGRAM_IDS.includes(program)) {
+            return bad(`instruction[${i}] calls signature precompile ${program}`);
+        }
+        if (program !== COMPUTE_BUDGET_PROGRAM_ID) continue;
+        const data = ix.dataBytes;
+        if (!Buffer.isBuffer(data) || data.length === 0) {
+            return bad(`ComputeBudget instruction[${i}] has no data`);
+        }
+        const tag = data[0];
+        const wantLen = _CB_DATA_LEN[tag];
+        if (wantLen === undefined) {
+            return bad(`ComputeBudget instruction[${i}] has ${tag === 0 ? 'deprecated tag 0 (RequestUnitsDeprecated)' : `unknown tag ${tag}`}`);
+        }
+        if (data.length !== wantLen) {
+            return bad(`ComputeBudget instruction[${i}] tag ${tag} has ${data.length} data bytes, expected ${wantLen}`);
+        }
+        if (seen.has(tag)) {
+            return bad(`duplicate ComputeBudget instruction tag ${tag}`);
+        }
+        seen.add(tag);
+        if (tag === _CB_SET_LIMIT) cuLimit = BigInt(data.readUInt32LE(1));
+        else if (tag === _CB_SET_PRICE) cuPrice = data.readBigUInt64LE(1);
+        // _CB_SET_HEAP_FRAME / _CB_SET_LOADED_DATA: accepted, no fee effect.
+    }
+    if (cuPrice !== null && cuLimit === null) {
+        return bad('a compute-unit price is set without an explicit compute-unit limit');
+    }
+    if (cuLimit !== null && cuLimit > MAX_COMPUTE_UNIT_LIMIT) {
+        return bad(`compute-unit limit ${cuLimit} exceeds ${MAX_COMPUTE_UNIT_LIMIT}`);
+    }
+    const signatureFeeLamports = SIGNATURE_FEE_LAMPORTS * BigInt(parsed.numRequiredSignatures);
+    const priorityFeeLamports = (cuPrice === null || cuPrice === 0n)
+        ? 0n
+        : (cuPrice * cuLimit + 999_999n) / 1_000_000n; // ceil
+    return accept({
+        feeLamports: signatureFeeLamports + priorityFeeLamports,
+        signatureFeeLamports,
+        priorityFeeLamports,
+        cuLimit,
+        cuPriceMicroLamports: cuPrice,
+    });
+}
+
+// Lamports → a short SOL string for user-facing reasons (exact, no float).
+function _lamportsToSolString(lamports) {
+    const neg = lamports < 0n;
+    const abs = neg ? -lamports : lamports;
+    const whole = abs / 1_000_000_000n;
+    const frac = (abs % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+    return `${neg ? '-' : ''}${whole}${frac ? '.' + frac : ''}`;
+}
+
+/**
+ * The owner's whole-swap fee ceiling (BAT-1735). `totalFee` = this attempt's
+ * fee + every earlier submitted attempt's fee; `minOut` = this fresh order's
+ * guaranteed SOL output. Returns null when within both limits, else the
+ * `network_fee_too_high` reject — percentage breach first, absolute-only second.
+ */
+function checkSwapFeeCeiling(feeLamports, priorAttemptFeeLamports, minOutLamports) {
+    const total = feeLamports + priorAttemptFeeLamports;
+    const pctBreach = total * SWAP_FEE_MAX_SHARE_DIVISOR > minOutLamports;
+    const absBreach = total > SWAP_FEE_MAX_LAMPORTS;
+    if (!pctBreach && !absBreach) return null;
+    const earlier = priorAttemptFeeLamports > 0n;
+    const feeText = earlier
+        ? `Jupiter's network fee for this attempt (${_lamportsToSolString(feeLamports)} SOL) plus the ${_lamportsToSolString(priorAttemptFeeLamports)} SOL already paid by an earlier attempt that failed on-chain comes to ${_lamportsToSolString(total)} SOL`
+        : `Jupiter's network fee for this swap (${_lamportsToSolString(total)} SOL)`;
+    const limitText = pctBreach
+        ? `is more than 10% of the SOL you'd receive (${_lamportsToSolString(minOutLamports)} SOL guaranteed)`
+        : `is above the 0.01 SOL fee limit`;
+    const sentText = earlier ? 'This attempt wasn\'t sent.' : 'Nothing was sent.';
+    return reject('network_fee_too_high',
+        `${feeText}, which ${limitText}. ${sentText} Wait a minute and ask for a fresh quote; network fees are usually lower.`,
+        {
+            breach: pctBreach ? 'percent' : 'absolute',
+            feeLamports: feeLamports.toString(),
+            priorAttemptFeeLamports: priorAttemptFeeLamports.toString(),
+            totalFeeLamports: total.toString(),
+            minOutLamports: minOutLamports.toString(),
+        });
+}
+
 // ─── Per-shape delta validators ────────────────────────────────────────────
 
 function rejectDeltaMismatch(reason, ctx) {
@@ -1247,8 +1427,13 @@ function rejectDeltaMismatch(reason, ctx) {
  * + deposit vault = allowCreate; cancel/close target = allowClose; any
  * undeclared null transition stays fail-closed.
  */
-function buildAccountChecks(expectedDelta, burnerPubkey) {
+function buildAccountChecks(expectedDelta, burnerPubkey, feeAllowanceLamports) {
     const kind = expectedDelta.kind;
+    // BAT-1735: the network fee decoded from the signed bytes. validateBurnerTx
+    // passes it ONLY for a burner_only swap whose native-SOL credit lands on the
+    // burner (the fee payer); it reaches that one check and nothing else.
+    const feeAllowance = typeof feeAllowanceLamports === 'bigint' && feeAllowanceLamports > 0n
+        ? feeAllowanceLamports : 0n;
     const checks = [];
 
     const debitTolerance = (mint) => mint === 'native_sol'
@@ -1338,7 +1523,13 @@ function buildAccountChecks(expectedDelta, burnerPubkey) {
                 // burnerCreditMin's ATA may be created inside the swap tx
                 // (Jupiter inserts CreateAssociatedTokenAccount when needed).
                 existencePolicy: { mustExistBefore: false, allowCreate: true, allowClose: false },
-                deltaTolerance: { mode: 'gte_min_minus_bps', minRequired: BigInt(credit.atomicAmount), bps: BigInt(expectedDelta.toleranceBps || 0) },
+                deltaTolerance: {
+                    mode: 'gte_min_minus_bps',
+                    minRequired: BigInt(credit.atomicAmount),
+                    bps: BigInt(expectedDelta.toleranceBps || 0),
+                    ...((credit.mint === 'native_sol' && credit.account === burnerPubkey && feeAllowance > 0n)
+                        ? { feeAllowance } : {}),
+                },
             });
         }
         // If burnerCreditMin is native_sol, the credit check already
@@ -1465,11 +1656,17 @@ function applyTolerance(observedDelta, expectedDelta, deltaTolerance, mint) {
     }
     if (mode === 'gte_min_minus_bps') {
         const { minRequired, bps } = deltaTolerance;
-        const floor = (minRequired * (10000n - bps)) / 10000n;
+        // BAT-1735: a burner SOL-output swap's credit is net of the network fee
+        // the burner pays; feeAllowance is exactly that fee (signed bytes only).
+        const feeAllowance = typeof deltaTolerance.feeAllowance === 'bigint' ? deltaTolerance.feeAllowance : 0n;
+        const floor = (minRequired * (10000n - bps)) / 10000n - feeAllowance;
         if (observedDelta < floor) {
             return {
-                reason: `delta ${observedDelta} below floor ${floor} (min=${minRequired}, bps=${bps})`,
-                ctx: { minRequired: minRequired.toString(), floor: floor.toString(), observed: observedDelta.toString(), bps: bps.toString() },
+                reason: `delta ${observedDelta} below floor ${floor} (min=${minRequired}, bps=${bps}${feeAllowance > 0n ? `, feeAllowance=${feeAllowance}` : ''})`,
+                ctx: {
+                    minRequired: minRequired.toString(), floor: floor.toString(), observed: observedDelta.toString(), bps: bps.toString(),
+                    ...(feeAllowance > 0n ? { feeAllowance: feeAllowance.toString() } : {}),
+                },
             };
         }
         return null;
@@ -1514,10 +1711,12 @@ function applyTolerance(observedDelta, expectedDelta, deltaTolerance, mint) {
  * @param {string[]} combinedAccountKeys - static + loadedAddresses (for aux index lookup)
  * @param {string} burnerPubkey
  * @param {object} expectedDelta
+ * @param {bigint} [feeAllowanceLamports] - BAT-1735: network fee decoded from the
+ *        signed bytes; applied only to a burner_only native-SOL credit on the burner
  * @returns {{ ok: boolean, error?: string, reason?: string, class?: string }}
  */
-function validateSimDelta(sim, preSnapshot, requestedAddresses, combinedAccountKeys, burnerPubkey, expectedDelta) {
-    const checks = buildAccountChecks(expectedDelta, burnerPubkey);
+function validateSimDelta(sim, preSnapshot, requestedAddresses, combinedAccountKeys, burnerPubkey, expectedDelta, feeAllowanceLamports) {
+    const checks = buildAccountChecks(expectedDelta, burnerPubkey, feeAllowanceLamports);
     const simValue = sim && sim.value;
     if (!simValue) {
         return reject('simulation_failed', 'sim.value missing from simulator response');
@@ -2009,6 +2208,27 @@ async function validateBurnerTx(txBase64, expectedDelta, options) {
     const signerCheck = validateSignerMode(parsed, options.burnerPubkey, expectedDelta);
     if (!signerCheck.ok) return signerCheck;
 
+    // ── 3b. BAT-1735: network fee on a burner-paid SOL-output swap ──
+    //      Only after step 3 has verified burner_only (fee payer == burner, sole
+    //      signer) AND the native-SOL credit lands on the burner itself. The fee
+    //      is decoded from THESE bytes; caller metadata never sets the allowance.
+    //      priorAttemptFeeLamports (earlier submitted attempts) only tightens the
+    //      ceiling in step 14.
+    const _cmFee = expectedDelta.kind === 'jupiter_swap_immediate' ? expectedDelta.burnerCreditMin : null;
+    const feeRuleApplies = !!_cmFee
+        && expectedDelta.signerMode === 'burner_only'
+        && _cmFee.mint === 'native_sol'
+        && _cmFee.account === options.burnerPubkey;
+    if (expectedDelta.priorAttemptFeeLamports !== undefined && !feeRuleApplies) {
+        return reject('expected_delta_invalid_shape',
+            'priorAttemptFeeLamports is only valid when the native-SOL credit lands on the burner itself');
+    }
+    let networkFee = null;
+    if (feeRuleApplies) {
+        networkFee = decodeComputeBudgetFee(parsed);
+        if (!networkFee.ok) return networkFee;
+    }
+
     // ── 4. Drainer opcodes (static-key only; ALT-resolved instructions
     //       are re-walked after simulation with combined keys) ──
     const declaredOwned = Array.isArray(expectedDelta.burnerOwnedAccounts)
@@ -2140,7 +2360,8 @@ async function validateBurnerTx(txBase64, expectedDelta, options) {
     if (!drainerCheck2.ok) return drainerCheck2;
 
     // ── 12. Per-shape delta validation (v8.1 dual-source) ──
-    const deltaResult = validateSimDelta(sim, preSnapshot, requestedAddresses, combinedAccountKeys, options.burnerPubkey, expectedDelta);
+    const deltaResult = validateSimDelta(sim, preSnapshot, requestedAddresses, combinedAccountKeys, options.burnerPubkey, expectedDelta,
+        networkFee ? networkFee.feeLamports : 0n);
     if (!deltaResult.ok) return deltaResult;
 
     // ── 13. BAT-1027: two-pass complete-state per-account loss invariant ──
@@ -2178,6 +2399,17 @@ async function validateBurnerTx(txBase64, expectedDelta, options) {
     }
     if (!lossResult.ok) return lossResult;
 
+    // ── 14. BAT-1735: whole-swap network-fee ceiling (owner decision) ──
+    //      LAST, after every security check above, so a transaction that is
+    //      both tampered and expensive is still reported as security class.
+    //      Availability class, but no main-wallet fallback (same fee there).
+    if (networkFee) {
+        const prior = expectedDelta.priorAttemptFeeLamports !== undefined
+            ? BigInt(expectedDelta.priorAttemptFeeLamports) : 0n;
+        const ceiling = checkSwapFeeCeiling(networkFee.feeLamports, prior, BigInt(_cmFee.atomicAmount));
+        if (ceiling) return ceiling;
+    }
+
     // Copilot PR #398 R15: resolve programIdIdx → base58 string using the
     // ALT-resolved combinedAccountKeys (which includes loadedAddresses from
     // the simulation response). Matches verifySwapTransaction's shape;
@@ -2186,6 +2418,7 @@ async function validateBurnerTx(txBase64, expectedDelta, options) {
         simulated: true,
         programs: parsed.instructions.map(i =>
             combinedAccountKeys[i.programIdIdx] || `idx:${i.programIdIdx}`),
+        ...(networkFee ? { networkFeeLamports: networkFee.feeLamports.toString() } : {}),
     });
 }
 
@@ -2211,4 +2444,9 @@ module.exports = {
     _summarizeSimulationLogs: summarizeSimulationLogs,
     _formatSimulationErrorReason: formatSimulationErrorReason,
     _PROGRAM_ERROR_TABLES: PROGRAM_ERROR_TABLES,
+    // BAT-1735 fee amendment
+    decodeComputeBudgetFee,
+    _checkSwapFeeCeiling: checkSwapFeeCeiling,
+    _lamportsToSolString,
+    SWAP_FEE_MAX_LAMPORTS,
 };

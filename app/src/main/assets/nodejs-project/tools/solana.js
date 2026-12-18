@@ -73,7 +73,28 @@ async function _burnerPubkeyOrStop(timeoutMs = 5000) {
 // so it is unit-testable without config). See tools/solana-send-guard.js.
 const { classifySolSendDenomination } = require('./solana-send-guard');
 // BAT-1735 (Codex efe9eccc): bind an execute response to the transaction actually submitted.
-const { transactionId, isWellFormedSignature } = require('../wallet/tx-parser');
+const { transactionId, isWellFormedSignature, parseTransaction } = require('../wallet/tx-parser');
+const { decodeComputeBudgetFee } = require('../wallet/burner-policy');
+
+// BAT-1735 (fee amendment v3, Codex 58cb3073): the guaranteed minimum of a fresh
+// Ultra order, read from `otherAmountThreshold` ONLY — never coerced, never
+// replaced by the `outAmount` estimate. A positive integer string or null.
+function _guaranteedMinOut(order) {
+    const v = order ? order.otherAmountThreshold : undefined;
+    return (typeof v === 'string' && /^[1-9]\d*$/.test(v)) ? v : null;
+}
+
+// BAT-1735: the network fee the exact signed bytes can charge the burner (the
+// same strict decoder the burner policy uses), as a BigInt; null when the bytes
+// can't be priced. Never throws.
+function _signedTxFeeLamports(txBase64) {
+    try {
+        const r = decodeComputeBudgetFee(parseTransaction(txBase64));
+        return r && r.ok ? r.feeLamports : null;
+    } catch (_) {
+        return null;
+    }
+}
 
 const {
     solanaRpc, base58Encode, buildSolTransferTx,
@@ -286,7 +307,7 @@ const tools = [
     },
     {
         name: 'solana_swap',
-        description: 'Swap tokens using Jupiter Ultra (gasless, no SOL needed for fees). **Routing (BAT-582)**: under burner per-tx + daily caps for the input asset -> silent burner sign; burner not configured -> Main wallet popup; over cap -> refused (`burner_cap_exceeded`): lower the amount, or the user raises caps in Settings → Burner Wallet. **Burner spending stopped (BAT-1735)**: if the burner spending record is not usable the call is refused with `ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable`, `bridge_unreachable` or `ledger_busy` — relay the `reason` (it is the repair step: Settings → Burner Wallet, or try again / wait until 00:00 UTC). These are NOT over-cap: never suggest the main wallet or `_allowMainFallback` for them. **Conversions (BAT-1057)**: the burner can also convert a token it already HOLDS (incl. fee-free Token-2022 like PYUSD) back to USDC/SOL from the burner (after ONE confirmation from the system gate — spending a non-cap token is never silent), with the order\'s minimum output held to the burner USDC/SOL caps and a 1% price-impact limit; fee-bearing/unverifiable Token-2022 or high-impact conversions are refused with guidance to use the main wallet app. **Slippage (BAT-1061)**: a burner swap that signs but fails on-chain with a transient slippage/price-check error (0x1771) is auto-re-quoted + retried internally (bounded; each burner attempt that was signed counts against today\'s burner cap, listed in capAccountingAttempts); if it still returns error:"execute_failed" with retryable:true, the market moved — ask the user to retry via a FRESH solana_quote (show it, then call solana_swap — the system gate handles approval per policy) before calling solana_swap again, do NOT call it a burner/Token-2022 limitation or route to main. **Conversion quote flakiness (BAT-1062)**: error:"conversion_quote_unverifiable" with retryable:true means Jupiter returned routes without a readable price-impact/minOut (intermittent, NOT high impact) — also auto-re-quoted internally; if still returned, ask the user to retry, do NOT route to main. (A genuine readable >1% impact stays terminal → main wallet.) Always show the quote first; do NOT run your own yes/no confirmation or Telegram Confirm/Cancel buttons — the system confirmation gate asks the user for YES when policy requires it.',
+        description: 'Swap tokens using Jupiter Ultra. A burner-signed swap pays the network fee in SOL from the burner (keep a little SOL there); a burner swap that pays out SOL is refused with `network_fee_too_high` (availability: wait a minute and ask for a fresh quote, do NOT offer the main wallet, it pays the same fee) when the whole swap\'s network fee, automatic retries included, would exceed 10% of the guaranteed SOL output or 0.01 SOL, and with `swap_min_output_unavailable` when Jupiter\'s quote has no guaranteed minimum (retry for a fresh quote). **Routing (BAT-582)**: under burner per-tx + daily caps for the input asset -> silent burner sign; burner not configured -> Main wallet popup; over cap -> refused (`burner_cap_exceeded`): lower the amount, or the user raises caps in Settings → Burner Wallet. **Burner spending stopped (BAT-1735)**: if the burner spending record is not usable the call is refused with `ledger_unreadable`, `lifecycle_incomplete`, `record_missing`, `recovery_hold`, `ledger_unavailable`, `bridge_unreachable` or `ledger_busy` — relay the `reason` (it is the repair step: Settings → Burner Wallet, or try again / wait until 00:00 UTC). These are NOT over-cap: never suggest the main wallet or `_allowMainFallback` for them. **Conversions (BAT-1057)**: the burner can also convert a token it already HOLDS (incl. fee-free Token-2022 like PYUSD) back to USDC/SOL from the burner (after ONE confirmation from the system gate — spending a non-cap token is never silent), with the order\'s minimum output held to the burner USDC/SOL caps and a 1% price-impact limit; fee-bearing/unverifiable Token-2022 or high-impact conversions are refused with guidance to use the main wallet app. **Slippage (BAT-1061)**: a burner swap that signs but fails on-chain with a transient slippage/price-check error (0x1771) is auto-re-quoted + retried internally (bounded; each burner attempt that was signed counts against today\'s burner cap, listed in capAccountingAttempts); if it still returns error:"execute_failed" with retryable:true, the market moved — ask the user to retry via a FRESH solana_quote (show it, then call solana_swap — the system gate handles approval per policy) before calling solana_swap again, do NOT call it a burner/Token-2022 limitation or route to main. **Conversion quote flakiness (BAT-1062)**: error:"conversion_quote_unverifiable" with retryable:true means Jupiter returned routes without a readable price-impact/minOut (intermittent, NOT high impact) — also auto-re-quoted internally; if still returned, ask the user to retry, do NOT route to main. (A genuine readable >1% impact stays terminal → main wallet.) Always show the quote first; do NOT run your own yes/no confirmation or Telegram Confirm/Cancel buttons — the system confirmation gate asks the user for YES when policy requires it.',
         input_schema: {
             type: 'object',
             properties: {
@@ -1940,7 +1961,7 @@ const handlers = {
 
     // BAT-1735 Part 2: `capAttempts` collects one {attempt, accounting, atomic} per burner attempt;
     // the exported handler (below the handlers object) wraps this and rolls them into the result.
-    async solana_swap(input, chatId, capAttempts = null) {
+    async solana_swap(input, chatId, capAttempts = null, swapFees = null) {
         // BAT-582 Phase 5: route swaps through wallet dispatch. Burner
         // pubkey is the swap taker when routing=burner; main wallet's
         // pubkey is the taker for the v1.0 path. Jupiter Ultra signs the
@@ -2116,7 +2137,8 @@ const handlers = {
                 // Continue — Ultra order will have its own pricing
             }
 
-            // Jupiter Ultra flow: gasless, RPC-less swaps
+            // Jupiter Ultra flow: RPC-less swaps (gasless only on the main-wallet route
+            // when Ultra sponsors it; a burner swap pays its own network fee — BAT-1735)
             // BAT-255: use BigInt-safe parsing (same as trigger/DCA) to avoid
             // floating-point precision loss (e.g., 0.1 + 0.2 !== 0.3 in JS)
             const amountRaw = parseInputAmountToLamports(amountToDecimalString(input.amount), inputToken.decimals);
@@ -2179,7 +2201,17 @@ const handlers = {
                 ? 'This is transient (Jupiter routes / mint lookups vary between fetches) — ask the user to retry. The token being converted is held in the burner, so this can\'t be run from the main wallet.'
                 : 'Retry (Jupiter routes change), or run the swap from your main wallet.';
             let result;
+            // BAT-1735 (fee amendment v3): a burner swap that pays out native SOL is held to the
+            // owner's WHOLE-SWAP fee ceiling — every earlier submitted attempt's network fee counts.
+            // Local to this invocation. A fee that can't be priced is never treated as zero: it stops
+            // automatic retries instead.
+            const _outputIsSolSwap = outputToken.address === SOL_NATIVE_MINT;
+            let _priorAttemptFeeLamports = 0n;
+            let _attemptFeeLamports = null;     // this attempt's fee, set by the burner broadcast callback
+            let _attemptSubmitted = false;      // this attempt's signed bytes reached Jupiter's execute
             for (let _swapAttempt = 1; ; _swapAttempt++) {
+                _attemptFeeLamports = null;
+                _attemptSubmitted = false;
                 try {
                     order = await fetchAndVerifyOrder();
                     orderTimestamp = Date.now();
@@ -2233,7 +2265,11 @@ const handlers = {
                     // CodeRabbit #411: never manufacture a '0' minOut — reserving
                     // against zero (or building an expectedDelta with no guaranteed
                     // proceeds) must fail closed. Require a positive integer.
-                    const _convMinOut = String(order.otherAmountThreshold ?? order.outAmount ?? '');
+                    // BAT-1735 (fee amendment v3): a SOL-output conversion uses the guaranteed
+                    // minimum only — the fee ceiling and the reservation both rest on it.
+                    const _convMinOut = _outputIsSolSwap
+                        ? (_guaranteedMinOut(order) || '')
+                        : String(order.otherAmountThreshold ?? order.outAmount ?? '');
                     if (!/^[1-9]\d*$/.test(_convMinOut)) {
                         // BAT-1062: a missing / non-positive minOut on an OTHERWISE-USABLE order is the
                         // same transient-route class as the price-impact case → re-quote (continue before
@@ -2255,6 +2291,23 @@ const handlers = {
                     delete routingHint.underCap; // let /burner/reserve decide against the real minOut
                 }
 
+                // BAT-1735 (fee amendment v3): a burner swap paying out native SOL needs the
+                // order's GUARANTEED minimum (the policy credit + the fee ceiling rest on it).
+                // isConversion covers a conversion's first order; a plain burner swap is routed
+                // burner by routeFor. Missing / malformed / zero → nothing is reserved or signed.
+                const _burnerSolOut = _outputIsSolSwap && (isConversion || routingHint.routingDecision === 'burner');
+                const _burnerSolMinOut = _burnerSolOut ? _guaranteedMinOut(order) : null;
+                if (_burnerSolOut && _burnerSolMinOut === null) {
+                    log(`[Jupiter Ultra] burner SOL-output order has no usable guaranteed minimum (otherAmountThreshold=${JSON.stringify(order && order.otherAmountThreshold)}) — not signing`, 'WARN');
+                    return {
+                        error: 'swap_min_output_unavailable',
+                        retryable: true,
+                        attempts: _swapAttempt,
+                        reason: `Jupiter's quote for this ${inputToken.symbol}→SOL swap didn't include a guaranteed minimum output, so the burner won't sign it. ${_swapAttempt > 1 ? 'This attempt wasn\'t sent.' : 'Nothing was sent.'}`,
+                        next_step: 'Ask the user to retry in a moment for a fresh quote. Do not offer the main wallet for this; it is a quote problem, not a burner limit.',
+                    };
+                }
+
                 // BAT-582 Phase 5: route through wallet dispatch. The broadcast
                 // callback handles the Jupiter Ultra TTL re-quote dance — for
                 // burner the sign step is fast (no popup) so re-quote is
@@ -2274,8 +2327,12 @@ const handlers = {
 
                 // BAT-1013 Phase 3b: build expectedDelta for the burner-policy gate.
                 // Only the burner path consumes it; main path ignores the field.
-                // Ultra is a sponsored-fee flow, so signerMode is 'sponsored' when
-                // routed through Ultra's gasless mode (Jupiter pays the fee + may
+                // BAT-1735: on the burner route the declaration is `burner_only` —
+                // the burner is the fee payer and pays the network fee in SOL (a
+                // sponsored order is refused below as fee_payer_mismatch). The
+                // historical note that follows describes the never-wired sponsored
+                // design: Ultra can be a sponsored-fee flow, with signerMode 'sponsored'
+                // when routed through Ultra's gasless mode (Jupiter pays the fee + may
                 // co-sign). The cosigner allowlist is left empty by default — the
                 // policy's `sponsored` mode allows the fee payer to be ANY signer
                 // declared in feePayerAllowlist; for Ultra the relayer pubkey is
@@ -2360,7 +2417,11 @@ const handlers = {
                     };
                     const debitAccount = inputIsSol ? burnerPubkey : ata.deriveAtaBase58(burnerPubkey, inputToken.address, await _mintTokenProgram(inputToken.address));
                     const creditAccount = outputIsSol ? burnerPubkey : ata.deriveAtaBase58(burnerPubkey, outputToken.address, await _mintTokenProgram(outputToken.address));
-                    const minOut = String(order.otherAmountThreshold || order.outAmount || '0');
+                    // BAT-1735 (fee amendment v3): burner SOL output → the guaranteed minimum only
+                    // (validated above). Other routes are unchanged.
+                    const minOut = _burnerSolOut
+                        ? _burnerSolMinOut
+                        : String(order.otherAmountThreshold || order.outAmount || '0');
                     // B1 (BAT-1013-followup): when input OR output is native SOL,
                     // Jupiter Ultra's documented wrapping pattern is open-wSOL-ATA
                     // → swap → CloseAccount(wSOL-ATA, destination=burner). The
@@ -2420,6 +2481,9 @@ const handlers = {
                         // policy's token_2022_undeclared gate accepts it).
                         ...(isConversion ? { conversionPriceImpactBps } : {}),
                         ...(conversionTokenStandard ? { tokenStandard: conversionTokenStandard } : {}),
+                        // BAT-1735: earlier submitted attempts' fees — tightens the policy's
+                        // whole-swap fee ceiling only (never the simulation allowance).
+                        ...(_burnerSolOut ? { priorAttemptFeeLamports: _priorAttemptFeeLamports.toString() } : {}),
                     };
                 } catch (eDelta) {
                     // BAT-1066 (CodeRabbit #413) + BAT-1038 Amendment 1: order.transaction
@@ -2474,6 +2538,10 @@ const handlers = {
                             // (their first signature), or null when it can't be trusted (e.g. a route
                             // where another party signs first). Every execute response is bound to it.
                             const submittedTxId = transactionId(txOrUnsigned);
+                            // BAT-1735 (fee amendment v3): what these exact bytes can charge the
+                            // burner; summed into the whole-swap ceiling if this attempt is retried.
+                            _attemptFeeLamports = _signedTxFeeLamports(txOrUnsigned);
+                            _attemptSubmitted = true;
                             const ex = await jupiterUltraExecute(txOrUnsigned, order.requestId);
                             if (ex.status === 'Failed') {
                                 // BAT-1061: carry the raw Jupiter error as a STRING so the
@@ -2571,13 +2639,34 @@ const handlers = {
                     // set by the burner broadcast callback above, never on free text from any failure
                     // (a sign error, an RPC error, or an ambiguous execution must not drive a new one).
                     const _slip = result.wallet === 'burner' && result.executionOutcome === SLIPPAGE_FAILED;
-                    if (_slip && _swapAttempt <= MAX_SWAP_RETRIES) {
+                    // BAT-1735 (fee amendment v3): on a burner SOL-output swap the failed attempt
+                    // paid its network fee, which counts toward the whole-swap ceiling. If that fee
+                    // can't be priced, the running total is unknown — stop automatic retries (the
+                    // outcome stays what it is: a confirmed slippage failure, never re-labelled).
+                    let _feeUnknown = false;
+                    if (_slip && _burnerSolOut && _attemptSubmitted) {
+                        if (_attemptFeeLamports === null) {
+                            _feeUnknown = true;
+                            log(`[Jupiter Ultra] slippage failure on attempt ${_swapAttempt}, but its network fee couldn't be priced from the signed bytes — not retrying automatically`, 'WARN');
+                        } else {
+                            _priorAttemptFeeLamports += _attemptFeeLamports;
+                            // Reported on EVERY exit (success included) by the wrapper below.
+                            if (swapFees) swapFees.failedAttemptFeesLamports = _priorAttemptFeeLamports;
+                        }
+                    }
+                    if (_slip && !_feeUnknown && _swapAttempt <= MAX_SWAP_RETRIES) {
                         log(`[Jupiter Ultra] slippage execute failure (attempt ${_swapAttempt}/${MAX_SWAP_RETRIES + 1}) — re-quoting a fresh order and retrying`, 'WARN');
                         continue;
                     }
-                    return _slip
-                        ? { ...forwardDispatchError(result), retryable: true, attempts: _swapAttempt, next_step: 'The market moved between quote and execution (slippage). Retry the swap for a fresh quote — this is transient, not a burner or Token-2022 limitation.' }
-                        : forwardDispatchError(result);
+                    if (_slip) {
+                        return {
+                            ...forwardDispatchError(result), retryable: true, attempts: _swapAttempt,
+                            next_step: _feeUnknown
+                                ? 'The swap failed on-chain because the market moved (slippage); its network fee was paid but could not be priced, so it was not retried automatically. Check the burner wallet balance before asking for a fresh quote.'
+                                : 'The market moved between quote and execution (slippage). Retry the swap for a fresh quote — this is transient, not a burner or Token-2022 limitation.',
+                        };
+                    }
+                    return forwardDispatchError(result);
                 }
                 break; // success — exit the retry loop; result is ok
             }
@@ -2597,7 +2686,9 @@ const handlers = {
                 outputAmount: execResult.outputAmount
                     ? parseInt(execResult.outputAmount) / Math.pow(10, outDecimals)
                     : null,
-                gasless: true,
+                // BAT-1735: a burner swap pays its own network fee in SOL (the burner is the
+                // fee payer); only the main-wallet route keeps Ultra's gasless claim.
+                gasless: result.wallet !== 'burner',
             };
             // BAT-582 Phase 5: surface which wallet signed.
             response.wallet = result.wallet;
@@ -4111,15 +4202,21 @@ const handlers = {
 // and each signed attempt counts against the cap even when it failed. Wrap the handler so EVERY exit
 // (success, a later attempt's error, a throw) reports all of them: `capAccountingAttempts` plus one
 // summary `capAccounting` ('unconfirmed' if any attempt was). A main-wallet swap reports nothing.
+// BAT-1735 (fee amendment v3): the network fees already paid by earlier attempts that failed
+// on-chain (burner SOL-output swaps) ride on every exit too, as `failedAttemptFeesLamports`.
 const _solanaSwapCore = handlers.solana_swap;
 handlers.solana_swap = async function solana_swap(input, chatId) {
     const capAttempts = [];
-    const res = await _solanaSwapCore(input, chatId, capAttempts);
-    if (capAttempts.length === 0 || !res || typeof res !== 'object') return res;
+    const swapFees = { failedAttemptFeesLamports: 0n };
+    const res = await _solanaSwapCore(input, chatId, capAttempts, swapFees);
+    if (!res || typeof res !== 'object') return res;
+    const feeFields = swapFees.failedAttemptFeesLamports > 0n
+        ? { failedAttemptFeesLamports: swapFees.failedAttemptFeesLamports.toString() } : {};
+    if (capAttempts.length === 0) return Object.keys(feeFields).length ? { ...res, ...feeFields } : res;
     // The per-attempt summary replaces the single-dispatch fields forwardDispatchError added.
     const { capAccounting: _a, capAccountingNote: _n, ...rest } = res;
     // Each attempt carries its own typed outcome; `retryable` says nothing about what moved on-chain.
-    return { ...rest, ...summarizeAttempts(capAttempts, res.success === true) };
+    return { ...rest, ...feeFields, ...summarizeAttempts(capAttempts, res.success === true) };
 };
 
 module.exports = { tools, handlers, _inferTriggerMint, _extractFeePayerBase58, _isConfirmedSlippageFailure };

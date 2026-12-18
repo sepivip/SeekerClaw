@@ -253,6 +253,12 @@ require.cache[solanaPath] = {
 // without needing a real policy gate.
 let lastValidateBurnerTxArgs = null;
 const burnerPolicyPath = require.resolve(path.join(BUNDLE, 'wallet', 'burner-policy.js'));
+// BAT-1735: tools/solana.js prices each submitted burner attempt with the REAL
+// strict fee decoder (whole-swap fee ceiling). Load the real module first and
+// expose its pure decoder through the stub; a missing decoder would silently
+// turn every SOL-output slippage retry into "fee unknown, no retry".
+const _realBurnerPolicy = require(burnerPolicyPath);
+delete require.cache[burnerPolicyPath];
 require.cache[burnerPolicyPath] = {
     id: burnerPolicyPath,
     filename: burnerPolicyPath,
@@ -266,6 +272,8 @@ require.cache[burnerPolicyPath] = {
             lastValidateBurnerTxArgs = { txBase64, expectedDelta, opts };
             return { ok: true, simulated: false };
         },
+        decodeComputeBudgetFee: _realBurnerPolicy.decodeComputeBudgetFee,
+        SWAP_FEE_MAX_LAMPORTS: _realBurnerPolicy.SWAP_FEE_MAX_LAMPORTS,
         _validateSignerMode: () => ({ ok: true }),
         _validateDrainerOpcodes: () => ({ ok: true }),
         _validateExpectedDeltaShape: () => ({ ok: true }),

@@ -8,7 +8,7 @@
 //   - Token-2022 declaration enforcement
 //   - Per-shape `expectedDelta` validation (7 kinds)
 //   - Missing burnerPubkey → fail closed before any other check
-//   - `REJECT_CODES.length === 28` drift guard (was 26 before
+//   - `REJECT_CODES.length === 30` drift guard (BAT-1735; history below — was 26 before
 //     BAT-1013-followup; +3 for drainer_burn, token_2022_extension_unsupported,
 //     token_2022_send_unsupported; -5 dead aspirational codes pruned R11;
 //     -1 in BAT-1031 for simulation_recipient_mismatch removed with the
@@ -131,7 +131,7 @@ async function runAsync(name, fn) {
     console.log();
 
     console.log('REJECT_CODES drift guard');
-    check('REJECT_CODES.length === 29 (BAT-1027: drainer_undeclared_burner_ata added)', () => {
+    check('REJECT_CODES.length === 30 (BAT-1735: network_fee_too_high added)', () => {
         // Locked length history:
         //   - 26 baseline (BAT-1013).
         //   - 29 after BAT-1013-followup added drainer_burn,
@@ -146,7 +146,15 @@ async function runAsync(name, fn) {
         //     post-simulation per-account loss invariant (two-pass
         //     complete-state) that rejects an undeclared burner-owned SPL
         //     account losing balance across the tx.
-        assert.strictEqual(policy.REJECT_CODES.length, 29);
+        //   - 30 after BAT-1735 added network_fee_too_high (availability), the
+        //     owner's whole-swap network-fee ceiling on a burner SOL-output swap.
+        assert.strictEqual(policy.REJECT_CODES.length, 30);
+    });
+    check('REJECT_CODES includes network_fee_too_high, class=availability (BAT-1735)', () => {
+        assert.ok(policy.REJECT_CODES.includes('network_fee_too_high'),
+            'network_fee_too_high must be in REJECT_CODES');
+        assert.strictEqual(policy.REJECT_CLASS.network_fee_too_high, 'availability',
+            'network_fee_too_high must be availability-class (a fee spike, never a security reject)');
     });
     check('REJECT_CODES includes drainer_undeclared_burner_ata, class=security (BAT-1027)', () => {
         assert.ok(policy.REJECT_CODES.includes('drainer_undeclared_burner_ata'),

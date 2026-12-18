@@ -1510,7 +1510,7 @@ The same security rule applies on the MWA path; recommending MWA as a workaround
 | `payer_mismatch` | Fee payer is not the burner (default mode) | Same. |
 | `fee_payer_not_in_allowlist` | Fee payer matches no allowed pubkey (sponsored/cosigned modes) | Same. |
 | `cosigner_not_in_allowlist` | Extra required signer not declared by the protocol response | Same. |
-| `simulation_delta_mismatch` | Simulation shows burner's balance change doesn't match the declared expectedDelta within tolerance | Surface BOTH expected and observed values. Refuse. Common cause: bundled-instruction injection attack (Crypto Copilot class). |
+| `simulation_delta_mismatch` | Simulation shows burner's balance change doesn't match the declared expectedDelta within tolerance | Surface BOTH expected and observed values. Refuse. Common cause: bundled-instruction injection attack (Crypto Copilot class). **BAT-1735:** on a burner swap that pays out SOL, the burner's SOL credit is checked net of the network fee written in the signed bytes (`feeAllowance` in the reason), so a fee spike alone no longer lands here — a fee-related refusal is `network_fee_too_high` (availability). This code also covers a swap whose fee can't be priced exactly from its bytes (deprecated or unknown ComputeBudget instruction, duplicate, price without a limit, limit above 1.4M, signature precompile). |
 | `simulation_mint_mismatch` | Simulation shows the account's mint doesn't match the declared one. **BAT-1031 scoped this to the burner-side debit account only** — Jupiter destination accounts are no longer mint-validated by the policy. Likely cause: wrong ATA derivation, wrong mint passed by the calling tool, or an attacker-injected bundled instruction touching a different-mint burner-owned ATA. | Same. |
 | `account_ownership_uncertain` | Drainer-opcode walk found an instruction whose target account ownership can't be resolved | Same. |
 | `token_2022_undeclared` | Tx uses Token-2022 program but `expectedDelta.tokenStandard !== 'token_2022'` | Same. |
@@ -1529,7 +1529,7 @@ The policy reason log may include these forensic context fields. They are diagno
 | `allowedBurnAccounts: [base58]` | Whitelist of accounts where a zero-value marker `Burn` is accepted (declared by the calling protocol response). | If a burn-related reject references it, treat as informational context — do not surface the field name. |
 | `tokenStandardConfig.transferFeeBps` | Caller-declared per-mint Token-2022 transfer-fee declaration (required to allow autonomous Token-2022 send). | If `token_2022_send_unsupported` cites a missing value, tell the user "SeekerClaw can't send Token-2022 tokens yet — send it from your wallet app" rather than naming the config field. |
 
-### Availability class — surface reason, ask user to retry burner once OR fall back to MWA
+### Availability class — surface reason, ask user to retry burner once OR fall back to MWA (except `network_fee_too_high`: no MWA)
 
 These are infrastructure / RPC failures, not security failures. User can legitimately retry. On the first availability reject in a session when the active simulator is `public` (no Helius API key), surface a one-time hint suggesting Helius.
 
@@ -1541,6 +1541,7 @@ These are infrastructure / RPC failures, not security failures. User can legitim
 | `tx_unparseable` | The tx bytes couldn't be parsed as legacy or v0 — likely a malformed Jupiter response | Surface. Offer retry. |
 | `alt_unresolved` | An instruction references an ALT-resolved program ID that simulation didn't surface | Same. Common when Helius cache misses. |
 | `policy_parse_uncertainty` | Catch-all for unexpected parser errors | Same. Report as bug. |
+| `network_fee_too_high` | **(BAT-1735)** A burner swap that pays out SOL was refused before signing: the whole swap's network fee — this attempt's fee read from the signed bytes plus every earlier attempt that already failed on-chain and paid its fee — would exceed 10% of the guaranteed SOL output, or 0.01 SOL. The reason says which limit was hit (10% of the output, or the 0.01 SOL fee limit) and names the amounts in SOL. The refused attempt is not counted against the cap once its release is acknowledged (`capAccounting`); an earlier failed attempt stays counted. | **Exception to this table: do NOT offer MWA** (the main wallet pays the same network fee). Say Jupiter's network fee is too high right now; wait a minute and ask for a fresh quote. Never call it tampering or a security issue. If the reason says an earlier attempt already paid a fee, say "this attempt wasn't sent", not "nothing was sent". |
 
 ### Contract-gap class — internal bug, report to user, do NOT retry/bypass
 
@@ -1647,7 +1648,7 @@ After BAT-1031 (PR #402), the burner policy TRUSTS `api.jup.ag` for the deposit/
 
 | Code | Retired in | Notes |
 |---|---|---|
-| `simulation_recipient_mismatch` | BAT-1031 (PR #402) | Was the sole fire site for the `validateSimDelta expectedTokenOwner` branch in the deleted depositVault destination-binding. **If seen in current logs:** the device is running a stale APK (verify System screen short SHA against the current commit), OR the log line predates the BAT-1031 ship. Do NOT advise the user to investigate the destination — the check is gone. The reject code is also no longer in `REJECT_CODES` (locked length was 28 after BAT-1031; it is **29 after BAT-1027** added `drainer_undeclared_burner_ata`). Note both a pre-BAT-1027 (BAT-1031) APK and a current one differ by this code — confirm the SHA, not just the count. |
+| `simulation_recipient_mismatch` | BAT-1031 (PR #402) | Was the sole fire site for the `validateSimDelta expectedTokenOwner` branch in the deleted depositVault destination-binding. **If seen in current logs:** the device is running a stale APK (verify System screen short SHA against the current commit), OR the log line predates the BAT-1031 ship. Do NOT advise the user to investigate the destination — the check is gone. The reject code is also no longer in `REJECT_CODES` (locked length was 28 after BAT-1031; it was 29 after BAT-1027 added `drainer_undeclared_burner_ata`, and is **30 after BAT-1735** added `network_fee_too_high`). Note both a pre-BAT-1027 (BAT-1031) APK and a current one differ by this code — confirm the SHA, not just the count. |
 
 ---
 
@@ -1691,6 +1692,14 @@ After BAT-1031 (PR #402), the burner policy TRUSTS `api.jup.ag` for the deposit/
 **Symptoms:** `solana_swap` returns `error: "execute_unconfirmed"` with a `reason` naming Jupiter's status and code.
 **Diagnosis:** Jupiter answered the execute call without confirming success. Confirmation needs `status: "Success"` and a valid transaction signature that matches the transaction that was submitted; a `Success` with no valid signature, with another transaction's signature, or that can't be tied to the submitted transaction, is unconfirmed too. The swap may or may not have gone through, so it is not retried and not reported as done. Its amount counts against today's burner cap when `capAccounting` is `counted`; if it is `unconfirmed`, the release was not confirmed either, so the amount may still be held or already counted.
 **Fix:** check the wallet balance or recent transactions before trying again. Do not call it a failure or a success.
+
+### A burner swap to SOL returns `network_fee_too_high` or `swap_min_output_unavailable` (BAT-1735)
+**Symptoms:** A burner swap that pays out SOL (e.g. USDC→SOL, or a held token converted to SOL) is refused before signing.
+
+- **`network_fee_too_high`** (burner-policy, availability): Jupiter attaches a priority ("rush") fee to each order and it varies a lot between quotes. The burner pays it in SOL. The policy reads the fee from the exact transaction it would sign and refuses when the whole swap's fee would pass 10% of the guaranteed SOL output or 0.01 SOL. "Whole swap" includes earlier automatic retries that already failed on-chain and paid their fee (`failedAttemptFeesLamports` in the result — it appears on every outcome of that swap, success included, whenever an earlier attempt failed on-chain and paid its fee). **Fix:** wait a minute and ask for a fresh quote. Do NOT offer the main wallet, which pays the same fee.
+- **`swap_min_output_unavailable`** (tool, `retryable: true`): Jupiter's order had no usable guaranteed minimum (`otherAmountThreshold`), and the burner never signs against the estimate. Nothing was reserved or signed. **Fix:** ask for a fresh quote.
+- **Slippage retry stopped early:** if a failed attempt's fee couldn't be priced from its signed bytes, `solana_swap` doesn't retry automatically (the `next_step` says so). The failure itself is still a confirmed slippage failure; check the burner balance, then ask for a fresh quote.
+- A burner-signed swap's success result reports `gasless: false`: the burner pays its own network fee.
 
 ### A conversion returns `error: "conversion_quote_unverifiable"` (BAT-1062)
 **Symptoms:** A burner conversion (e.g. PYUSD→USDC) returns `{ error: "conversion_quote_unverifiable", retryable: true, attempts, next_step }`. The agent earlier may have said "couldn't verify the price impact for this route."
