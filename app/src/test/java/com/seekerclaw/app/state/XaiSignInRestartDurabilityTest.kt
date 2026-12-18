@@ -1,6 +1,7 @@
 package com.seekerclaw.app.state
 
 import com.seekerclaw.app.bridge.NodeControlClient
+import com.seekerclaw.app.testing.ControlPort
 import com.seekerclaw.app.util.ServiceState
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -9,7 +10,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
-import java.net.InetAddress
 import java.net.ServerSocket
 
 /**
@@ -55,7 +55,7 @@ class XaiSignInRestartDurabilityTest {
         // Fake internal-control-server on 127.0.0.1:8766 (same socket approach as LeaseRenewalTest).
         // It records each request body and answers 200 fast; the client can't parse the stubbed
         // JSON, but these tests assert on what was REQUESTED, not on the parsed response.
-        server = ServerSocket(8766, 16, InetAddress.getByName("127.0.0.1"))
+        server = ControlPort.bind(backlog = 16)
         acceptThread = Thread {
             try {
                 while (!server.isClosed) {
@@ -68,10 +68,14 @@ class XaiSignInRestartDurabilityTest {
 
     @After
     fun tearDown() {
-        ServiceState.setBridgeTokenForTest(null)
-        XaiOAuthTokenStore.resetForTest()
+        // Close the port first: a throw later in teardown must not leave 8766 bound.
         runCatching { server.close() }
-        workDir.deleteRecursively()
+        try {
+            ServiceState.setBridgeTokenForTest(null)
+            XaiOAuthTokenStore.resetForTest()
+        } finally {
+            workDir.deleteRecursively()
+        }
     }
 
     private fun handle(sock: java.net.Socket) {
