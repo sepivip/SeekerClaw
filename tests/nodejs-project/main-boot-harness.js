@@ -21,7 +21,8 @@
 // The model stub is the scenario's `model(call)`: return { tool: { name, input } } or { text }.
 //
 // Also exported: copyBundle(mutations) for built-in negative controls (a temp copy of the bundle
-// with exact-once string replacements), and the fixture identities the scenarios use.
+// with exact-once string replacements that match LF or CRLF), and the fixture identities the
+// scenarios use.
 
 'use strict';
 
@@ -155,22 +156,44 @@ function copyDir(src, dst) {
 }
 
 /**
- * A temp copy of the bundle with each { file, from, to } applied. `from` must occur exactly once,
- * so a mutation that no longer matches the code fails loudly instead of testing nothing.
+ * Apply one { from, to } to `src`. `from` must occur exactly once, so a mutation that no longer
+ * matches the code fails loudly instead of testing nothing. Each "\n" in `from` matches LF or
+ * CRLF, so the anchors work on a Windows checkout (core.autocrlf=true); the "\n"s in `to` are
+ * written with the line ending of the text they replace.
+ */
+function applyMutation(src, m) {
+    const pattern = m.from.split('\n')
+        .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+        .join('\\r?\\n');
+    const found = src.match(new RegExp(pattern, 'g')) || [];
+    if (found.length !== 1) {
+        throw new Error(`mutation anchor in ${m.file} matched ${found.length} times (want 1): ${m.from.slice(0, 80)}`);
+    }
+    const eol = found[0].includes('\r\n') || (!found[0].includes('\n') && src.includes('\r\n')) ? '\r\n' : '\n';
+    const at = src.indexOf(found[0]);
+    return src.slice(0, at) + m.to.split('\n').join(eol) + src.slice(at + found[0].length);
+}
+
+/**
+ * A temp copy of the bundle with each { file, from, to } applied (see applyMutation).
+ * If any step fails, the copy is removed before the error is thrown.
  * @returns {{ dir: string, cleanup: Function }}
  */
 function copyBundle(mutations) {
     const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sc-mutant-')));
+    const cleanup = () => fs.rmSync(tmp, { recursive: true, force: true });
     const dir = path.join(tmp, 'nodejs-project');
-    copyDir(BUNDLE, dir);
-    for (const m of mutations) {
-        const f = path.join(dir, m.file);
-        const src = fs.readFileSync(f, 'utf8');
-        const count = src.split(m.from).length - 1;
-        if (count !== 1) throw new Error(`mutation anchor in ${m.file} matched ${count} times (want 1): ${m.from.slice(0, 80)}`);
-        fs.writeFileSync(f, src.replace(m.from, m.to));
+    try {
+        copyDir(BUNDLE, dir);
+        for (const m of mutations) {
+            const f = path.join(dir, m.file);
+            fs.writeFileSync(f, applyMutation(fs.readFileSync(f, 'utf8'), m));
+        }
+    } catch (err) {
+        cleanup();
+        throw err;
     }
-    return { dir, cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }) };
+    return { dir, cleanup };
 }
 
 function messageText(method, body) {
@@ -442,6 +465,6 @@ function logLines(logText, needle) {
 }
 
 module.exports = {
-    runBoot, copyBundle, logLines, sleep,
+    runBoot, copyBundle, applyMutation, logLines, sleep,
     BUNDLE, TG_OWNER, DC_OWNER, DC_OWNER_DM, BOT_USERNAME,
 };

@@ -371,6 +371,22 @@ async function endToEnd(bundle, tag) {
 // 4. Built-in negative controls
 // ============================================================================
 async function negativeControls() {
+    // The anchors below span a line break, so a Windows checkout (core.autocrlf=true) must match too.
+    await check('mutation helper: an anchor with a line break matches LF and CRLF exactly once, keeping that line ending', async () => {
+        const m = { file: 'x.js', from: 'a;\nb;\n', to: 'a;\nX;\nb;\n' };
+        assert.strictEqual(H.applyMutation('0;\na;\nb;\nc;\n', m), '0;\na;\nX;\nb;\nc;\n');
+        assert.strictEqual(H.applyMutation('0;\r\na;\r\nb;\r\nc;\r\n', m), '0;\r\na;\r\nX;\r\nb;\r\nc;\r\n');
+        assert.throws(() => H.applyMutation('a;\r\nb;\r\na;\nb;\n', m), /matched 2 times/);
+        assert.throws(() => H.applyMutation('a; b;\n', m), /matched 0 times/);
+        assert.strictEqual(H.applyMutation('p $& q\r\n', { file: 'x.js', from: '$& q', to: '$1\nr' }), 'p $1\r\nr\r\n');
+    });
+    await check('mutation helper: a copy whose anchor does not match is removed before the error', async () => {
+        const mine = () => new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('sc-mutant-')));
+        const before = mine();
+        assert.throws(() => H.copyBundle([{ file: 'discord.js', from: 'no such anchor in discord.js', to: '' }]), /matched 0 times/);
+        const left = [...mine()].filter((n) => !before.has(n));
+        assert.deepStrictEqual(left, [], `temp copies left behind: ${left.join(', ')}`);
+    });
     await check('negative control: with the old pre-gate cache back in discord.js, the stranger gets "Back online"', async () => {
         const copy = H.copyBundle([{
             file: 'discord.js',
