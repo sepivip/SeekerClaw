@@ -100,16 +100,30 @@ grep -iE "4004|4014|Authentication|Disallowed intent|DISCORD" node_debug.log
 - For missing intents: "Enable 'Message Content Intent' in Discord Developer Portal > Bot > Privileged Gateway Intents, then restart SeekerClaw."
 
 ### WebSocket Disconnect / Reconnection
-**Symptoms:** Messages stop arriving, then resume after a delay. Logs show "Gateway disconnected" or "Reconnecting".
+**Symptoms:** Messages stop arriving, then resume after a delay. Logs show `[Discord] WebSocket closed: <code>`, then `[Discord] Reconnecting in <N>s`.
 **Check:**
 ```
-grep -iE "gateway.*disconnect|reconnect|resume|heartbeat.*ack" node_debug.log
+grep -iE "WebSocket closed|reconnect|Session resumed|Heartbeat ACK missed" node_debug.log
 ```
 **Diagnosis:** Discord Gateway uses WebSocket with heartbeat/ACK keepalive. If the server doesn't ACK a heartbeat, the client reconnects automatically. This is normal and self-healing. Frequent disconnects indicate network instability.
 **Fix:** Transient — no action needed. If persistent:
 1. Check network stability (WiFi vs mobile data)
 2. Check logs for repeated close codes (4000=unknown error, 4007=invalid seq, 4009=session timed out — all trigger automatic reconnect)
 3. The bot resumes the session when possible (no message loss), or starts a new session if resume fails
+
+### Heartbeats, reminders or "Back online" don't arrive on Discord (BAT-1784)
+**Symptoms:** you answer the owner in chat, but messages you start yourself did not arrive: heartbeat alerts, reminders, scheduled task results, or "Back online" after a start.
+**Check:**
+```
+grep -E "DM channel open|ownerChatId" node_debug.log
+```
+**Diagnosis:** these go only to the owner's Discord DM. The app opens it at start for the **Owner ID** in Settings, or learns it from the owner's first DM. Until it is known:
+- heartbeats do not run (nothing is logged);
+- a reminder, or a scheduled task with something to report, is recorded as an error (`ownerChatId missing`, see Cron → "Job Fails to Send Reminder");
+- "Back online" is skipped. It is tried once, 3 seconds after a start, and not sent later.
+
+`[Discord] DM channel open failed: …` gives the reason. No `DM channel open` line for a start usually means no Owner ID was set then.
+**Fix:** one DM from the owner restores it at once, so if the owner is writing to you on Discord now, it already works again. Without that, and with an Owner ID set, the agent retries when the Discord connection comes back. What was missed is not sent again: re-create a one-time reminder. If it happens at every start, the owner checks the **Owner ID** in Settings (Discord), then restarts the agent.
 
 ### Discord Rate Limited (429)
 **Symptoms:** Messages delayed, 429 responses in logs.
@@ -847,7 +861,7 @@ grep -E "\[(SessionSummary|Session|Auth|Sanitize|Context|ContextSummary|AutoResu
 | `[SendFile] Failed:` / `[SendFile] Error:` (ERROR) / `[TgSendFile] Failed:` / `[TgSendFile] Error:` (ERROR) / `sendFile error:` (ERROR) / `[Discord] sendFile failed:` (ERROR) / `[Discord] sendFile error:` (ERROR) | The file was not sent: too large for the channel, an unsupported file, or a network error. | Tell the user it did not arrive; retry, or send a smaller file. |
 | `Error deleting file:` (ERROR) | The `delete` tool failed. | Read the error (often the path). |
 | `[Discord] Send failed:` (ERROR) / `[Discord] Send retry failed:` (ERROR) / `[Discord] Send error:` (ERROR) / `[Discord] Edit failed:` / `[Discord] Delete failed:` (and `… error:`) | A Discord message was not sent, or a status message could not be edited or deleted. | Check the Discord sections (token, rate limit, network). |
-| `[Discord] DM channel open failed:` (with `HTTP <status>`, `HTTP <status> without a channel id` or a network error, then when it was tried: `(start)`, `(ready)`, `(resumed)`, or `(<that>, then a reconnect)` for the one retry made when the connection came back during a failed attempt) | The owner's Discord DM could not be opened, so until it is known, scheduled tasks and heartbeats skip sending to the owner. It is retried when the Discord connection comes back, and one DM from the owner restores it at once. Only the owner's DM is ever used. | The owner sends the bot one DM. Repeated → check the token, the Owner ID in Settings and the network. |
+| `[Discord] DM channel open failed:` (with `HTTP <status>`, `HTTP <status> without a channel id` or a network error, then when it was tried: `(start)`, `(ready)`, `(resumed)`, or `(<that>, then a reconnect)` for the one retry made when the connection came back during a failed attempt) | The owner's Discord DM could not be opened. Until it is known, heartbeats do not run and scheduled tasks cannot deliver. It is retried when the Discord connection comes back, and one DM from the owner restores it at once. Only the owner's DM is ever used. | The owner sends the bot one DM. See the Discord section on heartbeats and reminders that don't arrive. Repeated → check the token, the Owner ID in Settings and the network. |
 | `[Skills] Skipping '<name>': broken symlink` / `… path escapes skills directory` / `… cannot resolve path` / `Skipping '<name>/SKILL.md': symlink escapes skills directory` | The skill folder was ignored for safety. This is not a missing requirement. | Replace the link with a real folder inside `skills/`. |
 | `[Skills] Warning: <path>: …` | The skill's SKILL.md is missing `name`, `description` or `version`, or uses the old "Trigger:" line. It still loads. | Fix the frontmatter. |
 | `Error loading skill <name>:` (ERROR) / `[Skills] Cannot resolve skills directory:` (ERROR) / `Error reading skills directory:` (ERROR) | That skill, or every skill, did not load. | Read the error; check `skills/<name>/SKILL.md`. |
@@ -1431,7 +1445,7 @@ This is intended product behavior, not a bug or a "PYUSD/Token-2022 limitation."
 ### Error: `confirmation_buttons_not_allowed` (BAT-1067)
 
 **Symptoms:** `telegram_send` returns `error: "confirmation_buttons_not_allowed"` with a `detail` naming the offending button.
-**Cause:** the agent tried to attach a Confirm/Approve/Cancel/Retry inline button to a **fund-moving / confirmation-gated** action (the button's callback_data or label matched a confirm-verb + a fund keyword, e.g. `confirm_swap`, `approve_send`, `retry_swap`, `cancel_order`). The deterministic guard in `tools/telegram.js` rejects it **before** sending. Inline button taps are ordinary chat messages — they can NEVER satisfy the confirmation gate (only a literal `YES`/`NO`/`/approve`/`/deny` does), so such a button would create a confusing double-confirm.
+**Cause:** the agent tried to attach a Confirm/Approve/Cancel/Retry inline button to a **fund-moving / confirmation-gated** action (the button's callback_data or label matched a confirm-verb + a fund keyword, e.g. `confirm_swap`, `approve_send`, `retry_swap`, `cancel_order`). The deterministic guard in `tools/telegram.js` rejects it **before** sending. Inline button taps are ordinary chat messages — they can NEVER satisfy the confirmation gate (only the owner's own plain-text `YES`/`NO`/`/approve`/`/deny` does), so such a button would create a confusing double-confirm.
 **Fix:** do NOT add your own confirm/cancel buttons for gated actions. Preview the action (amount / recipient / quote) as plain text and call the tool — the system confirmation gate asks the user for YES when policy requires it. Buttons are for navigation / non-sensitive choices only.
 
 ## burner policy (BAT-1013)
