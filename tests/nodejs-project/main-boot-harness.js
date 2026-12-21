@@ -197,8 +197,12 @@ function startStub(rec, state, opts) {
                 if (method === 'getMe') return json(res, 200, { ok: true, result: { id: 999000, is_bot: true, first_name: 'Harness', username: BOT_USERNAME } });
                 if (method === 'getUpdates') {
                     if (parsed && parsed.offset === -1) return json(res, 200, { ok: true, result: [] });
+                    const pollNo = ++state.polls; // long polls only, in arrival order
                     const reply = () => {
                         const updates = state.tgQueue.splice(0);
+                        // Remember which poll carried each update, so a waiter can require a LATER
+                        // poll: main.js sends the next one only after it handled this batch.
+                        for (const u of updates) state.tgTakenAt.set(u.update_id, pollNo);
                         json(res, 200, { ok: true, result: updates });
                     };
                     if (state.tgQueue.length) return reply();
@@ -235,7 +239,12 @@ function startStub(rec, state, opts) {
                 rec.dcRest.push(route);
                 const custom = opts.discordRest ? opts.discordRest(route, parsed) : null;
                 if (custom) return json(res, custom.status, custom.body || {});
-                if (route === 'POST /users/@me/channels') return json(res, 200, { id: DC_OWNER_DM, type: 1 });
+                if (route === 'POST /users/@me/channels') {
+                    // Only the configured owner's DM exists here: an open for anyone else is refused,
+                    // so a regression that opened another user's DM could not pass as the owner's.
+                    if (!parsed || parsed.recipient_id !== DC_OWNER) return json(res, 400, { message: 'unexpected recipient_id', code: 50035 });
+                    return json(res, 200, { id: DC_OWNER_DM, type: 1 });
+                }
                 const m = route.match(/^POST \/channels\/([^/]+)\/messages$/);
                 if (m) {
                     rec.dcSends.push({ channelId: m[1], content: String(parsed && parsed.content) });
@@ -337,7 +346,7 @@ async function runBoot(opts, script) {
     fs.writeFileSync(preload, `(${childPreload.toString()})();\n`);
 
     const rec = newRecord();
-    const state = { tgQueue: [], tgWaiter: null, nextUpdateId: 7000, nextMessageId: 70, gwSock: null, gwSeq: 1, gwReady: false };
+    const state = { tgQueue: [], tgWaiter: null, polls: 0, tgTakenAt: new Map(), nextUpdateId: 7000, nextMessageId: 70, gwSock: null, gwSeq: 1, gwReady: false };
     const logPath = path.join(ws, 'node_debug.log');
     const readLog = () => { try { return fs.readFileSync(logPath, 'utf8'); } catch (_) { return ''; } };
     let stub = null;
@@ -359,12 +368,12 @@ async function runBoot(opts, script) {
             if (state.tgWaiter) state.tgWaiter();
         },
         async tgDeliverAndWait(messages, ms = 10000) {
-            const polls = () => rec.tgMethods.filter((m) => m === 'getUpdates').length;
-            const before = polls();
             boot.tgDeliver(messages);
-            // The long poll that was waiting answers with the batch; main.js handles every update
-            // in it synchronously, then polls again.
-            await boot.waitFor(() => state.tgQueue.length === 0 && polls() > before, 'main.js to take the batch and poll again', ms);
+            const last = state.nextUpdateId; // the batch's final update_id
+            // Some poll carries the batch (the one waiting now, or the next to arrive). main.js
+            // handles every update in it synchronously and only then sends another poll, so a poll
+            // numbered after the carrier proves the whole batch went through ingress.
+            await boot.waitFor(() => state.tgTakenAt.has(last) && state.polls > state.tgTakenAt.get(last), 'main.js to take the batch and poll again', ms);
         },
         async settle(pred, ms) {
             const end = Date.now() + ms;
