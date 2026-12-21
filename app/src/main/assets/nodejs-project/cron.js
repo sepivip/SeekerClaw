@@ -724,6 +724,12 @@ const cronService = {
             if (payloadKind === 'reminder') {
                 const ownerChatId = _getOwnerChatId ? _getOwnerChatId() : getOwnerId();
                 const message = `⏰ **Reminder**\n\n${job.payload.message}\n\n_Set ${formatDuration(Date.now() - job.createdAtMs)} ago_`;
+                // BAT-1784: no owner chat yet (no owner, or the owner's Discord DM not known yet):
+                // record a failure instead of sending to nowhere and calling it delivered.
+                if (!ownerChatId) {
+                    log(`[Cron] WARNING: ownerChatId missing, cannot deliver reminder for job ${job.id}`, 'ERROR');
+                    throw new Error('ownerChatId not available for reminder delivery');
+                }
                 if (_sendMessage) {
                     await Promise.race([_sendMessage(ownerChatId, message), timeoutPromise]);
                     delivered = true;

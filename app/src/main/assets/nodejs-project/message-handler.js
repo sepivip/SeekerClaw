@@ -1419,7 +1419,8 @@ function handleReactionUpdate(reaction) {
     deps.log(`Reaction: ${eventText}`, 'DEBUG');
 
     // Queue through chatQueues to avoid race conditions with concurrent message handling.
-    // Use numeric chatId as key (same as enqueueMessage) so reactions serialize with messages.
+    // Use numeric chatId as key (the same key chat-ingress.js queues messages under) so reactions
+    // serialize with messages.
     const prev = deps.chatQueues.get(chatId) || Promise.resolve();
     const task = prev.then(() => {
         deps.addToConversation(chatId, 'user', `[system event] ${eventText}`);

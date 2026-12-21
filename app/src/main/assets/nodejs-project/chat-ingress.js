@@ -12,7 +12,8 @@
 //   enqueueMessage(msg)             a normalized message from another adapter (Discord)
 //   enqueueSyntheticMessage(msg)    text the app built itself (inline-button taps); it can
 //                                   never answer a confirmation
-// Each message is evaluated once; whatever is not consumed goes to queueMessage() unchanged.
+// Each message is evaluated once; whatever is not consumed is queued unchanged (the queue itself
+// is internal, so nothing reaches handleMessage() without passing this step).
 //
 // No config.js dependency: everything comes in through createChatIngress(deps).
 
@@ -32,9 +33,16 @@ function telegramSenderId(message) {
     return Number.isSafeInteger(from.id) && from.id > 0 ? String(from.id) : null;
 }
 
+/**
+ * True only for text the sender typed in this chat: not media, and not a forward (forward_origin,
+ * or forward_date on older payloads, or a channel's automatic forward) or an inline-bot result
+ * (via_bot). A forwarded "YES" is someone else's words, so it cannot answer a confirmation.
+ */
 function isPlainTelegramText(message) {
     return typeof message.text === 'string' && message.text.trim() !== ''
-        && !message.photo && !message.video && !message.document && !message.sticker && !message.voice;
+        && !message.photo && !message.video && !message.document && !message.sticker && !message.voice
+        && !message.forward_origin && !message.forward_date && !message.is_automatic_forward
+        && !message.via_bot;
 }
 
 function nagText(toolName) {
@@ -138,7 +146,7 @@ function createChatIngress(deps) {
         if (!consumed) queueMessage(msg);
     }
 
-    return { handleTelegramMessage, enqueueMessage, enqueueSyntheticMessage, queueMessage };
+    return { handleTelegramMessage, enqueueMessage, enqueueSyntheticMessage };
 }
 
 module.exports = { createChatIngress, telegramSenderId };

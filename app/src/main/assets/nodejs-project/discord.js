@@ -38,9 +38,14 @@ let reconnectTimer = null; // Track reconnect timer for cleanup (S-NEW-4)
 // else never sets it, and while it is unknown proactive senders skip rather than guess.
 let ownerDmChannelId = null;
 let ownerDmOpenInFlight = false; // one open request at a time
+let ownerDmOpenStartedAt = 0;    // when that request was sent
 let ownerDmFollowUp = false;     // a READY/RESUMED arrived while that request was in flight
 let ownerDmGeneration = 0;       // bumped by start()/stop(): a completion from before is stale
 const SNOWFLAKE = /^\d{1,25}$/;
+// The open request times out after 10 s, but a connection that drops mid-response can leave its
+// promise unsettled (http.js has no response 'aborted' handler). A request still in flight after
+// this long is treated as lost the next time a READY/RESUMED asks for an open.
+const OWNER_DM_OPEN_STALE_MS = 15000;
 const MAX_RECONNECT_DELAY = 30000;
 
 // ── Gateway Connection ──────────────────────────────────────────────────────
@@ -418,10 +423,16 @@ function resetOwnerDmOpen() {
 function openOwnerDm(trigger) {
     if (stopped || !DISCORD_OWNER_ID || ownerDmChannelId) return;
     if (ownerDmOpenInFlight) {
-        ownerDmFollowUp = true;
-        return;
+        if (Date.now() - ownerDmOpenStartedAt < OWNER_DM_OPEN_STALE_MS) {
+            ownerDmFollowUp = true;
+            return;
+        }
+        // That request never settled: forget it (its completion is now stale) and send a new one.
+        log(`[Discord] DM channel open never finished; sending a new one (${trigger})`, 'DEBUG');
+        resetOwnerDmOpen();
     }
     ownerDmOpenInFlight = true;
+    ownerDmOpenStartedAt = Date.now();
     ownerDmFollowUp = false;
     const generation = ownerDmGeneration;
     const body = JSON.stringify({ recipient_id: DISCORD_OWNER_ID });
@@ -442,11 +453,15 @@ function openOwnerDm(trigger) {
             }
             return;
         }
+        if (ownerDmChannelId) return; // the owner's DM was learned meanwhile: nothing failed
         const detail = status >= 200 && status < 300 ? `HTTP ${status} without a channel id` : `HTTP ${status}`;
         log(`[Discord] DM channel open failed: ${detail} (${trigger})`, 'WARN');
     }, (e) => {
-        if (generation !== ownerDmGeneration) return;
-        log(`[Discord] DM channel open failed: ${e.message} (${trigger})`, 'WARN');
+        if (generation !== ownerDmGeneration || ownerDmChannelId) return;
+        log(`[Discord] DM channel open failed: ${e && e.message} (${trigger})`, 'WARN');
+    }).catch(() => {
+        // Reached only if a handler above threw (e.g. log itself); nothing to add, but the
+        // in-flight state must still be released below or later opens would be blocked.
     }).then(() => {
         if (generation !== ownerDmGeneration) return;
         ownerDmOpenInFlight = false;

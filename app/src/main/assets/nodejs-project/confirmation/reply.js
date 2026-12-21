@@ -15,6 +15,11 @@
 // (missing, 'undefined', a number, an empty string) is not an identity and cannot authorize.
 const CHAT_USER_ID = /^\d{1,25}$/;
 
+// Exactly YES or NO, ASCII letters in any case. (A regex rather than toUpperCase(): /i without
+// the u flag never folds a non-ASCII letter into ASCII, so 'yeſ' is not 'YES'.)
+const YES = /^yes$/i;
+const NO = /^no$/i;
+
 // /approve or /deny, optionally addressed to a bot (/approve@SomeBot). Telegram usernames are
 // 5-32 characters of [A-Za-z0-9_]; the wider bound only keeps the match total.
 const CONFIRM_COMMAND = /^\/(approve|deny)(?:@([A-Za-z0-9_]{1,64}))?$/i;
@@ -35,9 +40,8 @@ function parseConfirmationAnswer(text, botUsername) {
     if (typeof text !== 'string') return null;
     const body = text.trim();
     if (!body) return null;
-    const upper = body.toUpperCase();
-    if (upper === 'YES') return 'approve';
-    if (upper === 'NO') return 'deny';
+    if (YES.test(body)) return 'approve';
+    if (NO.test(body)) return 'deny';
     const m = CONFIRM_COMMAND.exec(body);
     if (!m) return null;
     if (m[2] !== undefined) {

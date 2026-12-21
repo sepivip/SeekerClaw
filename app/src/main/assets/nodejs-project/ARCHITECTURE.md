@@ -51,18 +51,19 @@ main.js (orchestrator)
 
 ## Dependency Injection
 
-Eight injection points break circular dependencies:
+Seven injection points break circular dependencies:
 
 | Setter | Target | Wired in | Injects |
 |--------|--------|----------|---------|
 | `init(obj)` | message-handler.js | main.js | `{telegram, ai, tools, memory, cron, noteOwnerChat, ...}` |
-| `createChatIngress(obj)` | chat-ingress.js | main.js | `{pendingConfirmations, chatQueues, handleMessage, sendSystemMessage, getOwnerId, getBotUsername, normalizeTelegramMessage, log}` |
 | `setSendMessage(fn)` | cron.js | main.js | `sendMessage` from telegram.js |
 | `setShutdownDeps(obj)` | database.js | main.js | `{conversations, saveSessionSummary, MIN_MESSAGES_FOR_SUMMARY}` |
 | `setChatDeps(obj)` | ai.js | main.js | `{executeTool, getTools, getMcpStatus, requestConfirmation, lastToolUseTime, lastIncomingMessages}` |
 | `setMcpExecuteTool(fn)` | tools.js | main.js | MCP tool executor from MCPManager |
 | `setRedactFn(fn)` | config.js | main.js | `redactSecrets` from security.js |
 | `setDb(fn)` | memory.js | database.js | DB getter (`() => db`) at module load time |
+
+Factory (no cycle to break): main.js builds the inbound-message step with `createChatIngress({pendingConfirmations, chatQueues, handleMessage, sendSystemMessage, getOwnerId, getBotUsername, normalizeTelegramMessage, log})` from chat-ingress.js.
 
 ## Error Signaling Convention
 

@@ -354,7 +354,7 @@ const ingress = createChatIngress({
     pendingConfirmations,
     chatQueues,
     handleMessage,
-    sendSystemMessage: (chatId, text) => channel.sendMessageSystem(chatId, text),
+    sendSystemMessage: sendMessageSystem,
     getOwnerId,
     getBotUsername: () => botUsername,
     normalizeTelegramMessage,
@@ -518,7 +518,8 @@ async function autoResumeOnStartup() {
 /**
  * Convert raw Telegram message into channel-agnostic normalized shape.
  * Note: the confirmation step in chat-ingress.js also reads raw Telegram fields
- * (chat.id, from, sender_chat, text) but those are pre-enqueue checks, not passed to handleMessage.
+ * (chat.id, from, sender_chat, text, the media and forward fields) but those are pre-enqueue
+ * checks, not passed to handleMessage.
  */
 function normalizeTelegramMessage(msg) {
     const media = extractMedia(msg);
