@@ -633,16 +633,6 @@ function getOwnerChatId() {
     return ownerDmChannelId;
 }
 
-/** Test-only: feed a gateway dispatch, and reset the owner-DM state between cases. */
-function _handleDispatchForTest(event, data) {
-    handleDispatch(event, data);
-}
-function _resetForTests() {
-    stopped = false;
-    ownerDmChannelId = null;
-    resetOwnerDmOpen();
-}
-
 /**
  * Create a no-op status reaction controller for Discord (v1).
  * Discord doesn't support message reactions via the same UX pattern.
@@ -670,6 +660,4 @@ module.exports = {
     getOwnerChatId,
     noteOwnerChat,
     createStatusReactionController,
-    _handleDispatchForTest,
-    _resetForTests,
 };
