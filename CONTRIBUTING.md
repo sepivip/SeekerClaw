@@ -12,9 +12,9 @@ Thanks for your interest in contributing! This guide will help you get started.
 
 ### Prerequisites
 
-- **Android Studio** Ladybug (2024.2+) or newer
+- **Android Studio** Narwhal 3 Feature Drop (2025.1.3) or newer — the first version that supports the project's Android Gradle Plugin (8.13)
 - **JDK 17** (bundled with Android Studio)
-- **Android SDK 35** (install via SDK Manager)
+- **Android SDK 36** (install via SDK Manager)
 - **Git**
 
 ### Clone & Build
@@ -22,17 +22,17 @@ Thanks for your interest in contributing! This guide will help you get started.
 ```bash
 git clone https://github.com/sepivip/SeekerClaw.git
 cd SeekerClaw
-./gradlew assembleDebug
+./gradlew assembleDappStoreDebug
 ```
 
-The debug APK will be at `app/build/outputs/apk/debug/app-debug.apk`.
+The debug APK will be at `app/build/outputs/apk/dappStore/debug/app-dappStore-debug.apk`.
 
 > **Note:** Firebase Analytics is optional. The build works without `google-services.json` — analytics calls become no-ops.
 
 ### Run on Device
 
 ```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/dappStore/debug/app-dappStore-debug.apk
 ```
 
 Use `-r` to preserve existing app data (config, memory, skills).
@@ -61,7 +61,7 @@ The Node.js agent's module breakdown is in [app/src/main/assets/nodejs-project/A
 - CommonJS modules (`require` / `module.exports`)
 - Node 18 LTS APIs only (no Node 22+ features)
 - SQL.js for database (not `node:sqlite`)
-- All tools defined in `tools.js` TOOLS array
+- Tools are defined per domain in `tools/<domain>.js` and merged into `TOOLS` by `tools/index.js`
 
 ## Pull Request Process
 
