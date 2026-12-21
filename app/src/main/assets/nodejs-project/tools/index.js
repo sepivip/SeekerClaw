@@ -339,7 +339,8 @@ function formatConfirmationMessage(toolName, input, policyMessage) {
                 details = `**${esc(toolName)}**`;
         }
     }
-    return `⚠️ **Action requires confirmation:**\n\n${details}\n\nReply **YES** to proceed or anything else to cancel.\n_(Auto-cancels in 60s)_`;
+    // BAT-1784: only the owner's YES / NO counts (chat-ingress.js); anything else leaves it pending.
+    return `⚠️ **Action requires confirmation:**\n\n${details}\n\nOnly the owner can confirm. Reply **YES** to proceed or **NO** to cancel; other replies leave this pending.\n_(Cancels automatically after 60s)_`;
 }
 
 // Send confirmation message and wait for user reply (Promise-based).

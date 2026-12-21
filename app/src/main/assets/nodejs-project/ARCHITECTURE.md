@@ -8,6 +8,8 @@ Core CommonJS modules in `nodejs-project/`:
 |--------|------|
 | `main.js` | Entry point, orchestrator, dependency wiring |
 | `message-handler.js` | Command dispatch, message processing, reaction handling (extracted from main.js) |
+| `chat-ingress.js` | The step every inbound message takes before `handleMessage()`: settles a pending confirmation, otherwise queues the message per chat (BAT-1784); deps injected by main.js |
+| `confirmation/reply.js` | Decides whether a message answers a pending confirmation: only the owner's plain-text YES/NO or `/approve`/`/deny` (BAT-1784); pure |
 | `tools.js` | Tool definitions (`TOOLS` array) and `executeTool()` dispatch |
 | `ai.js` | AI engine (chat, conversations, sessions, health) |
 | `solana.js` | Solana RPC, Jupiter DEX, wallet management |
@@ -31,6 +33,7 @@ Also present: `sql-wasm.js` (third-party SQL.js WASM bundle, not a SeekerClaw mo
 ```
 main.js (orchestrator)
 ├── message-handler.js ← telegram, ai, tools, memory, cron
+├── chat-ingress.js ← confirmation/reply (everything else injected)
 ├── tools.js ← config, security, bridge, memory, cron, database, solana, web, telegram, ai, skills
 ├── ai.js ← config, telegram, web, bridge, memory, skills, database, refusal-notice
 ├── mcp-client.js (standalone)
@@ -48,11 +51,12 @@ main.js (orchestrator)
 
 ## Dependency Injection
 
-Seven injection points break circular dependencies:
+Eight injection points break circular dependencies:
 
 | Setter | Target | Wired in | Injects |
 |--------|--------|----------|---------|
-| `init(obj)` | message-handler.js | main.js | `{telegram, ai, tools, memory, cron, ...}` |
+| `init(obj)` | message-handler.js | main.js | `{telegram, ai, tools, memory, cron, noteOwnerChat, ...}` |
+| `createChatIngress(obj)` | chat-ingress.js | main.js | `{pendingConfirmations, chatQueues, handleMessage, sendSystemMessage, getOwnerId, getBotUsername, normalizeTelegramMessage, log}` |
 | `setSendMessage(fn)` | cron.js | main.js | `sendMessage` from telegram.js |
 | `setShutdownDeps(obj)` | database.js | main.js | `{conversations, saveSessionSummary, MIN_MESSAGES_FOR_SUMMARY}` |
 | `setChatDeps(obj)` | ai.js | main.js | `{executeTool, getTools, getMcpStatus, requestConfirmation, lastToolUseTime, lastIncomingMessages}` |

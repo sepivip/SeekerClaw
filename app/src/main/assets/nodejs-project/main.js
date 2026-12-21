@@ -322,6 +322,7 @@ const {
 const messageHandler = require('./message-handler');
 const { handleCommand, handleMessage, handleReactionUpdate } = messageHandler;
 const initMessageHandler = messageHandler.init;
+const { createChatIngress } = require('./chat-ingress');
 
 // ============================================================================
 // POLLING LOOP
@@ -342,40 +343,23 @@ const lastIncomingMessages = new Map(); // chatId -> { messageId, chatId }
 // Per-chat message queue: prevents concurrent handleMessage() for the same chat
 const chatQueues = new Map(); // chatId -> Promise chain
 
-function enqueueMessage(msg) {
-    const chatId = msg.chatId ?? msg.chat?.id;
-    const text = (msg.text || msg.caption || '').trim();
-    const hasMedia = !!(msg.media);
+// This bot's Telegram username, from getMe at startup. A confirmation command addressed to a
+// bot (/approve@name) only counts when it names this bot (BAT-1784).
+let botUsername = null;
 
-    // Intercept confirmation replies BEFORE queuing — prevents deadlock.
-    // The tool call holding the queue is waiting for confirmation to resolve.
-    // If we queue the YES reply, it waits behind the tool call → deadlock.
-    const pending = pendingConfirmations.get(chatId);
-    if (pending && text && !hasMedia) {
-        const upper = text.toUpperCase().trim();
-        const isApprove = upper === 'YES' || text.toLowerCase() === '/approve';
-        const isDeny = upper === 'NO' || text.toLowerCase() === '/deny';
-        if (isApprove || isDeny) {
-            log(`[Confirm] User replied "${text}" for ${pending.toolName} → ${isApprove ? 'APPROVED' : 'REJECTED'}`, 'INFO');
-            pending.resolve(isApprove);
-            pendingConfirmations.delete(chatId);
-            return; // Don't enqueue — confirmation resolved
-        } else {
-            channel.sendMessageSystem(chatId, `⏳ Reply YES or NO to confirm ${pending.toolName} first.`).catch(() => {});
-            return; // Don't enqueue other messages during pending confirmation
-        }
-    }
-
-    const prev = chatQueues.get(chatId) || Promise.resolve();
-    const next = prev.then(() => handleMessage(msg)).catch(e =>
-        log(`Message handler error: ${e.message}`, 'ERROR')
-    );
-    chatQueues.set(chatId, next);
-    // Cleanup finished queues to prevent memory leak
-    next.then(() => {
-        if (chatQueues.get(chatId) === next) chatQueues.delete(chatId);
-    });
-}
+// Every inbound message goes through the ingress: it settles a pending confirmation BEFORE
+// queuing (the turn that asked holds the chat's queue, so a queued YES would deadlock), and only
+// the owner's plain-text answer counts (BAT-1784). Everything else is queued for handleMessage().
+const ingress = createChatIngress({
+    pendingConfirmations,
+    chatQueues,
+    handleMessage,
+    sendSystemMessage: (chatId, text) => channel.sendMessageSystem(chatId, text),
+    getOwnerId,
+    getBotUsername: () => botUsername,
+    normalizeTelegramMessage,
+    log,
+});
 
 // ============================================================================
 // P2.4b: AUTO-RESUME — scan for fresh incomplete checkpoints on startup
@@ -533,8 +517,8 @@ async function autoResumeOnStartup() {
 
 /**
  * Convert raw Telegram message into channel-agnostic normalized shape.
- * Note: the confirmation interception in poll() also reads raw Telegram fields
- * (chat.id, text) but those are pre-enqueue checks, not passed to handleMessage.
+ * Note: the confirmation step in chat-ingress.js also reads raw Telegram fields
+ * (chat.id, from, sender_chat, text) but those are pre-enqueue checks, not passed to handleMessage.
  */
 function normalizeTelegramMessage(msg) {
     const media = extractMedia(msg);
@@ -592,33 +576,9 @@ async function poll() {
                 for (const update of result.result) {
                     offset = update.update_id + 1;
                     if (update.message) {
-                        // Intercept confirmation replies before normal message handling
-                        const msgChatId = update.message.chat.id;
-                        const pending = pendingConfirmations.get(msgChatId);
-                        const msgText = (update.message.text || '').trim();
-                        const isPlainText = msgText && !update.message.photo && !update.message.video
-                            && !update.message.document && !update.message.sticker && !update.message.voice;
-                        if (pending && isPlainText) {
-                            // Only explicit YES/NO or /approve//deny consume the confirmation.
-                            // Other messages pass through to normal handling so random text
-                            // doesn't accidentally reject a pending action (timeout handles ignore).
-                            // Strip @botusername for group chat compatibility.
-                            const normalized = msgText.toLowerCase().replace(/@\w+$/, '');
-                            const upper = msgText.toUpperCase();
-                            const isApprove = upper === 'YES' || normalized === '/approve';
-                            const isDeny = upper === 'NO' || normalized === '/deny';
-                            if (isApprove || isDeny) {
-                                log(`[Confirm] User replied "${msgText}" for ${pending.toolName} → ${isApprove ? 'APPROVED' : 'REJECTED'}`, 'INFO');
-                                pending.resolve(isApprove);
-                                pendingConfirmations.delete(msgChatId);
-                            } else {
-                                // Don't enqueue other messages during pending confirmation
-                                // to prevent overlapping tool calls from overwriting the entry
-                                sendMessageSystem(msgChatId, `⏳ Reply YES or NO (or /approve / /deny) to confirm ${pending.toolName} first.`).catch(() => {});
-                            }
-                        } else {
-                            enqueueMessage(normalizeTelegramMessage(update.message));
-                        }
+                        // Settles a pending confirmation (owner's plain-text answer only) or
+                        // queues the message — see chat-ingress.js (BAT-1784).
+                        ingress.handleTelegramMessage(update.message);
                     }
                     if (update.callback_query) {
                         const cb = update.callback_query;
@@ -641,7 +601,8 @@ async function poll() {
                             if (quickText) {
                                 const safeData = (cb.data || '').replace(/[\r\n\t"\\]/g, ' ').trim();
                                 log(`[QuickAction] "${safeData}" → feeding mapped message`, 'DEBUG');
-                                enqueueMessage({
+                                // App-built text: it can never answer a confirmation (BAT-1784).
+                                ingress.enqueueSyntheticMessage({
                                     chatId: cbChat.id,
                                     senderId: String(cb.from.id),
                                     text: (quickText || '').trim(),
@@ -673,7 +634,7 @@ async function poll() {
                                 // Length + fingerprint identifies WHICH message was tapped
                                 // without reproducing it.
                                 log(`[Callback] Button tapped: "${buttonData}" on message: msgLen=${_byteLen(originalText)} msgFp=${_fp(originalText)}`, 'DEBUG');
-                                enqueueMessage({
+                                ingress.enqueueSyntheticMessage({
                                     chatId: cbChat.id,
                                     senderId: String(cb.from.id),
                                     text: `[Tapped button: "${buttonData}"] (on message: "${originalText}")`,
@@ -795,6 +756,7 @@ telegram('getMe')
     .then(async result => {
         if (result.ok) {
             log(`Bot connected: @${result.result.username}`, 'DEBUG');
+            botUsername = typeof result.result.username === 'string' ? result.result.username : null;
 
             // Condensed startup banner (Phase 4 — single INFO line replaces 10+ verbose startup lines)
             const _skillCount = loadSkills().length;
@@ -847,6 +809,7 @@ telegram('getMe')
                 handleQuickCommand,
                 androidBridgeCall,
                 chatQueues, lastIncomingMessages,
+                noteOwnerChat: (chatId) => channel.noteOwnerChat(chatId),
             });
 
             // Wire MCP routing into tools.js
@@ -997,6 +960,7 @@ telegram('getMe')
             handleQuickCommand,
             androidBridgeCall,
             chatQueues, lastIncomingMessages,
+            noteOwnerChat: (chatId) => channel.noteOwnerChat(chatId),
         });
 
         // Wire MCP routing into tools.js
@@ -1024,9 +988,9 @@ telegram('getMe')
         writeAgentHealthFile();
         setInterval(() => writeAgentHealthFile(), 60000);
 
-        // Start Discord gateway — messages flow through enqueueMessage
+        // Start Discord gateway — messages flow through the ingress (chat-ingress.js)
         channel.start((normalized) => {
-            enqueueMessage(normalized);
+            ingress.enqueueMessage(normalized);
         });
 
         // Notify owner we're online (if DM channel is available from proactive open)
