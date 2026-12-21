@@ -177,10 +177,11 @@ function applyMutation(src, m) {
 /**
  * A temp copy of the bundle with each { file, from, to } applied (see applyMutation).
  * If any step fails, the copy is removed before the error is thrown.
+ * @param {{ tmpRoot?: string }} [opts] where to make the copy (default: the OS temp dir)
  * @returns {{ dir: string, cleanup: Function }}
  */
-function copyBundle(mutations) {
-    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sc-mutant-')));
+function copyBundle(mutations, opts = {}) {
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(opts.tmpRoot || os.tmpdir(), 'sc-mutant-')));
     const cleanup = () => fs.rmSync(tmp, { recursive: true, force: true });
     const dir = path.join(tmp, 'nodejs-project');
     try {

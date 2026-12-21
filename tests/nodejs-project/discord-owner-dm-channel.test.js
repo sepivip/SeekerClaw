@@ -381,11 +381,15 @@ async function negativeControls() {
         assert.strictEqual(H.applyMutation('p $& q\r\n', { file: 'x.js', from: '$& q', to: '$1\nr' }), 'p $1\r\nr\r\n');
     });
     await check('mutation helper: a copy whose anchor does not match is removed before the error', async () => {
-        const mine = () => new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('sc-mutant-')));
-        const before = mine();
-        assert.throws(() => H.copyBundle([{ file: 'discord.js', from: 'no such anchor in discord.js', to: '' }]), /matched 0 times/);
-        const left = [...mine()].filter((n) => !before.has(n));
-        assert.deepStrictEqual(left, [], `temp copies left behind: ${left.join(', ')}`);
+        // A private root, so only this call's copy is looked at.
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-cleanup-check-'));
+        try {
+            const bad = [{ file: 'discord.js', from: 'no such anchor in discord.js', to: '' }];
+            assert.throws(() => H.copyBundle(bad, { tmpRoot: root }), /matched 0 times/);
+            assert.deepStrictEqual(fs.readdirSync(root), [], 'the failed copy was left behind');
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
     });
     await check('negative control: with the old pre-gate cache back in discord.js, the stranger gets "Back online"', async () => {
         const copy = H.copyBundle([{
