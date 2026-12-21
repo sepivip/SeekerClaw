@@ -1715,6 +1715,9 @@ let lastRateLimitTokensReset = '';
 let _consecutiveAuthFailures = 0;
 let _sessionExpired = false;
 let _sessionExpiryNotified = false;
+// BAT-1784: the autonomous expiry notice is due once per expiry. It stays due while no owner chat
+// is known (Discord before the owner's DM is known) and goes out on a later counted auth failure.
+let _sessionExpiryNoticeDue = false;
 let _sessionExpiredAt = 0;
 const AUTH_FAIL_THRESHOLD = 3;
 const SESSION_PROBE_INTERVAL_MS = 5 * 60 * 1000; // 5 min cooldown probe
@@ -2131,6 +2134,7 @@ async function claudeApiCall(body, chatId, traceCtx = {}) {
             if (_sessionExpired) {
                 _sessionExpired = false;
                 _sessionExpiryNotified = false;
+                _sessionExpiryNoticeDue = false;
                 log('[Session] Token recovered — resuming normal operation', 'INFO');
             }
         } else {
@@ -2154,17 +2158,22 @@ async function claudeApiCall(body, chatId, traceCtx = {}) {
                     _sessionExpired = true;
                     _sessionExpiredAt = Date.now();
                     log(`[Session] ${_consecutiveAuthFailures} consecutive auth failures — session marked expired`, 'ERROR');
-                    // Notify owner via Telegram (fire-and-forget).
-                    // BAT-1155 D-recover: reconcile the two remediation surfaces into ONE
-                    // consistent message. A revoked xAI OAuth family classifies as 'reauth'
-                    // \u2014 surface the reconnect copy (never the generic "session has expired",
-                    // and never "add an API key"), and gate the AUTONOMOUS notice on the
-                    // provider's persisted notify-once so a dead-token BOOT doesn't re-notify
-                    // every restart. Explicit user requests still get the reconnect reply via
-                    // errClass.userMessage (thrown at the error-surface below) \u2014 never silent.
-                    // BAT-1784: no owner chat known yet (Discord before the owner's DM is known):
-                    // send nothing and reserve nothing, so a later dead turn can still notify.
-                    if (!_sessionExpiryNotified && channel.getOwnerChatId()) {
+                    _sessionExpiryNoticeDue = true;
+                }
+                // Notify the owner (fire-and-forget), once per expiry.
+                // BAT-1155 D-recover: reconcile the two remediation surfaces into ONE
+                // consistent message. A revoked xAI OAuth family classifies as 'reauth'
+                // \u2014 surface the reconnect copy (never the generic "session has expired",
+                // and never "add an API key"), and gate the AUTONOMOUS notice on the
+                // provider's persisted notify-once so a dead-token BOOT doesn't re-notify
+                // every restart. Explicit user requests still get the reconnect reply via
+                // errClass.userMessage (thrown at the error-surface below) \u2014 never silent.
+                // BAT-1784: while no owner chat is known (Discord before the owner's DM is known)
+                // nothing is sent or reserved and the notice stays due; the next counted auth
+                // failure (a later probe) after the chat is known sends it.
+                if (_sessionExpiryNoticeDue && channel.getOwnerChatId()) {
+                    _sessionExpiryNoticeDue = false;
+                    if (!_sessionExpiryNotified) {
                         const isReauth = errClass.type === 'reauth';
                         const alreadyNotified = isReauth
                             && typeof adapter.shouldSurfaceReauthNotice === 'function'
@@ -4502,6 +4511,7 @@ module.exports = {
     resetSessionExpiry: () => {
         _sessionExpired = false;
         _sessionExpiryNotified = false;
+        _sessionExpiryNoticeDue = false;
         _consecutiveAuthFailures = 0;
         log('[Session] Expiry state reset — will retry API calls', 'INFO');
     },
