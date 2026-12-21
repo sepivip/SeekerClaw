@@ -10,8 +10,11 @@
 //
 // A scenario gets a `boot` handle:
 //   boot.tgDeliver([message, ...])  Telegram: queue raw Bot API messages for the next getUpdates
+//   boot.tgDeliverAndWait([...])    the same, then wait until main.js has taken the batch and
+//                                   polled again (so every message in it went through ingress)
 //   boot.gwDispatch(type, data)     Discord: send a gateway dispatch (op 0)
 //   boot.waitFor(pred, what, ms)    poll until pred() is truthy (throws with `what` on timeout)
+//   boot.settle(pred, ms)           poll until pred() is truthy or ms pass; never throws
 //   boot.sleep(ms)
 //   boot.log()                      the child's node_debug.log so far
 //   boot.rec                        everything the stubs saw (see newRecord below)
@@ -354,6 +357,18 @@ async function runBoot(opts, script) {
                 state.tgQueue.push({ update_id: ++state.nextUpdateId, message: Object.assign({ message_id: ++state.nextMessageId, date: now }, m) });
             }
             if (state.tgWaiter) state.tgWaiter();
+        },
+        async tgDeliverAndWait(messages, ms = 10000) {
+            const polls = () => rec.tgMethods.filter((m) => m === 'getUpdates').length;
+            const before = polls();
+            boot.tgDeliver(messages);
+            // The long poll that was waiting answers with the batch; main.js handles every update
+            // in it synchronously, then polls again.
+            await boot.waitFor(() => state.tgQueue.length === 0 && polls() > before, 'main.js to take the batch and poll again', ms);
+        },
+        async settle(pred, ms) {
+            const end = Date.now() + ms;
+            while (!pred() && Date.now() < end && exited === null) await sleep(25);
         },
         gwDispatch(type, data) {
             if (!state.gwSock) throw new Error('no gateway connection yet');

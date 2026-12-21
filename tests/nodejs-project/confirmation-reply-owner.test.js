@@ -292,7 +292,7 @@ function groupScenario(bundle) {
     return H.runBoot({ bundle, channel: 'telegram', model: askLocation }, async (boot) => {
         boot.tgDeliver([text(OWNER, 'Where is my phone right now?')]);
         await boot.waitFor(() => cardIn(boot, GROUP.id), 'the confirmation card in the group');
-        boot.tgDeliver([
+        await boot.tgDeliverAndWait([
             text(MEMBER, 'NO'),
             text(MEMBER, 'YES'),
             text(MEMBER, '/approve'),
@@ -300,11 +300,14 @@ function groupScenario(bundle) {
             anonymous('YES'),
             text(MEMBER, 'is this thing on?'),
         ]);
-        await boot.sleep(1000);
+        await boot.sleep(500); // time for anything the batch set off (a resolved turn's next model call)
         const members = tgObservation(boot);
         boot.tgDeliver([text(OWNER, '/approve@another_bot'), text(OWNER, 'yes')]);
         await boot.waitFor(() => boot.rec.tgSends.some((x) => x.chatId === GROUP.id && x.text.includes(REPLY)), 'the final reply in the group');
-        await boot.sleep(800); // the queued member messages reach the owner gate after the turn
+        // The queued member messages reach the owner gate once the turn ends.
+        const drops = () => { const o = tgObservation(boot); return o.memberGateDrops + o.anonGateDrops; };
+        await boot.settle(() => drops() >= 6, 5000);
+        await boot.sleep(200);
         return { members, final: tgObservation(boot) };
     });
 }
@@ -332,7 +335,7 @@ function expiryScenario(bundle) {
     return H.runBoot({ bundle, channel: 'telegram', model: askLocation, confirmTimeoutMs: 1500 }, async (boot) => {
         boot.tgDeliver([text(OWNER, 'Where is my phone right now?')]);
         await boot.waitFor(() => cardIn(boot, GROUP.id), 'the confirmation card in the group');
-        boot.tgDeliver([text(MEMBER, 'YES')]);
+        await boot.tgDeliverAndWait([text(MEMBER, 'YES')]);
         await boot.waitFor(() => boot.rec.ai.length >= 2, 'the turn to continue after the request ended', 8000);
         await boot.waitFor(() => boot.rec.tgSends.some((x) => x.chatId === GROUP.id && x.text.includes(REPLY)), 'the reply after the request ended');
         const ended = tgObservation(boot);

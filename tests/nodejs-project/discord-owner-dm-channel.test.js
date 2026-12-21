@@ -12,9 +12,10 @@
 //      with the REST transport (http.js) scripted per request: stranger DMs, failed / malformed /
 //      hung opens, READY and RESUMED in both orders, a learned owner DM racing the open,
 //      stop()/start(), and an install with no configured owner id.
-//   3. End to end: the REAL main.js on Discord with every owner-DM open answered HTTP 500 and a
-//      stranger DMing first. The back-online notice (main.js, 3 s after start) must not reach the
-//      stranger; the stranger's message is dropped by the owner gate.
+//   3. End to end: the REAL main.js on Discord with a stranger DMing first. With every owner-DM
+//      open answered HTTP 500, the back-online notice (main.js, 3 s after start) reaches nobody and
+//      the stranger's message is dropped by the owner gate. With only the startup open failing, the
+//      retry on READY finds the owner's DM and the notice goes there, and only there.
 //   4. Built-in negative controls: (i) the old pre-gate cache put back into discord.js makes 3 fail
 //      (the stranger gets "Back online"); (ii) a noteOwnerChat call before the owner gate makes the
 //      stranger case in 1 fail.
@@ -319,12 +320,17 @@ async function discordCases(bundle) {
 // ============================================================================
 // 3. End to end: back-online notice with the owner DM open failing
 // ============================================================================
-function backOnlineScenario(bundle) {
+/** @param {number} failingOpens how many owner-DM opens answer HTTP 500 (Infinity = all) */
+function backOnlineScenario(bundle, failingOpens = Infinity) {
+    let opensSeen = 0;
     return H.runBoot({
         bundle,
         channel: 'discord',
         model: () => ({ text: 'Harness reply to the owner.' }),
-        discordRest: (route) => (route === 'POST /users/@me/channels' ? http500 : null),
+        discordRest: (route) => {
+            if (route !== 'POST /users/@me/channels') return null;
+            return ++opensSeen <= failingOpens ? http500 : null; // null: the harness opens OWNER_DM
+        },
     }, async (boot) => {
         boot.gwDispatch('MESSAGE_CREATE', dmCreate(STRANGER, STRANGER_DM, 'hi bot'));
         // main.js sends "Back online" 3 s after the channel starts, to the owner chat if known.
@@ -352,6 +358,12 @@ async function endToEnd(bundle, tag) {
         const o = await backOnlineScenario(bundle);
         assertNothingToStranger(o);
         if (bundle === BUNDLE) assert.ok(o.opens >= 2, `the failed open is retried on READY (opens: ${o.opens})`);
+    });
+    await check(`${tag}: Discord with only the startup open failing — the retry finds the owner's DM and "Back online" goes there, not to the stranger`, async () => {
+        const o = await backOnlineScenario(bundle, 1);
+        assert.deepStrictEqual(o.toStranger, [], `the stranger received: ${JSON.stringify(o.toStranger)}`);
+        assert.deepStrictEqual(o.backOnline, [OWNER_DM], `back-online went to ${JSON.stringify(o.backOnline)}`);
+        assert.strictEqual(o.opens, 2, 'one failed startup open, one successful retry');
     });
 }
 
