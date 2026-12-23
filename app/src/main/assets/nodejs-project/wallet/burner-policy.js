@@ -1381,7 +1381,7 @@ function checkSwapFeeCeiling(feeLamports, priorAttemptFeeLamports, minOutLamport
     if (!pctBreach && !absBreach) return null;
     const earlier = priorAttemptFeeLamports > 0n;
     const feeText = earlier
-        ? `Jupiter's network fee for this attempt (${_lamportsToSolString(feeLamports)} SOL) plus the ${_lamportsToSolString(priorAttemptFeeLamports)} SOL already paid by an earlier attempt that failed on-chain comes to ${_lamportsToSolString(total)} SOL`
+        ? `Jupiter's network fee for this attempt (${_lamportsToSolString(feeLamports)} SOL) plus the ${_lamportsToSolString(priorAttemptFeeLamports)} SOL already paid in network fees earlier in this swap comes to ${_lamportsToSolString(total)} SOL`
         : `Jupiter's network fee for this swap (${_lamportsToSolString(total)} SOL)`;
     const limitText = pctBreach
         ? `is more than 10% of the SOL you'd receive (${_lamportsToSolString(minOutLamports)} SOL guaranteed)`

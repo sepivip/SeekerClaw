@@ -1921,7 +1921,7 @@ function _burnerOff() {
         assert.strictEqual(r.error, 'network_fee_too_high', JSON.stringify(r));
         assert.strictEqual(r.policyClass, 'availability');
         assert.match(r.reason, /This attempt wasn't sent\./);
-        assert.match(r.reason, /0\.00006 SOL already paid by an earlier attempt/);
+        assert.match(r.reason, /0\.00006 SOL already paid in network fees earlier in this swap/);
         assert.strictEqual(jupiterUltraExecuteCalls.length, 1, 'exactly one execute');
         assert.strictEqual(_signs(), 1, 'no second sign');
         assert.ok(!bridgeCalls.find(c => c.endpoint === '/solana/sign-only'), 'no main-wallet fallback');

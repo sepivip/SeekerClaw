@@ -3143,7 +3143,7 @@ async function runAsync(name, fn) {
         assert.strictEqual(r.totalFeeLamports, '120000');
         assert.match(r.reason, /This attempt wasn't sent\./);
         assert.doesNotMatch(r.reason, /Nothing was sent/);
-        assert.match(r.reason, /0\.00008 SOL already paid by an earlier attempt/);
+        assert.match(r.reason, /0\.00008 SOL already paid in network fees earlier in this swap/);
     });
     check('BAT-1735 ceiling: an absolute-only breach reached through earlier attempts', () => {
         const r = policy._checkSwapFeeCeiling(4000000n, 7000000n, 1000000000n);

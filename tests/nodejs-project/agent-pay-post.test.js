@@ -742,6 +742,19 @@ async function check(label, fn) {
             'setext H1 equals should be escaped');
     });
 
+    await check('render: a main-wallet card names the wallet (BAT-1735) and carries the owner-only prompt (BAT-1784)', () => {
+        const { formatConfirmationMessage } = require(path.join(BUNDLE, 'tools', 'index'));
+        const input = { to: 'x', amount: '5', source: 'main' };
+        const prompt = 'Only the owner can confirm. Reply **YES** to proceed or **NO** to cancel; other replies leave this pending.';
+        const main = formatConfirmationMessage('solana_send', input, undefined, { wallet: 'main' });
+        assert.ok(main.includes('\n  Wallet: **Main wallet** (approval popup)\n'), main);
+        assert.ok(main.includes(prompt), main);
+        // Control: a route that isn't main keeps the prompt and names no wallet.
+        const unlabeled = formatConfirmationMessage('solana_send', input, undefined, { wallet: undefined });
+        assert.ok(!unlabeled.includes('Main wallet'), unlabeled);
+        assert.ok(unlabeled.includes(prompt), unlabeled);
+    });
+
     await check('render: formatConfirmationMessage escapes wallet_set_caps diff content (defense-in-depth)', () => {
         // Even other policy hooks benefit from the render-boundary escape.
         // wallet_set_caps's diff message embeds raw arg values; a malicious
