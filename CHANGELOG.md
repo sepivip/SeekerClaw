@@ -24,6 +24,19 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Only you can answer a confirmation.** When the agent asks before it acts,
+  only your own YES, NO, `/approve` or `/deny` counts, sent as a plain text
+  message. In a Telegram group, replies from other members no longer answer it
+  or trigger the reminder. A forwarded message, a photo caption or a command
+  addressed to another bot doesn't answer it either. The confirmation message
+  now says so. Reported by [antcybersec](https://github.com/antcybersec).
+  (BAT-1784)
+- **Discord alerts go only to your own DM.** Heartbeat alerts, reminders and
+  scheduled-task results are sent only to the owner's direct messages. If that
+  channel can't be opened at start-up, the app tries again when the connection
+  returns. Until then, heartbeats are skipped, and a reminder or task result
+  that can't be delivered is recorded as failed. Reported by
+  [antcybersec](https://github.com/antcybersec). (BAT-1784)
 - **Photo descriptions get more room on Claude.** When the agent looked at a
   photo, the model's own thinking could use up the length limit, so the
   description came back empty or cut off. (BAT-1786)
