@@ -13,15 +13,17 @@ import java.io.File
 
 /**
  * BAT-1661 v2.11 §2a (D11.4) — what happens to a stored model that leaves the picker, against
- * the SHIPPED registry (not a fixture), so the pins hold for the ids this release actually drops:
- * `claude-opus-4-8`, `claude-sonnet-4-6` and `gpt-6-sol`.
+ * the SHIPPED registry (not a fixture), so the pins hold for the ids actually dropped:
+ * `claude-opus-4-8`, `claude-sonnet-4-6` and `gpt-6-sol` in v2.11; `claude-fable-5`,
+ * `claude-opus-5`, `claude-sonnet-5` and `gpt-6-astra` in BAT-1786.
  *
  *  - Kept when nothing changes: reconcile's equality gate (overlay equals prefs, provider and auth
  *    unchanged) passes an unlisted stored model through (BAT-1032 / BAT-1315).
- *  - Moved to the provider default (`claude-opus-5-5` / `gpt-6.2-sol`) when the overlay differs
+ *  - Moved to the provider default (`claude-opus-5-6` / `gpt-6.2-sol`) when the overlay differs
  *    from prefs, or the provider or auth changed (`clampToProviderList`).
  *  - Extended Thinking stops applying: `reasoningSupportFor` is `unknown` for an unlisted id.
- *  - A stored `claude-opus-5` is NOT moved: it stays listed, so every allowlist check passes it.
+ *  - A stored `claude-opus-5-5` (the previous default) is NOT moved: it stays listed, so every
+ *    allowlist check passes it.
  *
  * Node's half (`/model` rejection, the request bodies on both OpenAI transports, context limits)
  * is pinned in tests/nodejs-project/model-list-v2-11.test.js.
@@ -36,9 +38,17 @@ class DroppedModelPathsTest {
         Triple("claude", "setup_token", "claude-sonnet-4-6"),
         Triple("openai", "api_key", "gpt-6-sol"),
         Triple("openai", "oauth", "gpt-6-sol"),
+        Triple("claude", "api_key", "claude-fable-5"),
+        Triple("claude", "setup_token", "claude-fable-5"),
+        Triple("claude", "api_key", "claude-opus-5"),
+        Triple("claude", "setup_token", "claude-opus-5"),
+        Triple("claude", "api_key", "claude-sonnet-5"),
+        Triple("claude", "setup_token", "claude-sonnet-5"),
+        Triple("openai", "api_key", "gpt-6-astra"),
+        Triple("openai", "oauth", "gpt-6-astra"),
     )
 
-    private val newDefault = mapOf("claude" to "claude-opus-5-5", "openai" to "gpt-6.2-sol")
+    private val newDefault = mapOf("claude" to "claude-opus-5-6", "openai" to "gpt-6.2-sol")
 
     /** The other auth of the same provider, for an auth change. */
     private val otherAuth = mapOf(
@@ -115,18 +125,19 @@ class DroppedModelPathsTest {
             assertEquals("$p/$auth $id", "unknown", ModelRegistry.reasoningSupportFor(p, id, auth))
         }
         // Controls: the listed successors are "yes".
-        assertEquals("yes", ModelRegistry.reasoningSupportFor("claude", "claude-opus-5-5", "api_key"))
+        assertEquals("yes", ModelRegistry.reasoningSupportFor("claude", "claude-opus-5-6", "api_key"))
         assertEquals("yes", ModelRegistry.reasoningSupportFor("openai", "gpt-6.2-sol", "oauth"))
     }
 
     @Test
-    fun `a stored claude-opus-5 is not moved - it stays listed`() {
+    fun `a stored claude-opus-5-5 is not moved when the default moves - it stays listed`() {
         for (auth in listOf("api_key", "setup_token")) {
-            assertTrue(ModelRegistry.modelsForProvider("claude", auth).any { it.id == "claude-opus-5" })
+            assertTrue(ModelRegistry.modelsForProvider("claude", auth).any { it.id == "claude-opus-5-5" })
             val other = otherAuth.getValue(auth).getValue("claude")
-            assertEquals("auth change", "claude-opus-5", reconcile("claude", other, overlay = null, prefs = "claude-opus-5", authChanged = true))
-            assertEquals("overlay differs", "claude-opus-5", reconcile("claude", auth, overlay = "claude-opus-5", prefs = "claude-sonnet-5"))
-            assertEquals("yes", ModelRegistry.reasoningSupportFor("claude", "claude-opus-5", auth))
+            assertEquals("nothing changed", "claude-opus-5-5", reconcile("claude", auth, overlay = null, prefs = "claude-opus-5-5"))
+            assertEquals("auth change", "claude-opus-5-5", reconcile("claude", other, overlay = null, prefs = "claude-opus-5-5", authChanged = true))
+            assertEquals("overlay differs", "claude-opus-5-5", reconcile("claude", auth, overlay = "claude-opus-5-5", prefs = "claude-sonnet-5-5"))
+            assertEquals("yes", ModelRegistry.reasoningSupportFor("claude", "claude-opus-5-5", auth))
         }
     }
 

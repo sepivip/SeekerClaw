@@ -89,11 +89,13 @@ const SKIP_REASONS = {
     'reasoning-redact.test.js': 'fixture-only — depends on captured payload fixtures',
     'retry-log-provider-label.test.js': 'fixture-only — depends on runtime log state',
     'runtime-state-reasoning.test.js': 'fixture-only — needs workDir scaffold',
-    'shutdown-flush.test.js': 'fixture-only — needs workDir + timer scaffold',
+    // shutdown-flush.test.js + think-command.test.js promoted to the CI
+    // allowlist in BAT-1750 — both are deterministic (source drift guards /
+    // require.cache stubs + a tmpdir RuntimeState) and both had gone red on
+    // main while skipped here under inaccurate "fixture-only" reasons.
     'silent-reply.test.js': 'fixture-only — depends on telegram runtime state',
     'solana-rpc-url.test.js': 'fixture-only — depends on runtime config state',
     'telegram-commands.test.js': 'fixture-only — message-handler.js depends on main.js globals',
-    'think-command.test.js': 'fixture-only — depends on conversation runtime state',
     'thinking-status.test.js': 'fixture-only — depends on telegram runtime state',
 };
 

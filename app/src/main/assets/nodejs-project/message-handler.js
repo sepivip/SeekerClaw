@@ -329,26 +329,17 @@ Platform: \`${platform}\``;
             }
         }
 
-        case '/approve': {
-            const pending = deps.pendingConfirmations.get(chatId);
-            if (!pending) {
-                return 'No pending confirmation to approve.';
-            }
-            deps.log(`[Confirm] /approve command for ${pending.toolName} → APPROVED`, 'INFO');
-            pending.resolve(true);
-            deps.pendingConfirmations.delete(chatId);
-            return '✅ Approved.';
-        }
-
+        // BAT-1784: a confirmation is answered only before queuing (chat-ingress.js), and only by
+        // the owner's plain-text reply. A /approve or /deny that reaches here was not such an
+        // answer — it came with media or a caption, or was queued before the request existed —
+        // so it never resolves anything, not even a request that is pending now.
+        case '/approve':
         case '/deny': {
             const pending = deps.pendingConfirmations.get(chatId);
             if (!pending) {
-                return 'No pending confirmation to deny.';
+                return command === '/approve' ? 'No pending confirmation to approve.' : 'No pending confirmation to deny.';
             }
-            deps.log(`[Confirm] /deny command for ${pending.toolName} → REJECTED`, 'INFO');
-            pending.resolve(false);
-            deps.pendingConfirmations.delete(chatId);
-            return '❌ Denied.';
+            return `That did not answer the ${pending.toolName} confirmation. Reply YES or NO to it as a plain message.`;
         }
 
         case '/resume': {
@@ -1100,6 +1091,11 @@ async function handleMessage(normalized) {
         return;
     }
 
+    // BAT-1784: past the owner gate, so this chat is the owner's. On Discord this is how the
+    // owner's DM channel is learned for proactive messages (heartbeat, scheduled tasks), including
+    // right after a fresh claim. A stranger's DM never gets here. Telegram has no such hook.
+    if (typeof deps.noteOwnerChat === 'function') deps.noteOwnerChat(chatId);
+
     // A service restart is imminent (/provider committed, AlarmManager
     // armed, process death in ~2s). Don't start a chat() turn we can't
     // finish — tool calls + API requests would get interrupted mid-
@@ -1117,8 +1113,8 @@ async function handleMessage(normalized) {
         return;
     }
 
-    // Note: confirmation YES/NO interception is in enqueueMessage() (main.js),
-    // not here — must happen BEFORE queuing to prevent deadlock.
+    // Note: confirmation YES/NO answers are settled in chat-ingress.js, not here — that must
+    // happen BEFORE queuing to prevent deadlock, and only the owner's answer counts (BAT-1784).
 
     // BAT-1247 (security): the body preview MUST stay on ONE physical line, or
     // lines 2..N of a multiline chat body reach the Share payload wearing
@@ -1423,7 +1419,8 @@ function handleReactionUpdate(reaction) {
     deps.log(`Reaction: ${eventText}`, 'DEBUG');
 
     // Queue through chatQueues to avoid race conditions with concurrent message handling.
-    // Use numeric chatId as key (same as enqueueMessage) so reactions serialize with messages.
+    // Use numeric chatId as key (the same key chat-ingress.js queues messages under) so reactions
+    // serialize with messages.
     const prev = deps.chatQueues.get(chatId) || Promise.resolve();
     const task = prev.then(() => {
         deps.addToConversation(chatId, 'user', `[system event] ${eventText}`);

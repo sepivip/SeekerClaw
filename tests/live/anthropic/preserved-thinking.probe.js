@@ -71,7 +71,7 @@ const MODELS = process.env.PT_MODELS
     : (process.argv.includes('--compat')
         ? catalog.CLAUDE_MODELS.map((m) => m.id).filter((id) => catalog.reasoningSupportFor('claude', id, 'api_key') === 'yes'
             && catalog.thinkingBindingFor('claude', id, 'api_key') !== true)
-        : ['claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5']);
+        : catalog.CLAUDE_MODELS.map((m) => m.id).filter((id) => catalog.thinkingBindingFor('claude', id, 'api_key') === true));
 const AUTHS = (process.env.PT_AUTHS || 'api_key,setup_token').split(',').map((s) => s.trim()).filter(Boolean);
 const MAX_TOKENS = 2048;
 
@@ -490,7 +490,7 @@ function selfCheckTransport({ breakLoopFinalTools }) {
 async function selfCheck() {
     let failures = 0;
     const check = (label, cond) => { console.log(`${cond ? 'PASS' : 'FAIL'}: ${label}`); if (!cond) failures++; };
-    for (const model of ['claude-fable-5-1', 'claude-opus-5-5']) {
+    for (const model of ['claude-fable-5-1', 'claude-opus-5-6', 'claude-opus-5']) {
         ROWS.length = 0;
         const ctx = { model, auth: 'api_key', key: 'self-check-not-a-key', send: selfCheckTransport({ breakLoopFinalTools: false }) };
         await runConversation(ctx);
@@ -501,7 +501,7 @@ async function selfCheck() {
         check(`${model}: T2R2 accepted with no drops`, by('T2R2') && by('T2R2').verdict === 'OK');
         check(`${model}: EDIT-ERR detects the signature 400`, by('EDIT-ERR') && by('EDIT-ERR').status === 400 && by('EDIT-ERR').verdict === 'OK');
         check(`${model}: EDIT-DROP reports a prefix drop`, by('EDIT-DROP') && by('EDIT-DROP').verdict === 'OK');
-        if (model === 'claude-fable-5-1') check(`${model}: loop-final (frozen tools + none) accepted, no drops`, by('T1R3') && by('T1R3').verdict === 'OK');
+        if (catalog.thinkingBindingFor('claude', model, 'api_key') === true) check(`${model}: loop-final (frozen tools + none) accepted, no drops`, by('T1R3') && by('T1R3').verdict === 'OK');
         else check(`${model}: loop-final with tools removed is DETECTED as a prefix break by the fake API`, by('T1R3') && by('T1R3').status === 400);
     }
     // Negative self-check: the probe must flag a broken implementation. Make the

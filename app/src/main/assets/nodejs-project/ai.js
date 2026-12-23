@@ -180,9 +180,15 @@ function getProviderApiKey() {
 // VISION
 // ============================================================================
 
+// BAT-1786: on Claude, thinking counts toward max_tokens, and current models think even when the
+// request does not ask for it. With the plain 400-token budget the thinking could use all of it and
+// leave no answer (Opus 5.5: 2 of 10 live runs, Fable 5.2: 1 of 3), so thinking gets its own room.
+const CLAUDE_VISION_THINKING_ROOM = 1024;
+
 async function visionAnalyzeImage(imageBase64, prompt, maxTokens = 400) {
     const safePrompt = (prompt || '').trim() || 'Describe what is happening in this image.';
-    const cappedMaxTokens = Math.max(128, Math.min(parseInt(maxTokens) || 400, 1024));
+    const cappedMaxTokens = Math.max(128, Math.min(parseInt(maxTokens) || 400, 1024))
+        + (PROVIDER === 'claude' ? CLAUDE_VISION_THINKING_ROOM : 0);
 
     // BAT-315: Provider-agnostic vision — use adapter's formatVision + toApiMessages
     const adapter = getAdapter(PROVIDER);
@@ -1051,7 +1057,7 @@ function buildSystemBlocks(matchedSkills = [], chatId = null, activeModel = MODE
     lines.push('Any tool whose action moves funds or is otherwise dangerous goes through a mandatory system confirmation gate — you do not decide this, the gate does (based on policy). Tools that can trigger it include (not an exhaustive list): solana_send, solana_send_token, solana_swap, jupiter_trigger_create, jupiter_dca_create, jupiter_trigger_cancel / jupiter_dca_cancel (when the order is not burner-owned), wallet_set_caps, agent_pay (POST), and android_camera_capture / android_location.');
     lines.push('When you call one of these, the system automatically sends ITS OWN confirmation message and waits for the user\'s YES — when policy requires it. You do NOT need to (and must NOT) ask for confirmation yourself. Specifically: do NOT add your own yes/no question AND do NOT attach your own Confirm/Approve/Cancel/Retry inline buttons for these tools — your buttons do not satisfy the gate and produce a confusing double-confirm. Just preview the action (amount / recipient / quote) as text and call the tool; the gate owns confirm/cancel. One action = one confirmation.');
     lines.push('Note: some gated tools execute SILENTLY by policy (no prompt) — e.g. a burner swap/send SPENDING USDC or SOL that is under the burner caps. That is intended (the cap pre-authorizes it). Do not add your own confirmation there either. The full rule (keyed on the SPENT asset: USDC/SOL under cap = silent; spending a non-cap token, incl. a held-token conversion = one confirmation; main-routed = confirm; over cap = refused with `burner_cap_exceeded`) is in DIAGNOSTICS.md -> "When does a burner action need confirmation? (BAT-1067)" — read it to explain to a user why one action was silent and another asked for YES. The same section documents the error `confirmation_buttons_not_allowed` (you attached a fund-confirm button — preview as text and let the gate ask instead).');
-    lines.push('If the user replies anything other than YES (or 60s passes), the action is canceled and the tool returns an error.');
+    lines.push('Only the owner can answer it: their plain-text YES (or /approve) proceeds, NO (or /deny) cancels. While it waits, the owner\'s other text messages are not processed (they get a reminder to answer first, so ask the user to resend them afterwards), and photos or files wait until it is answered. After 60s without an answer it is canceled and the tool returns an error. These do not answer it: replies from anyone other than the owner in a group chat, posts made anonymously or as a channel, forwarded messages, a command addressed to another bot (/approve@otherbot), and a /approve or /deny sent with a photo or file.');
     lines.push('Some also have a cooldown between confirmed uses: solana_send, solana_swap, android_camera_capture and android_location 1 per 15s; jupiter_trigger_create and jupiter_dca_create 1 per 30s.');
     lines.push('');
     lines.push('## Messages and calls');
@@ -1265,6 +1271,9 @@ function buildSystemBlocks(matchedSkills = [], chatId = null, activeModel = MODE
     lines.push('2. Auth error (401/403): credentials were rejected — tell the user to re-check the API key OR re-pair the Pro/Max sign-in in Settings (setup_token users have no API key).');
     lines.push('3. Rate limit (429): slow down — reduce tool calls and response length');
     lines.push('4. Model not found (404): the configured model ID is wrong — likely a custom model ID typo. /model <valid-id> or Settings > AI Provider fixes it (slash commands work even when AI turns fail).');
+    if (PROVIDER === 'claude') {
+        lines.push('4b. 400 "must have data retention enabled" (Opus 5.6 and the Fable models): the user\'s Anthropic organization uses zero data retention, which these models do not support. Suggest /model claude-opus-5-5 or /model claude-sonnet-5-6. See DIAGNOSTICS.md → "must have data retention enabled".');
+    }
     const billingUrl = PROVIDER === 'openai' ? 'platform.openai.com'
         : PROVIDER === 'xai' ? 'console.x.ai'
         : PROVIDER === 'openrouter' ? 'openrouter.ai/credits'
@@ -1497,7 +1506,7 @@ function buildSystemBlocks(matchedSkills = [], chatId = null, activeModel = MODE
         lines.push('');
     } else if (activeModel && activeModel.includes('opus')) {
         lines.push('## Model Note');
-        lines.push('You are running on the most capable model. Take time for thorough analysis when needed.');
+        lines.push('You are running on a highly capable model. Take time for thorough analysis when needed.');
         lines.push('');
     }
     // Sonnet: no extra instructions (default, balanced)
@@ -1564,6 +1573,8 @@ function buildSystemBlocks(matchedSkills = [], chatId = null, activeModel = MODE
         lines.push(`User's "Display reasoning in chat" toggle: \`${displayOn ? 'on' : 'off'}\`.`);
         if (_support === 'yes' && reasoningOn) {
             lines.push('You are running with extended thinking enabled — take time for thorough multi-step analysis when warranted. Your thinking is preserved across tool calls within a turn (Anthropic interleaved thinking / OpenAI Responses encrypted_content / OpenRouter reasoning_details).');
+        } else if (_support === 'yes' && PROVIDER === 'claude') {
+            lines.push('With the toggle off, SeekerClaw does not ask for thinking, but this model still thinks at its own default level, and that counts toward output tokens. So don\'t tell the user that thinking is fully off. See DIAGNOSTICS.md → "/think off But Claude Still Thinks".');
         } else if (_support === 'no') {
             lines.push('Your model does not support extended thinking — the toggle is a no-op for you. Respond normally.');
         } else if (_support === 'unknown') {
@@ -1727,6 +1738,9 @@ let lastRateLimitTokensReset = '';
 let _consecutiveAuthFailures = 0;
 let _sessionExpired = false;
 let _sessionExpiryNotified = false;
+// BAT-1784: the autonomous expiry notice is due once per expiry. It stays due while no owner chat
+// is known (Discord before the owner's DM is known) and goes out on a later counted auth failure.
+let _sessionExpiryNoticeDue = false;
 let _sessionExpiredAt = 0;
 const AUTH_FAIL_THRESHOLD = 3;
 const SESSION_PROBE_INTERVAL_MS = 5 * 60 * 1000; // 5 min cooldown probe
@@ -2143,6 +2157,7 @@ async function claudeApiCall(body, chatId, traceCtx = {}) {
             if (_sessionExpired) {
                 _sessionExpired = false;
                 _sessionExpiryNotified = false;
+                _sessionExpiryNoticeDue = false;
                 log('[Session] Token recovered — resuming normal operation', 'INFO');
             }
         } else {
@@ -2166,14 +2181,21 @@ async function claudeApiCall(body, chatId, traceCtx = {}) {
                     _sessionExpired = true;
                     _sessionExpiredAt = Date.now();
                     log(`[Session] ${_consecutiveAuthFailures} consecutive auth failures — session marked expired`, 'ERROR');
-                    // Notify owner via Telegram (fire-and-forget).
-                    // BAT-1155 D-recover: reconcile the two remediation surfaces into ONE
-                    // consistent message. A revoked xAI OAuth family classifies as 'reauth'
-                    // \u2014 surface the reconnect copy (never the generic "session has expired",
-                    // and never "add an API key"), and gate the AUTONOMOUS notice on the
-                    // provider's persisted notify-once so a dead-token BOOT doesn't re-notify
-                    // every restart. Explicit user requests still get the reconnect reply via
-                    // errClass.userMessage (thrown at the error-surface below) \u2014 never silent.
+                    _sessionExpiryNoticeDue = true;
+                }
+                // Notify the owner (fire-and-forget), once per expiry.
+                // BAT-1155 D-recover: reconcile the two remediation surfaces into ONE
+                // consistent message. A revoked xAI OAuth family classifies as 'reauth'
+                // \u2014 surface the reconnect copy (never the generic "session has expired",
+                // and never "add an API key"), and gate the AUTONOMOUS notice on the
+                // provider's persisted notify-once so a dead-token BOOT doesn't re-notify
+                // every restart. Explicit user requests still get the reconnect reply via
+                // errClass.userMessage (thrown at the error-surface below) \u2014 never silent.
+                // BAT-1784: while no owner chat is known (Discord before the owner's DM is known)
+                // nothing is sent or reserved and the notice stays due; the next counted auth
+                // failure (a later probe) after the chat is known sends it.
+                if (_sessionExpiryNoticeDue && channel.getOwnerChatId()) {
+                    _sessionExpiryNoticeDue = false;
                     if (!_sessionExpiryNotified) {
                         const isReauth = errClass.type === 'reauth';
                         const alreadyNotified = isReauth
@@ -2405,6 +2427,11 @@ function sanitizeConversation(messages, turnId) {
 // Context window limits per model (input tokens). Conservative — actual limits may be
 // slightly higher, but underestimating is safer than overestimating.
 const MODEL_CONTEXT_LIMITS = {
+    // BAT-1786: Opus 5.6, Sonnet 5.6 and Fable 5.2 have a 1M input window and 128k
+    // output each (Anthropic models overview, 2026-12-23) → the same 200000 mobile cap.
+    'claude-fable-5-2':    200000,
+    'claude-opus-5-6':     200000,
+    'claude-sonnet-5-6':   200000,
     'claude-fable-5-1':    200000, // 1M actual; conservative cap consistent with mobile memory limits
     'claude-fable-5':      200000, // 1M actual; conservative cap consistent with mobile memory limits
     // BAT-1661 v2.11: the Claude 5.5 line. Anthropic GET /v1/models (2026-11-18)
@@ -2415,6 +2442,7 @@ const MODEL_CONTEXT_LIMITS = {
     'claude-opus-5':       200000, // 1M actual; conservative cap consistent with mobile memory limits
     // BAT-1661 v2.11: claude-opus-4-8 and claude-sonnet-4-6 left the picker
     // (latest + one previous per line). Their entries stay for existing users.
+    // BAT-1786: so do claude-fable-5, claude-opus-5, claude-sonnet-5 and gpt-6-astra.
     'claude-opus-4-8':     200000,
     // BAT-1315: dropped from the registry dropdown under the latest+previous rule,
     // kept here for existing users still on them. Reconcile's equality gate lets a
@@ -2427,6 +2455,9 @@ const MODEL_CONTEXT_LIMITS = {
     'claude-sonnet-4-6':   200000,
     'claude-sonnet-4-5':   200000,
     'claude-haiku-4-5':    200000,
+    // BAT-1786: 1,050,000-token context / 922,000 max input on the public API,
+    // 272k in the signed-in Codex catalog (OpenAI model pages, 2026-12-23).
+    'gpt-6.3-astra':       200000,
     'gpt-6-astra':         200000, // 1.05M actual; same mobile cap as the rest
     // BAT-1661 v2.11: the GPT-6.x windows differ by transport, so both sources
     // are recorded (checked 2026-11-18). Every one is above the 200000 mobile cap:
@@ -2456,7 +2487,7 @@ const MODEL_CONTEXT_LIMITS = {
     'gpt-5.3-codex':       200000, // BAT-1151: dropped from registry; kept for existing users still on it
     // BAT-1124: xAI Grok context windows. grok-4.x is ~256k+ actual (grok-4.5 ~500k) →
     // 200000 mobile cap (consistent with the claude/gpt caps above). Registry ships
-    // grok-4.6 / grok-4.5 / grok-4.3; anything else is a user-typed Custom model.
+    // grok-4.6 / grok-4.5; anything else is a user-typed Custom model.
     'grok-4.6':                     200000,
     'grok-4.5':                     200000,
     // BAT-1316: dropped from the dropdown under the latest+previous rule; kept
@@ -4515,6 +4546,7 @@ module.exports = {
     resetSessionExpiry: () => {
         _sessionExpired = false;
         _sessionExpiryNotified = false;
+        _sessionExpiryNoticeDue = false;
         _consecutiveAuthFailures = 0;
         log('[Session] Expiry state reset — will retry API calls', 'INFO');
     },

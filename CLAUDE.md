@@ -15,6 +15,14 @@
 
 **Always think about user experience.** This is the top priority when building SeekerClaw. Every UI decision, feature implementation, and config flow should be designed from the user's perspective. Ask: "Is this intuitive? Will the user lose data? Is switching between options seamless?" When in doubt, prioritize ease of use over technical elegance.
 
+## Hard Rules
+
+- **Never build or install the app.** No `assemble*`, `bundle*` or `adb install` from an agent session: a person builds and installs with Android Studio. `compile*` and unit-test tasks are fine.
+- **Never merge a PR or push a release tag** without the repo owner's explicit go-ahead for that PR or tag.
+- **Guards that must hold belong in Kotlin.** Treat a prompt-injected agent as the attacker: anything the Node process can do, the agent can do.
+- **Upgrade safety.** An existing install keeps its data, settings and behaviour.
+- **No Unicode property escapes (`\p{…}`) in regexes under `nodejs-project/`.** They crash the device's Node at module load. Desktop Node accepts them, so `node --check`, the smoke test and CI all pass.
+
 ## What Is This Project
 
 **SeekerClaw** (package: `com.seekerclaw.app`) is an Android app that turns a Solana Seeker phone into a 24/7 personal AI agent. It embeds a Node.js runtime via `nodejs-mobile` and runs an agent ported from the OpenClaw gateway as a foreground service. Users interact with their agent through Telegram or Discord — the app itself is minimal (setup, status, logs, skills, settings).
@@ -79,7 +87,7 @@ This file holds the rules. The detail lives in these docs; read the one that mat
 | `PROJECT.md` | Source of truth: shipped, in progress, limitations, changelog, stats |
 | `docs/internal/ARCHITECTURE.md` | Project tree, runtime diagram, screens, theme tokens, permissions, Android Bridge endpoints, MCP servers, QR payload, config generation, workspace seeding, on-device file layout, watchdog, mobile config, Jupiter safety layers, CI/CD |
 | `app/src/main/assets/nodejs-project/ARCHITECTURE.md` | Node.js agent module map and dependency wiring |
-| `docs/internal/PITFALLS.md` | Full incident write-ups behind *Coding Patterns & Pitfalls* (BAT-1033 thinking signatures, adaptive thinking, live probes, context7) |
+| `docs/internal/PITFALLS.md` | Full incident write-ups behind *Coding Patterns & Pitfalls* (BAT-1033 thinking signatures, adaptive thinking, BAT-1664 signatures bound to the prefix, live probes, checking API contracts) |
 | `docs/internal/OPENCLAW_TRACKING.md` | **Critical:** OpenClaw version tracking, update process, parity checklist, SOUL.md template, Node 18 limits |
 | `SKILL-FORMAT.md` | SKILL.md spec — use it as the reference when creating skills |
 | `CONTRIBUTING.md` | Contributor setup, PR process, shipping a new AI model |
@@ -142,15 +150,15 @@ The agent only knows what we tell it. If we add a new tool, database table, brid
 | Change | Update Required |
 |--------|----------------|
 | New tool added to TOOLS array | Tool `description` must explain what it does and what data it accesses |
-| New bridge endpoint | Add to `buildSystemBlocks()` Android Bridge section |
+| New bridge endpoint | Describe it in the `tools/android.js` tool that calls it; add a line to `buildSystemBlocks()` (Tooling section) if the agent needs to know when to use it |
 | New database table or query | Mention in relevant tool descriptions + `buildSystemBlocks()` Data & Analytics section |
 | Changed tool behavior | Update tool `description` to reflect new behavior |
 | New system capability | Add to `buildSystemBlocks()` in the appropriate section |
 
-### Where to Update (in `main.js`)
+### Where to Update
 
-1. **Tool descriptions** — `TOOLS` array (each tool has a `description` field). Be specific: say "SQL.js database" not "search files", say "API usage analytics" not "stats".
-2. **System prompt** — `buildSystemBlocks()` function. Sections include: Identity, Tooling, Skills, Memory Recall, Data & Analytics, Android Bridge, Runtime info, etc.
+1. **Tool descriptions** — the `tools` array in `tools/<domain>.js` (each tool has a `description` field); `tools/index.js` merges them into `TOOLS`. Be specific: say "SQL.js database" not "search files", say "API usage analytics" not "stats".
+2. **System prompt** — `buildSystemBlocks()` in `ai.js`. Sections include Architecture, Wallets, Tooling, Skills, Memory Recall, Data & Analytics, Diagnostics and Runtime Limitations. Search for `lines.push('## ` to see the current list.
 
 ### Example
 
@@ -161,7 +169,7 @@ Good: Adding `memory_search` tool with description "Search your SQL.js database 
 
 > **RULE: If a PR touches `buildSystemBlocks()` in `ai.js`, modifies `DIAGNOSTICS.md`, adds new error log sites in JS, or ships any user-visible AI capability — run an SAB audit BEFORE merging, not after.**
 
-The Self-Awareness Benchmark (SAB) catches drift between what the agent can do and what the agent knows it can do. SAB v3's behavioral probes are particularly good at catching gaps invisible to a human reviewer ("the auth flow is implementation detail, the agent doesn't need to know" → wrong, the user will ask).
+The Self-Awareness Benchmark (SAB) catches drift between what the agent can do and what the agent knows it can do. Its behavioral probes are particularly good at catching gaps invisible to a human reviewer ("the auth flow is implementation detail, the agent doesn't need to know" → wrong, the user will ask).
 
 **When to run SAB before merge:**
 - New feature shipped (any provider, channel, tool, skill type, auth flow, etc.)
@@ -172,10 +180,10 @@ The Self-Awareness Benchmark (SAB) catches drift between what the agent can do a
 
 **How:**
 1. Run the `sab-audit` skill (or invoke `/sab-audit`)
-2. Score honestly — pre-fix score below 95% means drift
+2. Record the pre-fix score before changing anything. Below 95% on a full audit means drift; the score is reported, not a bar to clear
 3. Apply the gap fixes IN THE SAME PR (don't ship the feature with a follow-up "audit fix" PR — that means the feature shipped broken)
-4. Verify post-fix score is 100%
-5. Reference the SAB audit version in the PR description
+4. Verify the post-fix score is 100% — this is the merge gate
+5. Reference the SAB audit version and the pre-fix score in the PR description
 
 **Discovered the hard way in PR #316 (BAT-485, OAuth):** the feature shipped functionally correct but with zero self-knowledge coverage. SAB-AUDIT-v19 caught 5 gaps after merge — they should have been caught before. Don't repeat.
 
@@ -274,10 +282,12 @@ stale on an incremental build. See *Version Tracking* above.
 
 ## Build & Run
 
+For people. Agents compile and test only (see *Hard Rules*).
+
 ```bash
 # dApp Store debug (default for development)
 ./gradlew assembleDappStoreDebug
-adb install app/build/outputs/apk/dappStore/debug/app-dappStore-debug.apk
+adb install -r app/build/outputs/apk/dappStore/debug/app-dappStore-debug.apk
 
 # Google Play debug
 ./gradlew assembleGooglePlayDebug
@@ -292,25 +302,16 @@ adb install app/build/outputs/apk/dappStore/debug/app-dappStore-debug.apk
 Before every `git push`, run:
 
 ```bash
-scripts/pre-push-check.sh
+bash scripts/pre-push-check.sh
 ```
 
-Does in ~5–10 seconds (incremental):
-1. Node.js smoke test (`tests/nodejs-project/smoke.js`) — syntax + module load
-2. Kotlin compile (`compileDappStoreDebugKotlin`) — catches missing imports,
-   type errors, unresolved references BEFORE CI
+It runs the Node smoke test, the tool-schema and prompt assertions, and the
+Kotlin compile. That takes seconds when Gradle is warm and several minutes when
+it is not. `0` means everything passed; the header of the script lists the checks
+and what each non-zero exit code means.
 
-The script auto-detects JDK 17+ (prefers Android Studio's bundled JBR at
-`jbr/`) and Android SDK (from main-repo `local.properties` or standard
-locations).
-
-Exit codes:
-- `0` — all checks passed
-- `1` — Node smoke failed
-- `2` — Kotlin compile failed
-- `3` — JDK 17+ not found
-- `4` — Android SDK not found
-- `5` — couldn't cd to repo root (broken path / permissions)
+Run it on its own. Piping it through `tail`, `head` or `grep` replaces its exit
+code, so a failed check looks like a pass.
 
 Catches the bug class from PR #334 (missing `aspectRatio` import passed
 Node smoke, failed CI after 4 minutes).
@@ -366,7 +367,7 @@ if (skillAutoInstalled && !text) {
 }
 ```
 
-When adding a new early return to `handleMessage()` in `main.js`, always check: "Is there a `statusReaction` that needs clearing?"
+When adding a new early return to `handleMessage()` in `message-handler.js`, always check: "Is there a `statusReaction` that needs clearing?"
 
 ### Serialize Async State Updates
 
@@ -427,11 +428,12 @@ if (bootstrap && !identity) { runRitual(); }
 if (bootstrap) { runRitual(/* resume: !!identity */); }
 ```
 
-### Provider Wire Contracts (BAT-1033)
+### Provider Wire Contracts (BAT-1033, BAT-1664)
 
 Full write-ups, with the misleading error text and the probe evidence, are in `docs/internal/PITFALLS.md`. The rules:
 
 - **Handle every SSE `*_delta` type the enabled content blocks use.** Today `applyClaudeStreamEvent` in `http.js` accumulates `text_delta`, `input_json_delta`, `thinking_delta` **and** `signature_delta`; enabling another block type (e.g. citations) means handling its delta too. A dropped `signature_delta` leaves the thinking block with an empty signature, and replaying it on the next tool-use turn fails with `400 … each thinking block must contain thinking` — the trigger is the empty **signature**, not empty text. The capture guard in `providers/claude.js:_isValidWireBlock` drops blocks whose signature is empty; key on the signature, never the text.
 - **Thinking is `{type:'adaptive'}`, sent uniformly.** On the raw API-key path, `claude-fable-5`, `claude-opus-4-8`, `claude-opus-4-7` and `claude-sonnet-5` reject `thinking:{type:'enabled', budget_tokens}` with a 400; only the older `claude-opus-4-6` / `claude-sonnet-4-6` still accept it, and adaptive works on every reasoning model. Verify any provider-shape claim on **both** auth paths (raw API key and setup_token) — the setup_token path tolerated the old shape and hid the bug.
+- **Don't edit history mid-turn (BAT-1664).** A thinking signature is valid only for the exact request prefix that produced it: the system prompt, the tools array and every earlier message, byte for byte. On models flagged `thinkingBinding` in `model-registry.json` (the default Claude model is one), a new per-round edit to any of those loses the turn's reasoning. An edit to an assistant message's `content` or `toolCalls` goes through `invalidateWireSnapshot()` in `providers/claude.js`. A new model that enforces the check must be flagged. Read the BAT-1664 section of `PITFALLS.md` before touching this code; `tests/nodejs-project/claude-stable-history.test.js` pins it.
 - **Wire-contract bugs need live probes, not just mocks.** Offline, feed the exact streamed bytes to the exported reducer (`tests/nodejs-project/claude-thinking-signature.test.js`) and confirm the test fails if the fix is reverted. Before any release that touches provider request/response shaping, run the opt-in live probes in `tests/live/anthropic/`.
-- **Check the current API contract via the context7 MCP, not training memory**, before changing provider request/response shaping or any hardcoded external identifier (API params, model ids, header/beta tags, endpoint paths). Pair it with a live probe.
+- **Check the current API contract, not training memory**, before changing provider request/response shaping or any hardcoded external identifier (API params, model ids, header/beta tags, endpoint paths). Use the context7 MCP, or the provider's official docs when context7 is not available. Pair it with a live probe.

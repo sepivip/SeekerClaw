@@ -233,7 +233,8 @@ async function main() {
     // ── C0-1 flagged: byte-stable prefix, aging once pre-anchor, frozen tools, no per-round trim
     // BAT-1661 v2.11: claude-opus-5-5 is the new DEFAULT and is flagged, so most new
     // users take this path: the same stable-history pins run on it, not only on fable-5-1.
-    for (const C0_MODEL of ['claude-fable-5-1', 'claude-opus-5-5']) {
+    // BAT-1786: claude-opus-5-6 is the DEFAULT now; it, sonnet-5-6 and fable-5-2 are flagged too.
+    for (const C0_MODEL of ['claude-fable-5-1', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6']) {
         console.log(`── C0 (flagged ${C0_MODEL}): stable history within a turn ──`);
         currentAdapter = claude; currentModel = C0_MODEL; toolsNow = TOOLS_A; toolResultSize = 1500;
         const chatId = newChatId();
@@ -315,9 +316,9 @@ async function main() {
 
     // ── C0-3 loop-final: frozen tools + tool_choice none (flagged) vs no tools (unflagged)
     console.log('\n── C0: loop-final round ──');
-    // BAT-1661 v2.11: the flagged default (claude-opus-5-5) takes the flagged branch.
-    const LOOP_FLAGGED = new Set(['claude-fable-5-1', 'claude-opus-5-5']);
-    for (const model of ['claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5']) {
+    // BAT-1661 v2.11, BAT-1786: the flagged defaults take the flagged branch.
+    const LOOP_FLAGGED = new Set(['claude-fable-5-1', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6']);
+    for (const model of [...LOOP_FLAGGED, 'claude-opus-5']) {
         currentAdapter = claude; currentModel = model; toolResultSize = 10;
         const chatId = newChatId();
         SENT.length = 0;
@@ -560,8 +561,9 @@ async function main() {
     // sonnet-5 and sonnet-4-6 never run the prefix check, and stripping from
     // round 2 on every long turn of claude-opus-5 would cost reasoning for
     // nothing. (When this was written opus-5 was the DEFAULT model. BAT-1661
-    // v2.11 made the flagged claude-opus-5-5 the default; opus-5 stays listed
-    // and unflagged, so this record and its assertions — which run on
+    // v2.11 made the flagged claude-opus-5-5 the default, and BAT-1786 took
+    // opus-5 out of the picker. It is still unflagged and existing users can
+    // still be on it, so this record and its assertions — which run on
     // claude-opus-5 — still hold. The default's own path is the flagged C0
     // case above.) An unknown id that does check is covered by the C3 heal;
     // models that check must be FLAGGED (thinkingBinding) instead. Change this
