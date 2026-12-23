@@ -157,6 +157,9 @@ jobs:
             vision-budget \
             boot-module-graph \
             js-eval-snippets \
+            confirmation-reply-owner \
+            discord-owner-dm-channel \
+            session-expiry-owner-chat \
             ci-coverage-manifest
           do
             echo "── $t ──"

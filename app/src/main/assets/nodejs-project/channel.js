@@ -34,6 +34,12 @@ module.exports = {
     editMessage(chatId, messageId, text, replyMarkup) { assertInit(); return impl.editMessage(chatId, messageId, text, replyMarkup); },
     deleteMessage(chatId, messageId) { assertInit(); return impl.deleteMessage(chatId, messageId); },
     getOwnerChatId() { assertInit(); return impl.getOwnerChatId(); },
+    // BAT-1784: called by handleMessage() once a message has passed the owner gate. Discord uses it
+    // to learn the owner's DM channel; Telegram has nothing to learn (its owner chat is the owner id).
+    noteOwnerChat(chatId) {
+        assertInit();
+        if (typeof impl.noteOwnerChat === 'function') impl.noteOwnerChat(chatId);
+    },
     createStatusReactionController(chatId, messageId) {
         assertInit();
         return impl.createStatusReactionController(chatId, messageId);
