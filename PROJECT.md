@@ -621,5 +621,6 @@ People who shaped SeekerClaw through ideas, feedback, and bug reports — even w
 |-------------|-------------|------|
 | [@DyorAlex](https://github.com/DyorAlex) | Proposed OpenRouter support — shipped in v1.7.0 | [Issue](https://github.com/sepivip/SeekerClaw/issues) |
 | [@DashLabsDev](https://github.com/DashLabsDev) | Dash Labs — code contributor | GitHub |
+| [@LevanIlashvili](https://github.com/LevanIlashvili) | Security audit contributor | GitHub |
 | [@Tofu-killer](https://github.com/Tofu-killer) | Proposed and prototyped Custom Provider support — shipped in v1.8.x | [PR #305](https://github.com/sepivip/SeekerClaw/pull/305) |
 | [@antcybersec](https://github.com/antcybersec) | Reported the issues behind owner-only confirmations and owner-only Discord alerts (BAT-1784) | [PR #480](https://github.com/sepivip/SeekerClaw/pull/480) |
