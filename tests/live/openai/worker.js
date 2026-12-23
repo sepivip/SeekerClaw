@@ -32,6 +32,9 @@ const MODE = (process.env.SC_MODE || 'apikey').toLowerCase();           // 'apik
 const SELF_CHECK = process.env.SC_SELF_CHECK === '1';
 const DIAGNOSE = process.env.SC_DIAGNOSE === '1';
 const LIVE = process.env.SC_LIVE === '1';
+// The owner's Reasoning toggle. The fixture has no runtime_state.json, so it reads as off;
+// --reasoning turns it on. Everything downstream (registry support, request body) stays real.
+const REASONING_ON = process.env.SC_REASONING === '1';
 const BASE_URL = (process.env.SC_BASE_URL || '').trim();
 const MODELS = (process.env.SC_MODELS || '').split(',').map((s) => s.trim()).filter(Boolean);
 const PROMPT = process.env.SC_PROMPT || 'Reply with the single word: pong';
@@ -102,7 +105,7 @@ function buildRequestOptions(model, { heartbeat = false } = {}) {
         try { return cfg.runtimeState ? cfg.runtimeState.read() : null; } catch (_) { return null; }
     })();
     return {
-        reasoningEnabled: !!(rt && rt.reasoningEnabled),
+        reasoningEnabled: REASONING_ON || !!(rt && rt.reasoningEnabled),
         reasoningSupport: reasoningSupportFor('openai', model, cfg.OPENAI_AUTH_TYPE),
         customEchoOverride: !!(rt && rt.customEchoReasoning),
         // A normal turn is 'normal'; a heartbeat/synthetic turn is 'off' (suppresses
@@ -224,7 +227,12 @@ function selfCheck() {
         // a non-codex model with reasoningEnabled:false sends none. Mirror the real
         // adapter's `wantReasoning = isOAuth || model.includes('codex') || userToggle`.
         const isCodex = String(cfg.MODEL || '').includes('codex');
-        if (isCodex) {
+        if (REASONING_ON && !isCodex) {
+            A('reasoning === {effort:"medium", summary:"auto"} (api_key, reasoning toggle on)',
+                b.reasoning && b.reasoning.effort === 'medium' && b.reasoning.summary === 'auto', JSON.stringify(b.reasoning));
+            A("include === ['reasoning.encrypted_content'] (api_key, reasoning toggle on)",
+                Array.isArray(b.include) && b.include.length === 1 && b.include[0] === 'reasoning.encrypted_content', JSON.stringify(b.include));
+        } else if (isCodex) {
             A('reasoning present (api_key + codex → transport-required)',
                 b.reasoning && b.reasoning.effort === 'medium' && b.reasoning.summary === 'auto', JSON.stringify(b.reasoning));
             A("include === ['reasoning.encrypted_content'] (codex)",
@@ -312,7 +320,9 @@ async function liveSweep() {
         } else {
             const built = buildBody(model, { heartbeat: false });
             const r = await liveOne(model, built.bodyStr);
-            results.push({ ...r, variant: 'agent-parity (as-sent)' });
+            // Label from the body itself, so the printed row proves what was sent.
+            const sent = built.bodyObj.reasoning && (built.bodyObj.include || []).includes('reasoning.encrypted_content');
+            results.push({ ...r, variant: `agent-parity (reasoning ${sent ? 'sent' : 'not sent'})` });
         }
     }
     // Optionally list what THIS credential can actually see (/v1/models) for the

@@ -18,6 +18,8 @@ cp .env.example .env
 | `test-messages.js` | Send PING to each model — verifies end-to-end message flow |
 | `test-headers.js` | Test different header combos per model — diagnostic for 400/429 errors |
 | `test-production-shape.js` | Reproduce `ai.js`'s exact wire shape (streaming + tools with `cache_control` + cached system prompt + billing block). Complements `test-headers.js` by testing the real production payload instead of minimal probes. |
+| `preserved-thinking.probe.js` | Replays thinking through the production request path and checks the history check accepts it. Defaults to every registry model flagged `thinkingBinding`; `--compat` checks unflagged ones, `--self-check` is offline |
+| `small-budget.probe.js` | Checks that image analysis, session summaries and context summaries still return text on models that always think (budgets 400 / 500 / 256). `--mode`, `--models`, `--runs`; `--self-check` is offline |
 | `lib.js` | Shared helpers (env loader, model list, billing constant) |
 
 ## Usage
