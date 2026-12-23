@@ -51,6 +51,7 @@ node tests/live/openai/live-models.probe.js
 
 # Options
 node tests/live/openai/live-models.probe.js --mode oauth --diagnose
+node tests/live/openai/live-models.probe.js --mode apikey --reasoning --models gpt-6.2-sol
 node tests/live/openai/live-models.probe.js --models gpt-6.1-sol,gpt-6-astra
 node tests/live/openai/live-models.probe.js --base-url http://127.0.0.1:8080
 node tests/live/openai/live-models.probe.js --help
@@ -77,6 +78,10 @@ Exit: **0** whenever the sweep/self-check ran; **1** only on setup/credential/as
 - `--diagnose` — also sweeps the reasoning-effort ladder
   `none/minimal/low/medium/high/xhigh/max`, clearly labelled **beyond agent
   parity — param exploration** (the agent only ever sends `medium/auto`). Live only.
+- `--reasoning` — sends what the agent sends with the owner's Reasoning toggle on. The
+  fixture has the toggle off, so without this flag an `api_key` request carries no
+  `reasoning` or `include`. The model must be flagged `reasoningSupport: "yes"`. Each
+  result row says whether the fields were sent.
 - `--base-url <url>` — gateway override for the live POST (the adapter's real
   path is preserved).
 

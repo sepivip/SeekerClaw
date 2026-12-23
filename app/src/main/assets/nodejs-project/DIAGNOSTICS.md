@@ -184,7 +184,7 @@ grep -iE "400|context.*length|too many tokens" node_debug.log
 ```
 grep -E "\[History\]|\[AnchorGuard\]" node_debug.log
 ```
-**Diagnosis:** The conversation is trimmed to `MAX_HISTORY` (35) each tool round — except on models that keep the history stable within a turn (registry `thinkingBinding`, today Fable 5.1, Opus 5.5, Sonnet 5.5 and Haiku 5.5, BAT-1664): there it is trimmed once when the turn ends (`[History]` with `"site":"turnEnd"`) and by the end-of-turn append (`"site":"addToConversation"`), never mid-turn, and the context budget check keeps each request under the limit in between. The current turn's user instruction (the "anchor") is now **exempt** from that trim (additive-exempt — `nonAnchorLen <= 35`, so preserving it never costs a findings slot). The two log lines report on this:
+**Diagnosis:** The conversation is trimmed to `MAX_HISTORY` (35) each tool round — except on models that keep the history stable within a turn (registry `thinkingBinding`, today Fable 5.2/5.1, Opus 5.6/5.5, Sonnet 5.6/5.5 and Haiku 5.5, BAT-1664): there it is trimmed once when the turn ends (`[History]` with `"site":"turnEnd"`) and by the end-of-turn append (`"site":"addToConversation"`), never mid-turn, and the context budget check keeps each request under the limit in between. The current turn's user instruction (the "anchor") is now **exempt** from that trim (additive-exempt — `nonAnchorLen <= 35`, so preserving it never costs a findings slot). The two log lines report on this:
 - `[History] {... anchorSkipped:1, anchorExempt:1, nonAnchorLen, len ...}` — the anchor-preserving trim engaged and skipped over the instruction instead of deleting it. On a long turn this is **normal and expected** — it's the fix working. First skip per turn+site logs `WARN`, later same-turn skips `DEBUG`.
 - `[AnchorGuard] {... event:"anchor_missing_repaired" ...}` at **ERROR** — a last-resort net just before the request found the anchor missing and re-inserted it. In a healthy build this should **never** fire. If it does, some trimming path is not anchor-aware — capture the log and file a bug (it means a regression slipped past the structural fix).
 - `[History] turnEnd trim failed: …` (WARN) — the end-of-turn trim (stable-history models) hit an internal error. The conversation is simply left one turn longer; the next turn's append trims it. Repeated → report it with the log.
@@ -250,7 +250,7 @@ One WARN line per refusal: `[Trace] {"reason":"model_refusal"|"provider_content_
 4. This is different from the "out of extra usage" 400 above (an HTTP error, auto-retried) and from a sandbox refusal (a tool rejecting a command): see those sections.
 
 ### Claude: "Invalid `signature` in `thinking` block" (400) — auto-healed once per turn (BAT-1664)
-**Symptoms:** On a first-party Claude model (Anthropic API key or Pro/Max sign-in), a tool-using turn briefly fails and then continues on its own; or, rarely, the turn ends with `API error (400): …Invalid signature in thinking block The block is bound to a different conversation…`. Most likely on Fable 5.1, the 5.5 models (Opus, Sonnet, Haiku) and newer, for accounts created on or after 2026-08-31.
+**Symptoms:** On a first-party Claude model (Anthropic API key or Pro/Max sign-in), a tool-using turn briefly fails and then continues on its own; or, rarely, the turn ends with `API error (400): …Invalid signature in thinking block The block is bound to a different conversation…`. Fable 5.2, Opus 5.6 and Sonnet 5.6 check this on every account that uses an API key; Fable 5.1 and the 5.5 models (Opus, Sonnet, Haiku) mostly on accounts created on or after 2026-08-31. Less likely on a Pro/Max sign-in.
 **Check:**
 ```
 grep -E "\[ThinkingBinding\]|API error: status=400" node_debug.log
@@ -264,7 +264,7 @@ grep -E "\[ThinkingBinding\]|API error: status=400" node_debug.log
 3. The user sees the 400 text → send the message again or `/new`; report it with the log.
 
 ### Claude: thinking-binding control rejected (400) — fallback without it (BAT-1664)
-**Symptoms:** On a registry-flagged model (today: Fable 5.1, Opus 5.5, Sonnet 5.5 and Haiku 5.5), one request in a turn fails with a 400 and the turn then continues normally. No user-visible error.
+**Symptoms:** On a registry-flagged model (today: Fable 5.2/5.1, Opus 5.6/5.5, Sonnet 5.6/5.5 and Haiku 5.5), one request in a turn fails with a 400 and the turn then continues normally. No user-visible error.
 **Check:**
 ```
 grep -E "\[ThinkingBinding\]" node_debug.log
@@ -287,6 +287,16 @@ grep -E "\[ThinkingBinding\] thinking" node_debug.log
 - `[ThinkingBinding] thinking-dropped-prefix-binding-mismatch (count=N model=claude-fable-5-1)` — INFO the first time in a process, DEBUG afterwards. The request succeeded, but N blocks of the model's earlier reasoning in this turn were dropped because something before them changed mid-turn. The answer is still produced.
 - `[ThinkingBinding] thinking dropped: model_binding_mismatch count=N` — DEBUG only. Expected after `/model` switched models mid-conversation; not a defect.
 **Fix:** Occasional prefix drops → nothing to do. Frequent prefix drops (many turns) mean a history edit is happening inside turns — report with the log so the edit can be found.
+
+### Claude: "your organization or workspace must have data retention enabled" (400) (BAT-1786)
+**Symptoms:** Every message on Opus 5.6 or a Fable model fails with `API error (400): In order to access this model, your organization or workspace must have data retention enabled`. Other Claude models work with the same key.
+**Check:**
+```
+grep "API error: status=400" node_debug.log
+```
+The log line has the status and `type=invalid_request_error` but not the message text, so go by the text in chat.
+**Diagnosis:** Anthropic offers these models only to organizations or workspaces that keep API data for 30 days. An account on zero data retention gets this error unless Anthropic has approved it for the model. Opus 5.6 is the default for new Claude setups, so such an account can see it on the first message. SeekerClaw does not switch models by itself.
+**Fix:** Pick Opus 5.5 or Sonnet 5.6, which do not have this requirement: `/model claude-opus-5-5` or `/model claude-sonnet-5-6`, or Settings > AI Provider > Model. The choice is saved.
 
 ### Custom Provider — Connection or Format Errors
 **Symptoms:** All API calls fail immediately. Logs show connection refused, SSL errors, or unexpected response format (e.g., "Unexpected token" JSON parse errors).
@@ -607,6 +617,14 @@ Each result has a `message` to relay, and one `outcome` whenever a draft was att
 **Diagnosis:** Android lets SeekerClaw open a screen only while SeekerClaw itself is on the phone's screen. While it is in the background (the usual case when the user chats from Telegram or Discord) the screen would be blocked silently, so the app refuses at once instead of waiting for a screen that never appears.
 **Fix:** ask the user to open SeekerClaw on the phone, then try again. Message and call drafts don't need this: they go through notifications.
 
+### Camera check came back empty or cut off (BAT-1786)
+**Symptoms:** `android_camera_check` succeeds, but `analysis` is `(No vision response)` or stops mid-sentence.
+**Diagnosis:** The photo was taken. The model sent no text, or its answer reached the length limit (`max_tokens`: 400 by default, 1024 at most). On Claude, the model's own thinking counts toward the same limit, so SeekerClaw adds 1024 tokens for it. An empty answer can also mean the model declined to describe the photo. The log does not say which one it was.
+**Fix:**
+1. The photo is saved at the returned `path`: offer to send it with `send_file`.
+2. Ask the user before you take another photo. Then use a narrower `prompt` and a higher `max_tokens` (up to 1024).
+3. Still empty → the user can send the photo in the chat, or switch model with `/model`.
+
 ---
 
 ## MCP (Model Context Protocol)
@@ -695,10 +713,15 @@ BAT-549 introduced reasoning content preservation across all 4 providers (narrow
 
 ### `/think on` Toggled But Model Doesn't Think Differently
 **Symptoms:** User toggled `/think on` (or Settings > AI Provider > Reasoning > Extended thinking ON) but responses look the same as before.
-**Diagnosis:** The toggle is a no-op for models the registry doesn't list as supporting reasoning (Haiku 4.5; any freeform / unregistered model id, including a model that has left the picker, such as Opus 4.8, Sonnet 4.6 or GPT-6 Sol). Run `/think` (no args) — it surfaces a user-facing hint when the active model isn't supported, e.g. "This model does not support extended thinking..." or "This model is not in SeekerClaw's known model list...". The agent's system prompt also exposes this state — the agent itself can tell the user. If the Settings switch flips back off right after it is turned on, the change was not saved (no message is shown): see the entry `Settings Says "Couldn't save" Right After A Start Or A Model Change (BAT-1661)`.
+**Diagnosis:** The toggle is a no-op for models the registry doesn't list as supporting reasoning (Haiku 4.5; any freeform / unregistered model id, including a model that has left the picker, such as Opus 5, Sonnet 5 or GPT-6 Astra). Run `/think` (no args) — it surfaces a user-facing hint when the active model isn't supported, e.g. "This model does not support extended thinking..." or "This model is not in SeekerClaw's known model list...". The agent's system prompt also exposes this state — the agent itself can tell the user. If the Settings switch flips back off right after it is turned on, the change was not saved (no message is shown): see the entry `Settings Says "Couldn't save" Right After A Start Or A Model Change (BAT-1661)`.
 **Fix:**
-- "does not support" hint: switch to a yes-supporting model (Fable 5.1/5, Opus 5.5/5, Sonnet 5.5/5, Haiku 5.5, GPT-6.2 Astra, GPT-6 Astra, GPT-6.2 Sol, GPT-6.1 Sol/Terra, GPT-6 Luna, Grok 4.6/4.5) via `/model` or Settings.
-- "not in known model list" hint: this is the safe default for models not in the registry. A model that has left the picker after an update (e.g. Opus 4.8, Sonnet 4.6, GPT-6 Sol) is in this state: it keeps working without Extended Thinking; pick a listed model to use it again. If the user is on Custom — or typed a custom model ID on Anthropic/OpenAI (supported since BAT-1032) — and knows their endpoint supports thinking, ask them to confirm — the toggle's request param genuinely isn't sent because the registry is the source of truth (a "thinking" status that lies about whether thinking is happening would be worse than no status). Not the same as reasoning the transport requires: with ChatGPT sign-in (and for a model ID containing `codex` on an API key) the OpenAI adapter always sends a reasoning setting, whatever the toggle, so a `reasoning` field in that request is normal; with an API key and an unlisted non-codex model it is omitted.
+- "does not support" hint: switch to a yes-supporting model (Fable 5.2/5.1, Opus 5.6/5.5, Sonnet 5.6/5.5, Haiku 5.5, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Sol/Terra, GPT-6 Luna, Grok 4.6/4.5) via `/model` or Settings.
+- "not in known model list" hint: this is the safe default for models not in the registry. A model that has left the picker after an update (e.g. Opus 5, Sonnet 5, Fable 5, GPT-6 Astra) is in this state: it keeps working without Extended Thinking; pick a listed model to use it again. If the user is on Custom — or typed a custom model ID on Anthropic/OpenAI (supported since BAT-1032) — and knows their endpoint supports thinking, ask them to confirm — the toggle's request param genuinely isn't sent because the registry is the source of truth (a "thinking" status that lies about whether thinking is happening would be worse than no status). Not the same as reasoning the transport requires: with ChatGPT sign-in (and for a model ID containing `codex` on an API key) the OpenAI adapter always sends a reasoning setting, whatever the toggle, so a `reasoning` field in that request is normal; with an API key and an unlisted non-codex model it is omitted.
+
+### `/think off` But Claude Still Thinks (BAT-1786)
+**Symptoms:** Extended Thinking is off, but the user sees slow first words or more output tokens than the reply explains, or asks whether thinking is really off.
+**Diagnosis:** Not a defect. On the Anthropic provider, every listed model except Haiku 4.5 thinks at its own default level when the request does not mention thinking. The toggle decides whether SeekerClaw asks for thinking; it cannot stop these models from thinking. Their thinking counts as output tokens.
+**Fix:** To use no thinking on Anthropic, switch to Haiku 4.5: `/model claude-haiku-4-5`. For lower cost with thinking, Haiku 5.5 or a Sonnet model costs less than Opus or Fable. `/think hide` only hides the "Thinking..." status.
 
 ### Custom + DeepSeek V4: 400 Loop on `/resume` After Tool Calls
 **Symptoms:** User on Custom provider with a DeepSeek V4 model gets `400` errors after tool calls, often in a loop after `/resume`.
@@ -1001,7 +1024,7 @@ session_status
 **Symptoms:** User typed a custom model ID in Settings > AI Provider > Model > Custom model (Anthropic/OpenAI) — it works — but `/model <same-id>` replies "Unknown model for claude/openai. Options: ...".
 **Diagnosis:** By design, not a bug. The Settings picker's Custom entry is freeform — any ID is accepted, persists across restarts, and is the live model (verify: the system prompt's Runtime line shows it as active). `/model` validates against the registry allowlist as a typo guard in a no-autocomplete chat channel.
 **Fix:** Nothing to fix — explain the asymmetry. Off-list IDs are set via Settings only; `/model` switches between registry-listed IDs. If the user believes their custom ID stopped working, check for an API 404 (see "If API calls keep failing" — a 404 means the ID itself is wrong/unknown at the provider).
-**Also: a model that has left the picker after an update** (the registry keeps the latest and one previous model per line; BAT-1661 removed, for example, Opus 4.8, Sonnet 4.6, GPT-6 Sol and the GPT-5.x line). `/model <that-id>` now replies `❌ Unknown model for <provider> (<auth>).` with the current options. A user already on it keeps it, and it keeps working, but without Extended Thinking (it is no longer in the registry). To pick it again, use Settings > AI Provider > Model > Custom model; to get Extended Thinking back, pick a listed model (`/model` with no arguments lists them). Exception: with ChatGPT sign-in, GPT-5.5, GPT-5.4 and GPT-5.4 Mini are replaced by the default even as a custom ID (see the next entry).
+**Also: a model that has left the picker after an update** (the registry keeps the latest and one previous model per line; BAT-1661 removed, for example, Opus 4.8, Sonnet 4.6, GPT-6 Sol and the GPT-5.x line; BAT-1786 removed Fable 5, Opus 5, Sonnet 5 and GPT-6 Astra). `/model <that-id>` now replies `❌ Unknown model for <provider> (<auth>).` with the current options. A user already on it keeps it, and it keeps working, but without Extended Thinking (it is no longer in the registry). To pick it again, use Settings > AI Provider > Model > Custom model; to get Extended Thinking back, pick a listed model (`/model` with no arguments lists them). Exception: with ChatGPT sign-in, GPT-5.5, GPT-5.4 and GPT-5.4 Mini are replaced by the default even as a custom ID (see the next entry).
 
 ### OpenAI Model Changed On Its Own After An Update (BAT-1661)
 **Symptoms:** A user on OpenAI with ChatGPT sign-in had GPT-5.5, GPT-5.4 or GPT-5.4 Mini selected; after updating, Settings, the dashboard and the agent show the OpenAI default, GPT-6.2 Sol (GPT-6.1 Sol when the repair started on an earlier version: a repair keeps the model it started with).

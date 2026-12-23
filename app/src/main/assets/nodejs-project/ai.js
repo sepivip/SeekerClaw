@@ -179,9 +179,15 @@ function getProviderApiKey() {
 // VISION
 // ============================================================================
 
+// BAT-1786: on Claude, thinking counts toward max_tokens, and current models think even when the
+// request does not ask for it. With the plain 400-token budget the thinking could use all of it and
+// leave no answer (Opus 5.5: 2 of 10 live runs, Fable 5.2: 1 of 3), so thinking gets its own room.
+const CLAUDE_VISION_THINKING_ROOM = 1024;
+
 async function visionAnalyzeImage(imageBase64, prompt, maxTokens = 400) {
     const safePrompt = (prompt || '').trim() || 'Describe what is happening in this image.';
-    const cappedMaxTokens = Math.max(128, Math.min(parseInt(maxTokens) || 400, 1024));
+    const cappedMaxTokens = Math.max(128, Math.min(parseInt(maxTokens) || 400, 1024))
+        + (PROVIDER === 'claude' ? CLAUDE_VISION_THINKING_ROOM : 0);
 
     // BAT-315: Provider-agnostic vision — use adapter's formatVision + toApiMessages
     const adapter = getAdapter(PROVIDER);
@@ -1253,6 +1259,9 @@ function buildSystemBlocks(matchedSkills = [], chatId = null, activeModel = MODE
     lines.push('2. Auth error (401/403): credentials were rejected — tell the user to re-check the API key OR re-pair the Pro/Max sign-in in Settings (setup_token users have no API key).');
     lines.push('3. Rate limit (429): slow down — reduce tool calls and response length');
     lines.push('4. Model not found (404): the configured model ID is wrong — likely a custom model ID typo. /model <valid-id> or Settings > AI Provider fixes it (slash commands work even when AI turns fail).');
+    if (PROVIDER === 'claude') {
+        lines.push('4b. 400 "must have data retention enabled" (Opus 5.6 and the Fable models): the user\'s Anthropic organization uses zero data retention, which these models do not support. Suggest /model claude-opus-5-5 or /model claude-sonnet-5-6. See DIAGNOSTICS.md → "must have data retention enabled".');
+    }
     const billingUrl = PROVIDER === 'openai' ? 'platform.openai.com'
         : PROVIDER === 'xai' ? 'console.x.ai'
         : PROVIDER === 'openrouter' ? 'openrouter.ai/credits'
@@ -1485,7 +1494,7 @@ function buildSystemBlocks(matchedSkills = [], chatId = null, activeModel = MODE
         lines.push('');
     } else if (activeModel && activeModel.includes('opus')) {
         lines.push('## Model Note');
-        lines.push('You are running on the most capable model. Take time for thorough analysis when needed.');
+        lines.push('You are running on a highly capable model. Take time for thorough analysis when needed.');
         lines.push('');
     }
     // Sonnet: no extra instructions (default, balanced)
@@ -1552,6 +1561,8 @@ function buildSystemBlocks(matchedSkills = [], chatId = null, activeModel = MODE
         lines.push(`User's "Display reasoning in chat" toggle: \`${displayOn ? 'on' : 'off'}\`.`);
         if (_support === 'yes' && reasoningOn) {
             lines.push('You are running with extended thinking enabled — take time for thorough multi-step analysis when warranted. Your thinking is preserved across tool calls within a turn (Anthropic interleaved thinking / OpenAI Responses encrypted_content / OpenRouter reasoning_details).');
+        } else if (_support === 'yes' && PROVIDER === 'claude') {
+            lines.push('With the toggle off, SeekerClaw does not ask for thinking, but this model still thinks at its own default level, and that counts toward output tokens. So don\'t tell the user that thinking is fully off. See DIAGNOSTICS.md → "/think off But Claude Still Thinks".');
         } else if (_support === 'no') {
             lines.push('Your model does not support extended thinking — the toggle is a no-op for you. Respond normally.');
         } else if (_support === 'unknown') {
@@ -2404,6 +2415,11 @@ function sanitizeConversation(messages, turnId) {
 // Context window limits per model (input tokens). Conservative — actual limits may be
 // slightly higher, but underestimating is safer than overestimating.
 const MODEL_CONTEXT_LIMITS = {
+    // BAT-1786: Opus 5.6, Sonnet 5.6 and Fable 5.2 have a 1M input window and 128k
+    // output each (Anthropic models overview, 2026-12-23) → the same 200000 mobile cap.
+    'claude-fable-5-2':    200000,
+    'claude-opus-5-6':     200000,
+    'claude-sonnet-5-6':   200000,
     'claude-fable-5-1':    200000, // 1M actual; conservative cap consistent with mobile memory limits
     'claude-fable-5':      200000, // 1M actual; conservative cap consistent with mobile memory limits
     // BAT-1661 v2.11: the Claude 5.5 line. Anthropic GET /v1/models (2026-11-18)
@@ -2414,6 +2430,7 @@ const MODEL_CONTEXT_LIMITS = {
     'claude-opus-5':       200000, // 1M actual; conservative cap consistent with mobile memory limits
     // BAT-1661 v2.11: claude-opus-4-8 and claude-sonnet-4-6 left the picker
     // (latest + one previous per line). Their entries stay for existing users.
+    // BAT-1786: so do claude-fable-5, claude-opus-5, claude-sonnet-5 and gpt-6-astra.
     'claude-opus-4-8':     200000,
     // BAT-1315: dropped from the registry dropdown under the latest+previous rule,
     // kept here for existing users still on them. Reconcile's equality gate lets a
@@ -2426,6 +2443,9 @@ const MODEL_CONTEXT_LIMITS = {
     'claude-sonnet-4-6':   200000,
     'claude-sonnet-4-5':   200000,
     'claude-haiku-4-5':    200000,
+    // BAT-1786: 1,050,000-token context / 922,000 max input on the public API,
+    // 272k in the signed-in Codex catalog (OpenAI model pages, 2026-12-23).
+    'gpt-6.3-astra':       200000,
     'gpt-6-astra':         200000, // 1.05M actual; same mobile cap as the rest
     // BAT-1661 v2.11: the GPT-6.x windows differ by transport, so both sources
     // are recorded (checked 2026-11-18). Every one is above the 200000 mobile cap:
@@ -2455,7 +2475,7 @@ const MODEL_CONTEXT_LIMITS = {
     'gpt-5.3-codex':       200000, // BAT-1151: dropped from registry; kept for existing users still on it
     // BAT-1124: xAI Grok context windows. grok-4.x is ~256k+ actual (grok-4.5 ~500k) →
     // 200000 mobile cap (consistent with the claude/gpt caps above). Registry ships
-    // grok-4.6 / grok-4.5 / grok-4.3; anything else is a user-typed Custom model.
+    // grok-4.6 / grok-4.5; anything else is a user-typed Custom model.
     'grok-4.6':                     200000,
     'grok-4.5':                     200000,
     // BAT-1316: dropped from the dropdown under the latest+previous rule; kept

@@ -641,12 +641,15 @@ async function main() {
     {
         // BAT-1661 v2.11: the three 5.5 models run the prefix check (live-probed 2026-11-18,
         // both auths), so they are flagged alongside fable-5-1. Their predecessors stay unflagged.
-        const FLAGGED = ['claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
+        // BAT-1786: fable-5-2, opus-5-6 and sonnet-5-6 enforce the check on every account.
+        const FLAGGED = ['claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-6', 'claude-opus-5-5',
+            'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
         for (const m of FLAGGED) {
             ok(`Registry: ${m} (api_key) → true`, catalog.thinkingBindingFor('claude', m, 'api_key') === true);
             ok(`Registry: ${m} (setup_token) → true`, catalog.thinkingBindingFor('claude', m, 'setup_token') === true);
         }
-        // claude-opus-4-8 / claude-sonnet-4-6 left the picker in v2.11 (unlisted → false, as before).
+        // Left the picker (unlisted → false, as before): opus-4-8 / sonnet-4-6 in v2.11, and
+        // fable-5 / opus-5 / sonnet-5 in BAT-1786.
         for (const m of ['claude-fable-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5', 'claude-opus-4-8', 'claude-sonnet-4-6', 'claude-fable-5-1-custom', 'my-proxy-model', '', null]) {
             ok(`Registry: ${JSON.stringify(m)} → false`, catalog.thinkingBindingFor('claude', m, 'api_key') === false);
         }
@@ -656,7 +659,7 @@ async function main() {
         const reg = JSON.parse(fs.readFileSync(path.join(BUNDLE, 'model-registry.json'), 'utf8'));
         const flagged = [];
         for (const p of reg.providers) for (const m of (p.models || [])) if ('thinkingBinding' in m) flagged.push(`${p.id}/${m.id}=${m.thinkingBinding}`);
-        eq('Registry: the field is set on exactly the four checking models (fable-5-1, opus-5-5, sonnet-5-5, haiku-5-5)',
+        eq('Registry: the field is set on exactly the checking models',
             flagged, FLAGGED.map((m) => `claude/${m}=true`));
     }
 

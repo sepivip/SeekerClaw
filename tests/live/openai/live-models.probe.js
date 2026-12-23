@@ -48,11 +48,12 @@ const REGISTRY = path.resolve(HERE, '..', '..', '..', 'app', 'src', 'main', 'ass
 
 // ── args ──────────────────────────────────────────────────────────────────────
 function parseArgs(argv) {
-    const out = { diagnose: false, selfCheck: false, mode: null, models: null, baseUrl: null, help: false };
+    const out = { diagnose: false, reasoning: false, selfCheck: false, mode: null, models: null, baseUrl: null, help: false };
     for (let i = 2; i < argv.length; i++) {
         const a = argv[i];
         if (a === '--help' || a === '-h') out.help = true;
         else if (a === '--diagnose') out.diagnose = true;
+        else if (a === '--reasoning') out.reasoning = true;
         else if (a === '--self-check') out.selfCheck = true;
         else if (a === '--mode') out.mode = (argv[++i] || '').toLowerCase();
         else if (a === '--models') out.models = argv[++i] || '';
@@ -85,6 +86,9 @@ Flags:
   --diagnose          Also sweep the reasoning-effort ladder
                       (none/minimal/low/medium/high/xhigh/max) — clearly BEYOND
                       agent parity (the agent only sends medium/auto). Live only.
+  --reasoning         Send what the agent sends with the owner's Reasoning toggle on.
+                      Without it, an api_key request carries no reasoning fields.
+                      The model must be flagged reasoningSupport 'yes' in the registry.
   --base-url <url>    Gateway override for the live POST (host[:port]); the
                       adapter's real path is preserved.
   --help              This help.
@@ -133,7 +137,7 @@ function modelsForMode(mode, modelsFlag, regModels, testModelsEnv) {
 }
 
 // ── fork a worker for one mode ────────────────────────────────────────────────
-function runWorker(mode, { selfCheck, diagnose, live, baseUrl, models, creds }) {
+function runWorker(mode, { selfCheck, diagnose, reasoning, live, baseUrl, models, creds }) {
     return new Promise((resolve) => {
         const fixtureDir = path.join(FIXTURES, mode);
         try {
@@ -153,6 +157,7 @@ function runWorker(mode, { selfCheck, diagnose, live, baseUrl, models, creds }) 
             SC_MODE: mode,
             SC_SELF_CHECK: selfCheck ? '1' : '',
             SC_DIAGNOSE: diagnose ? '1' : '',
+            SC_REASONING: reasoning ? '1' : '',
             SC_LIVE: live ? '1' : '',
             SC_BASE_URL: baseUrl || '',
             SC_MODELS: (models || []).join(','),
@@ -251,7 +256,7 @@ function printLive(result, reg) {
         const results = [];
         for (const mode of modes) {
             const models = modelsForMode(mode, args.models, reg, testModelsEnv);
-            results.push(await runWorker(mode, { selfCheck: true, diagnose: false, live: false, baseUrl: null, models, creds: {} }));
+            results.push(await runWorker(mode, { selfCheck: true, diagnose: false, reasoning: args.reasoning, live: false, baseUrl: null, models, creds: {} }));
         }
         let anyFail = false;
         let setupError = false;
@@ -284,7 +289,7 @@ function printLive(result, reg) {
     const results = [];
     for (const mode of modes) {
         const models = modelsForMode(mode, args.models, reg, testModelsEnv);
-        results.push(await runWorker(mode, { selfCheck: false, diagnose: args.diagnose, live: true, baseUrl: args.baseUrl, models, creds }));
+        results.push(await runWorker(mode, { selfCheck: false, diagnose: args.diagnose, reasoning: args.reasoning, live: true, baseUrl: args.baseUrl, models, creds }));
     }
     let setupError = false;
     for (const r of results) {
