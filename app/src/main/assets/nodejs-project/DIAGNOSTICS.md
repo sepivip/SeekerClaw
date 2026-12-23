@@ -100,16 +100,30 @@ grep -iE "4004|4014|Authentication|Disallowed intent|DISCORD" node_debug.log
 - For missing intents: "Enable 'Message Content Intent' in Discord Developer Portal > Bot > Privileged Gateway Intents, then restart SeekerClaw."
 
 ### WebSocket Disconnect / Reconnection
-**Symptoms:** Messages stop arriving, then resume after a delay. Logs show "Gateway disconnected" or "Reconnecting".
+**Symptoms:** Messages stop arriving, then resume after a delay. Logs show `[Discord] WebSocket closed: <code>`, then `[Discord] Reconnecting in <N>s`.
 **Check:**
 ```
-grep -iE "gateway.*disconnect|reconnect|resume|heartbeat.*ack" node_debug.log
+grep -iE "WebSocket closed|reconnect|Session resumed|Heartbeat ACK missed" node_debug.log
 ```
 **Diagnosis:** Discord Gateway uses WebSocket with heartbeat/ACK keepalive. If the server doesn't ACK a heartbeat, the client reconnects automatically. This is normal and self-healing. Frequent disconnects indicate network instability.
 **Fix:** Transient — no action needed. If persistent:
 1. Check network stability (WiFi vs mobile data)
 2. Check logs for repeated close codes (4000=unknown error, 4007=invalid seq, 4009=session timed out — all trigger automatic reconnect)
 3. The bot resumes the session when possible (no message loss), or starts a new session if resume fails
+
+### Heartbeats, reminders or "Back online" don't arrive on Discord (BAT-1784)
+**Symptoms:** you answer the owner in chat, but messages you start yourself did not arrive: heartbeat alerts, reminders, scheduled task results, or "Back online" after a start.
+**Check:**
+```
+grep -E "DM channel open|ownerChatId" node_debug.log
+```
+**Diagnosis:** these go only to the owner's Discord DM. The app opens it at start for the **Owner ID** in Settings, or learns it from the owner's first DM. Until it is known:
+- heartbeats do not run (nothing is logged);
+- a reminder, or a scheduled task with something to report, is recorded as an error (`ownerChatId missing`, see Cron → "Job Fails to Send Reminder");
+- "Back online" is skipped. It is tried once, 3 seconds after a start, and not sent later.
+
+`[Discord] DM channel open failed: …` gives the reason. No `DM channel open` line for a start usually means no Owner ID was set then.
+**Fix:** one DM from the owner restores it at once, so if the owner is writing to you on Discord now, it already works again. Without that, and with an Owner ID set, the agent retries when the Discord connection comes back. What was missed is not sent again: re-create a one-time reminder. If it happens at every start, the owner checks the **Owner ID** in Settings (Discord), then restarts the agent.
 
 ### Discord Rate Limited (429)
 **Symptoms:** Messages delayed, 429 responses in logs.
@@ -532,7 +546,7 @@ Then `cron_list` (pass `includeDisabled: true` to see finished or failed one-sho
 - Job handler threw an exception
 - The run timed out: `lastError` reads `Job timed out after 300000ms` (agentTurn, 5 min) or `Job timed out after 60000ms` (reminder). A failed agentTurn also sends the owner `⚠️ Scheduled task "<name>" failed: <reason>`.
 - A one-shot job whose time passed while the agent was stopped is not run late: at the next start it is marked `skipped` (its `lastStatus`). Recurring jobs do catch up (up to 5 missed jobs run at once, the rest 5 s apart).
-- `[Cron] WARNING: sendMessage or ownerChatId missing, cannot deliver agentTurn result for job <id>` / `… cannot deliver refusal notice for job <id>` (ERROR): there was nowhere to send it. No owner is set yet (Telegram), or the owner's Discord DM could not be opened at start (`[Discord] DM channel open failed`). The run is recorded as an error. Fix: the owner sends the bot one message (or sets the Owner ID in Settings); on Discord, Stop Agent and then Deploy Agent. `[Cron] WARNING: sendMessage not injected, cannot deliver reminder for job <id>` (ERROR) is a code defect: report it.
+- `[Cron] WARNING: sendMessage or ownerChatId missing, cannot deliver agentTurn result for job <id>` / `… cannot deliver refusal notice for job <id>` / `[Cron] WARNING: ownerChatId missing, cannot deliver reminder for job <id>` (ERROR): there was nowhere to send it. No owner is set yet (Telegram), or the owner's Discord DM is not known yet (`[Discord] DM channel open failed`). The run is recorded as an error. Fix: the owner sends the bot one message (or sets the Owner ID in Settings); on Discord that one DM from the owner also restores the channel, and the agent retries opening it whenever the Discord connection comes back. `[Cron] WARNING: sendMessage not injected, cannot deliver reminder for job <id>` (ERROR) is a code defect: report it.
 - An agent task that ran but sent nothing, with `lastStatus` ok and no `lastError`: its reply was silent, or the model declined the job's prompt. A refused job tells the owner once (`[<job name>]` and the declined notice), then stays quiet until a run of that job completes normally (its reply confirmed as delivered, or a silent completion) (`[Cron] refusal notice suppressed (streak)`, DEBUG). Check with `grep -E "\[Cron\] (WARNING|refusal)" node_debug.log`, and see LLM API → "The model declined to answer".
 **Fix:**
 1. Read `cron/jobs.json` to see the job's `state.lastError` (`cron_list` shows `lastStatus` / `lastDelivered` but not the error text)
@@ -822,7 +836,7 @@ grep -E "\[(SessionSummary|Session|Auth|Sanitize|Context|ContextSummary|AutoResu
 
 | Line starts with | What it means | What to do |
 |---|---|---|
-| `[Session] N consecutive auth failures — session marked expired` (ERROR), `[Session] Failed to notify owner:` | 3 provider 401/403 answers in a row (a fresh xAI access-limit 403 does not count). The owner was sent a "session expired" or reconnect message, and the agent sends only one probe request every 5 minutes until one succeeds (`[Session] Token recovered — resuming normal operation`). | Re-enter the API key, or sign in again, in Settings > AI Provider. See the OAuth sections above for the provider. |
+| `[Session] N consecutive auth failures — session marked expired` (ERROR), `[Session] Failed to notify owner:` | 3 provider 401/403 answers in a row (a fresh xAI access-limit 403 does not count). The owner was sent a "session expired" or reconnect message (on Discord, if the owner's DM channel was not known yet, it goes out with the first failed probe after it is known), and the agent sends only one probe request every 5 minutes until one succeeds (`[Session] Token recovered — resuming normal operation`). | Re-enter the API key, or sign in again, in Settings > AI Provider. See the OAuth sections above for the provider. |
 | `[Auth] Fresh-token 403 immediately after refresh — tier-gate breaker tripped` | xAI only: a 403 even right after a successful token refresh. It is an access limit on the account or model, not an expired sign-in, so the agent stops refreshing for it. | See "xAI Grok — 403". |
 | `[Retry] <Provider> API <status> (<type>), retry n/N` | A rate limit, overload or server error is being retried with backoff. | Nothing, unless the turn finally fails; then the user sees the provider's message. |
 | `[RateLimit] Only N tokens remaining, waiting Nms` | The provider's rate-limit budget is nearly used, so the agent waits (at most 15 s) before the next request. | Nothing. Frequent → long turns; suggest smaller steps. |
@@ -834,6 +848,7 @@ grep -E "\[(SessionSummary|Session|Auth|Sanitize|Context|ContextSummary|AutoResu
 | `[Confirm] Rejected <tool> in scheduled tasks` / `… in heartbeat probes` | Scheduled tasks and heartbeats cannot ask the user for YES, so confirmation-gated tools are refused there. | Run that action from chat. |
 | `[Confirm] <tool> blocked: <reason>` | The confirmation policy refused the call before any prompt (for example `burner_cap_exceeded`, `cap_raise_settings_only`). | See "When does a burner action need confirmation?". |
 | `[Confirm] Channel rejected confirmation message:` / `[Confirm] Failed to send confirmation message:` (ERROR) | The YES/NO prompt could not be sent, so the action was treated as declined. Nothing ran. | Check the channel sections (rate limit, network), then retry. |
+| `[Confirm] Ignored a reply from someone other than the owner for <tool>` | While a confirmation was waiting, a plain-text YES, NO, /approve or /deny came from someone who is not the owner: another member of a group chat, or a post made anonymously or as a channel (that includes the owner posting as an anonymous admin). Only the owner's own plain-text reply answers a confirmation, so it is still pending. Logged once per confirmation. (Not logged, and also not an answer: a forwarded message, a command addressed to another bot such as `/approve@otherbot`, and a /approve or /deny sent with a photo or file.) | Nothing. The owner replies YES or NO in their own name, or it cancels after 60 s. |
 | `[Confirm] getWalletState failed for <tool>:` | The wallet state could not be read, so the action was handled as if no burner were configured. | Retry; repeated → see Android Bridge. |
 | `[Sanitize] {…"stripped":N…}` (WARN when N > 0) | A tool call or tool result without its partner was removed from history before sending, because the API would reject it. | One-off → nothing. On most turns → a history bug: report it with the surrounding `[History]` lines. |
 | `[Context] Unknown model "<id>" — using conservative <N> token limit` | The model is not in SeekerClaw's list, so a default context limit is assumed. | Expected for a custom model ID. |
@@ -846,7 +861,7 @@ grep -E "\[(SessionSummary|Session|Auth|Sanitize|Context|ContextSummary|AutoResu
 | `[SendFile] Failed:` / `[SendFile] Error:` (ERROR) / `[TgSendFile] Failed:` / `[TgSendFile] Error:` (ERROR) / `sendFile error:` (ERROR) / `[Discord] sendFile failed:` (ERROR) / `[Discord] sendFile error:` (ERROR) | The file was not sent: too large for the channel, an unsupported file, or a network error. | Tell the user it did not arrive; retry, or send a smaller file. |
 | `Error deleting file:` (ERROR) | The `delete` tool failed. | Read the error (often the path). |
 | `[Discord] Send failed:` (ERROR) / `[Discord] Send retry failed:` (ERROR) / `[Discord] Send error:` (ERROR) / `[Discord] Edit failed:` / `[Discord] Delete failed:` (and `… error:`) | A Discord message was not sent, or a status message could not be edited or deleted. | Check the Discord sections (token, rate limit, network). |
-| `[Discord] DM channel open failed:` | The owner's Discord DM could not be opened at start, so scheduled tasks and heartbeats cannot reach the owner this run. | Check the token and network, then Stop Agent and Deploy Agent. |
+| `[Discord] DM channel open failed:` (with `HTTP <status>`, `HTTP <status> without a channel id` or a network error, then when it was tried: `(start)`, `(ready)`, `(resumed)`, or `(<that>, then a reconnect)` for the one retry made when the connection came back during a failed attempt) | The owner's Discord DM could not be opened. Until it is known, heartbeats do not run and scheduled tasks cannot deliver. It is retried when the Discord connection comes back, and one DM from the owner restores it at once. Only the owner's DM is ever used. | The owner sends the bot one DM. See the Discord section on heartbeats and reminders that don't arrive. Repeated → check the token, the Owner ID in Settings and the network. |
 | `[Skills] Skipping '<name>': broken symlink` / `… path escapes skills directory` / `… cannot resolve path` / `Skipping '<name>/SKILL.md': symlink escapes skills directory` | The skill folder was ignored for safety. This is not a missing requirement. | Replace the link with a real folder inside `skills/`. |
 | `[Skills] Warning: <path>: …` | The skill's SKILL.md is missing `name`, `description` or `version`, or uses the old "Trigger:" line. It still loads. | Fix the frontmatter. |
 | `Error loading skill <name>:` (ERROR) / `[Skills] Cannot resolve skills directory:` (ERROR) / `Error reading skills directory:` (ERROR) | That skill, or every skill, did not load. | Read the error; check `skills/<name>/SKILL.md`. |
@@ -1430,7 +1445,7 @@ This is intended product behavior, not a bug or a "PYUSD/Token-2022 limitation."
 ### Error: `confirmation_buttons_not_allowed` (BAT-1067)
 
 **Symptoms:** `telegram_send` returns `error: "confirmation_buttons_not_allowed"` with a `detail` naming the offending button.
-**Cause:** the agent tried to attach a Confirm/Approve/Cancel/Retry inline button to a **fund-moving / confirmation-gated** action (the button's callback_data or label matched a confirm-verb + a fund keyword, e.g. `confirm_swap`, `approve_send`, `retry_swap`, `cancel_order`). The deterministic guard in `tools/telegram.js` rejects it **before** sending. Inline button taps are ordinary chat messages — they can NEVER satisfy the confirmation gate (only a literal `YES`/`NO`/`/approve`/`/deny` does), so such a button would create a confusing double-confirm.
+**Cause:** the agent tried to attach a Confirm/Approve/Cancel/Retry inline button to a **fund-moving / confirmation-gated** action (the button's callback_data or label matched a confirm-verb + a fund keyword, e.g. `confirm_swap`, `approve_send`, `retry_swap`, `cancel_order`). The deterministic guard in `tools/telegram.js` rejects it **before** sending. Inline button taps are ordinary chat messages — they can NEVER satisfy the confirmation gate (only the owner's own plain-text `YES`/`NO`/`/approve`/`/deny` does), so such a button would create a confusing double-confirm.
 **Fix:** do NOT add your own confirm/cancel buttons for gated actions. Preview the action (amount / recipient / quote) as plain text and call the tool — the system confirmation gate asks the user for YES when policy requires it. Buttons are for navigation / non-sensitive choices only.
 
 ## burner policy (BAT-1013)

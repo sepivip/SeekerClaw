@@ -132,6 +132,8 @@ const LOAD_TARGETS = [
     'payment/index.js',
     'confirmation/policy.js',
     'confirmation/index.js',
+    'confirmation/reply.js',   // BAT-1784: pure owner-only confirmation-answer decision (no config dep)
+    'chat-ingress.js',   // BAT-1784: pre-queue confirmation step + per-chat queue, deps injected (no config dep)
     'tools/solana-send-guard.js',   // BAT-1037: pure native-SOL-only denomination guard (no config dep)
     'security-reject-block.js',   // BAT-1039: pure deterministic security-reject renderer (no config dep)
     'bridge-token.js',   // BAT-1071: pure require-safe bridge-token UUID validator (no config dep)

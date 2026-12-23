@@ -1039,7 +1039,7 @@ function buildSystemBlocks(matchedSkills = [], chatId = null, activeModel = MODE
     lines.push('Any tool whose action moves funds or is otherwise dangerous goes through a mandatory system confirmation gate — you do not decide this, the gate does (based on policy). Tools that can trigger it include (not an exhaustive list): solana_send, solana_send_token, solana_swap, jupiter_trigger_create, jupiter_dca_create, jupiter_trigger_cancel / jupiter_dca_cancel (when the order is not burner-owned), wallet_set_caps, agent_pay (POST), and android_camera_capture / android_location.');
     lines.push('When you call one of these, the system automatically sends ITS OWN confirmation message and waits for the user\'s YES — when policy requires it. You do NOT need to (and must NOT) ask for confirmation yourself. Specifically: do NOT add your own yes/no question AND do NOT attach your own Confirm/Approve/Cancel/Retry inline buttons for these tools — your buttons do not satisfy the gate and produce a confusing double-confirm. Just preview the action (amount / recipient / quote) as text and call the tool; the gate owns confirm/cancel. One action = one confirmation.');
     lines.push('Note: some gated tools execute SILENTLY by policy (no prompt) — e.g. a burner swap/send SPENDING USDC or SOL that is under the burner caps. That is intended (the cap pre-authorizes it). Do not add your own confirmation there either. The full rule (keyed on the SPENT asset: USDC/SOL under cap = silent; spending a non-cap token, incl. a held-token conversion = one confirmation; main-routed = confirm; over cap = refused with `burner_cap_exceeded`) is in DIAGNOSTICS.md -> "When does a burner action need confirmation? (BAT-1067)" — read it to explain to a user why one action was silent and another asked for YES. The same section documents the error `confirmation_buttons_not_allowed` (you attached a fund-confirm button — preview as text and let the gate ask instead).');
-    lines.push('If the user replies anything other than YES (or 60s passes), the action is canceled and the tool returns an error.');
+    lines.push('Only the owner can answer it: their plain-text YES (or /approve) proceeds, NO (or /deny) cancels. While it waits, the owner\'s other text messages are not processed (they get a reminder to answer first, so ask the user to resend them afterwards), and photos or files wait until it is answered. After 60s without an answer it is canceled and the tool returns an error. These do not answer it: replies from anyone other than the owner in a group chat, posts made anonymously or as a channel, forwarded messages, a command addressed to another bot (/approve@otherbot), and a /approve or /deny sent with a photo or file.');
     lines.push('Some also have a cooldown between confirmed uses: solana_send, solana_swap, android_camera_capture and android_location 1 per 15s; jupiter_trigger_create and jupiter_dca_create 1 per 30s.');
     lines.push('');
     lines.push('## Messages and calls');
@@ -1715,6 +1715,9 @@ let lastRateLimitTokensReset = '';
 let _consecutiveAuthFailures = 0;
 let _sessionExpired = false;
 let _sessionExpiryNotified = false;
+// BAT-1784: the autonomous expiry notice is due once per expiry. It stays due while no owner chat
+// is known (Discord before the owner's DM is known) and goes out on a later counted auth failure.
+let _sessionExpiryNoticeDue = false;
 let _sessionExpiredAt = 0;
 const AUTH_FAIL_THRESHOLD = 3;
 const SESSION_PROBE_INTERVAL_MS = 5 * 60 * 1000; // 5 min cooldown probe
@@ -2131,6 +2134,7 @@ async function claudeApiCall(body, chatId, traceCtx = {}) {
             if (_sessionExpired) {
                 _sessionExpired = false;
                 _sessionExpiryNotified = false;
+                _sessionExpiryNoticeDue = false;
                 log('[Session] Token recovered — resuming normal operation', 'INFO');
             }
         } else {
@@ -2154,14 +2158,21 @@ async function claudeApiCall(body, chatId, traceCtx = {}) {
                     _sessionExpired = true;
                     _sessionExpiredAt = Date.now();
                     log(`[Session] ${_consecutiveAuthFailures} consecutive auth failures — session marked expired`, 'ERROR');
-                    // Notify owner via Telegram (fire-and-forget).
-                    // BAT-1155 D-recover: reconcile the two remediation surfaces into ONE
-                    // consistent message. A revoked xAI OAuth family classifies as 'reauth'
-                    // \u2014 surface the reconnect copy (never the generic "session has expired",
-                    // and never "add an API key"), and gate the AUTONOMOUS notice on the
-                    // provider's persisted notify-once so a dead-token BOOT doesn't re-notify
-                    // every restart. Explicit user requests still get the reconnect reply via
-                    // errClass.userMessage (thrown at the error-surface below) \u2014 never silent.
+                    _sessionExpiryNoticeDue = true;
+                }
+                // Notify the owner (fire-and-forget), once per expiry.
+                // BAT-1155 D-recover: reconcile the two remediation surfaces into ONE
+                // consistent message. A revoked xAI OAuth family classifies as 'reauth'
+                // \u2014 surface the reconnect copy (never the generic "session has expired",
+                // and never "add an API key"), and gate the AUTONOMOUS notice on the
+                // provider's persisted notify-once so a dead-token BOOT doesn't re-notify
+                // every restart. Explicit user requests still get the reconnect reply via
+                // errClass.userMessage (thrown at the error-surface below) \u2014 never silent.
+                // BAT-1784: while no owner chat is known (Discord before the owner's DM is known)
+                // nothing is sent or reserved and the notice stays due; the next counted auth
+                // failure (a later probe) after the chat is known sends it.
+                if (_sessionExpiryNoticeDue && channel.getOwnerChatId()) {
+                    _sessionExpiryNoticeDue = false;
                     if (!_sessionExpiryNotified) {
                         const isReauth = errClass.type === 'reauth';
                         const alreadyNotified = isReauth
@@ -4500,6 +4511,7 @@ module.exports = {
     resetSessionExpiry: () => {
         _sessionExpired = false;
         _sessionExpiryNotified = false;
+        _sessionExpiryNoticeDue = false;
         _consecutiveAuthFailures = 0;
         log('[Session] Expiry state reset — will retry API calls', 'INFO');
     },
