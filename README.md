@@ -200,7 +200,7 @@ Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 | Provider | Sign-in | Default |
 |---|---|---|
-| Anthropic Claude | API key or Pro/Max setup token | Opus 5.5 |
+| Anthropic Claude | API key or Pro/Max setup token | Opus 5.6 |
 | OpenAI | API key or ChatGPT sign-in | GPT-6.2 Sol |
 | xAI Grok | API key or Sign in with Grok | Grok 4.6 |
 | OpenRouter | API key | `anthropic/claude-sonnet-4-6`, or any OpenRouter model ID |
@@ -208,7 +208,7 @@ Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 Every provider streams, and tool use works on all of them. Prompt caching is used on Claude and OpenRouter.
 
-**Extended thinking:** toggle in Settings → AI Provider → Reasoning or with `/think` in chat. Every model in the picker except Haiku 4.5 can think (Fable 5.1 / 5, Opus 5.5 / 5, Sonnet 5.5 / 5, Haiku 5.5, GPT-6.2 Astra, GPT-6 Astra, GPT-6.2 Sol, GPT-6.1 Sol / Terra, GPT-6 Luna, Grok 4.6 / 4.5). Reasoning is preserved across `/resume` and tool-loop turns on Claude, OpenAI, OpenRouter and Custom; on xAI Grok the toggle sets the reasoning effort.
+**Extended thinking:** toggle in Settings → AI Provider → Reasoning or with `/think` in chat. Every model in the picker except Haiku 4.5 can think (Fable 5.2 / 5.1, Opus 5.6 / 5.5, Sonnet 5.6 / 5.5, Haiku 5.5, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Sol / Terra, GPT-6 Luna, Grok 4.6 / 4.5). Reasoning is preserved across `/resume` and tool-loop turns on Claude, OpenAI, OpenRouter and Custom; on xAI Grok the toggle sets the reasoning effort.
 
 **Env vars:** add your own API keys in Settings → Env Vars (one at a time or as a pasted `.env` block). Skills and tools read them as `process.env.KEY`, values are masked in logs, and a skill can require a key with `requires.env`.
 

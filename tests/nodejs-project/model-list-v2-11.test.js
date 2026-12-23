@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// model-list-v2-11.test.js — BAT-1661 amendment v2.11: model lists and defaults.
+// model-list-v2-11.test.js — BAT-1661 amendment v2.11 and BAT-1786: model lists and defaults.
 //
 // Run:  node tests/nodejs-project/model-list-v2-11.test.js
 // Exit: 0 = all pass, 1 = at least one failure.
@@ -7,8 +7,10 @@
 // WHAT THIS PINS
 // --------------
 // v2.11 moved both defaults (claude-opus-5-5, gpt-6.2-sol) and dropped three ids from the
-// picker (claude-opus-4-8, claude-sonnet-4-6, gpt-6-sol). The registry pins live in
-// model-catalog.test.js and ModelRegistryDefaultsTest; this file pins what those cannot see:
+// picker (claude-opus-4-8, claude-sonnet-4-6, gpt-6-sol). BAT-1786 moved the Claude default to
+// claude-opus-5-6 and dropped claude-fable-5, claude-opus-5, claude-sonnet-5 and gpt-6-astra. The
+// registry pins live in model-catalog.test.js and ModelRegistryDefaultsTest; this file pins what
+// those cannot see:
 //
 //   §3a  The Node copies of the defaults, through the REAL code: runtime-state.js DEFAULTS and
 //        config.js booted in a child process with no stored model, for every provider. The
@@ -19,7 +21,7 @@
 //          - oauth:   reasoning STILL sent (transport-required, providers/openai.js ~375–382).
 //        Binding clarification 2 (543ad2c7): "Extended Thinking off" for a dropped id means only
 //        the optional branch; do not assert that all reasoning stops.
-//   §3   Context-limit coverage: every listed id, and every id this release dropped, has a
+//   §3   Context-limit coverage: every listed id, and every id these updates dropped, has a
 //        MODEL_CONTEXT_LIMITS entry at the 200000 cap. Without it a stored dropped model falls to
 //        the 128000 fallback and trims ~37% earlier (BAT-1315).
 
@@ -43,6 +45,11 @@ const DROPPED = [
     { provider: 'claude', id: 'claude-opus-4-8', auths: ['api_key', 'setup_token'] },
     { provider: 'claude', id: 'claude-sonnet-4-6', auths: ['api_key', 'setup_token'] },
     { provider: 'openai', id: 'gpt-6-sol', auths: ['api_key', 'oauth'] },
+    // BAT-1786
+    { provider: 'claude', id: 'claude-fable-5', auths: ['api_key', 'setup_token'] },
+    { provider: 'claude', id: 'claude-opus-5', auths: ['api_key', 'setup_token'] },
+    { provider: 'claude', id: 'claude-sonnet-5', auths: ['api_key', 'setup_token'] },
+    { provider: 'openai', id: 'gpt-6-astra', auths: ['api_key', 'oauth'] },
 ];
 
 const tests = [];
@@ -50,8 +57,8 @@ function t(name, fn) { tests.push([name, fn]); }
 
 // ── §3a: the Node copies of the defaults ────────────────────────────────────
 
-t('the registry defaults are the v2.11 ones (owner, 2026-11-18)', () => {
-    assert.strictEqual(byId.claude.defaultModel, 'claude-opus-5-5');
+t('the registry defaults are opus-5-6 (owner, 2026-12-23) and gpt-6.2-sol (owner, 2026-11-18)', () => {
+    assert.strictEqual(byId.claude.defaultModel, 'claude-opus-5-6');
     assert.strictEqual(byId.openai.defaultModel, 'gpt-6.2-sol');
 });
 
@@ -201,7 +208,7 @@ t('Claude, dropped claude-opus-4-8, Extended Thinking ON → no thinking; claude
 
 // ── §3: context-limit coverage ─────────────────────────────────────────────
 
-t('every listed first-party id, and every id dropped in v2.11, has a 200000 MODEL_CONTEXT_LIMITS entry', () => {
+t('every listed first-party id, and every dropped id, has a 200000 MODEL_CONTEXT_LIMITS entry', () => {
     const src = fs.readFileSync(path.join(BUNDLE, 'ai.js'), 'utf8');
     const block = src.slice(src.indexOf('const MODEL_CONTEXT_LIMITS = {'));
     const body = block.slice(0, block.indexOf('\n};'));

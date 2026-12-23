@@ -71,7 +71,7 @@ function check(label, actual, expected) {
 console.log('── modelsForProvider ────────────────────────────');
 // List head = the most capable model, which is picker ORDER, not the default --
 // defaults are explicit constants (asserted below), never list-order-derived. The
-// claude list follows the same convention with Fable 5.1 at the head.
+// claude list follows the same convention with Fable 5.2 at the head.
 // gpt-6-astra took the head from gpt-5.6-sol when it was added: it is a generation
 // above, and OpenAI's own docs route "use GPT-6 Astra" for the hardest work while
 // skipping Sol in the recommendation flow. Sol is NOT deprecated and stays listed.
@@ -81,8 +81,10 @@ console.log('── modelsForProvider ──────────────
 // BAT-1661 v2.11: gpt-6.2-astra is the newest Astra, so it heads the list (200 on BOTH
 // auth paths with the exact agent payload, live 2026-11-18); gpt-6-astra stays as the
 // previous Astra.
-check('openai api_key list starts with gpt-6.2-astra (most capable first; NOT the default)', mc.modelsForProvider('openai', 'api_key')[0].id, 'gpt-6.2-astra');
-check('openai oauth list includes gpt-6-astra (Codex path verified live 2026-09-07)', mc.modelsForProvider('openai', 'oauth').some((m) => m.id === 'gpt-6-astra'), true);
+// BAT-1786: gpt-6.3-astra takes the head, gpt-6.2-astra is the previous Astra, and
+// gpt-6-astra leaves the picker (not retired).
+check('openai api_key list starts with gpt-6.3-astra (most capable first; NOT the default)', mc.modelsForProvider('openai', 'api_key')[0].id, 'gpt-6.3-astra');
+check('openai oauth list includes gpt-6.3-astra (Codex path verified live 2026-12-23)', mc.modelsForProvider('openai', 'oauth').some((m) => m.id === 'gpt-6.3-astra'), true);
 // BAT-1661 D2 moved the default to gpt-6.1-sol; v2.11 (owner, 2026-11-18) moves it to
 // gpt-6.2-sol — still the Sol tier/price class, never Astra.
 check('openai default is gpt-6.2-sol — astra is offered, not defaulted (cost; BAT-1661 D2, v2.11)', mc.defaultModelForProvider('openai', 'api_key'), 'gpt-6.2-sol');
@@ -102,15 +104,16 @@ check('openai oauth list is non-empty', mc.modelsForProvider('openai', 'oauth').
 // Sol 6.2 + 6.1, Terra 6.1, Luna 6 — most capable first, newest first within a line.
 // gpt-6-sol leaves the picker (not retired). Evidence: /v1/models, the Codex catalog and the
 // exact agent payload on both transports (live, 2026-11-18; see the amendment's table).
-check('openai list is latest + one previous per tier, most capable first (BAT-1661 v2.11)',
+// BAT-1786 applies the same rule: Astra 6.3 + 6.2.
+check('openai list is latest + one previous per tier, most capable first (BAT-1786)',
     mc.modelsForProvider('openai', 'api_key').map((m) => m.id),
-    ['gpt-6.2-astra', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']);
-check('claude list is latest + one previous per line, most capable first (BAT-1661 v2.11)',
+    ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']);
+check('claude list is latest + one previous per line, most capable first (BAT-1786)',
     mc.modelsForProvider('claude', 'api_key').map((m) => m.id),
-    ['claude-fable-5-1', 'claude-fable-5', 'claude-opus-5-5', 'claude-opus-5',
-     'claude-sonnet-5-5', 'claude-sonnet-5', 'claude-haiku-5-5', 'claude-haiku-4-5']);
-check('claude default is claude-opus-5-5 (BAT-1661 v2.11, owner 2026-11-18)',
-    mc.defaultModelForProvider('claude', 'api_key'), 'claude-opus-5-5');
+    ['claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-6', 'claude-opus-5-5',
+     'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-haiku-4-5']);
+check('claude default is claude-opus-5-6 (BAT-1786, owner 2026-12-23)',
+    mc.defaultModelForProvider('claude', 'api_key'), 'claude-opus-5-6');
 check('openai lists none of the dropped 5.x ids (BAT-1661 D1)',
     mc.modelsForProvider('openai', 'api_key').some((m) => /^gpt-5\./.test(m.id)), false);
 // gpt-5.3-codex retired (superseded; also 400s on oauth "not supported with a ChatGPT account").
@@ -173,8 +176,10 @@ const bogus = mc.validateModelForProvider('openai', 'api_key', 'gpt-99');
 check('unknown model rejected with reason', bogus.ok === false && typeof bogus.reason === 'string', true);
 check('unknown model returns options list', Array.isArray(bogus.options) && bogus.options.length > 0, true);
 
-check('claude-opus-5 valid on claude', mc.validateModelForProvider('claude', 'api_key', 'claude-opus-5').ok, true);
-for (const id of ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
+check('claude-opus-5-5 valid on claude', mc.validateModelForProvider('claude', 'api_key', 'claude-opus-5-5').ok, true);
+// BAT-1786: left the picker; a stored selection survives through the Kotlin equality gate.
+check('claude-opus-5 INVALID on claude (dropped from the picker)', mc.validateModelForProvider('claude', 'api_key', 'claude-opus-5').ok, false);
+for (const id of ['claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
     check(`${id} valid on claude setup_token`, mc.validateModelForProvider('claude', 'setup_token', id).ok, true);
 }
 
@@ -436,8 +441,11 @@ console.log();
 console.log('── BAT-549 Commit 3: reasoningSupportFor tri-state resolver ──');
 
 // Known reasoning-capable Claude models
-check('claude/claude-fable-5 → yes',
-    mc.reasoningSupportFor('claude', 'claude-fable-5', 'api_key'), 'yes');
+for (const id of ['claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6']) {
+    for (const auth of ['api_key', 'setup_token']) {
+        check(`claude/${id} (${auth}) → yes`, mc.reasoningSupportFor('claude', id, auth), 'yes');
+    }
+}
 check('claude/claude-opus-5-5 → yes',
     mc.reasoningSupportFor('claude', 'claude-opus-5-5', 'api_key'), 'yes');
 check('claude/claude-sonnet-5-5 → yes',
@@ -445,26 +453,29 @@ check('claude/claude-sonnet-5-5 → yes',
 // Haiku 5.5 reasons: it returned thinking on both auths (live, 2026-11-18). Haiku 4.5 stays "no".
 check('claude/claude-haiku-5-5 → yes',
     mc.reasoningSupportFor('claude', 'claude-haiku-5-5', 'setup_token'), 'yes');
-check('claude/claude-opus-5 → yes',
-    mc.reasoningSupportFor('claude', 'claude-opus-5', 'api_key'), 'yes');
 check('claude/claude-fable-5-1 → yes',
     mc.reasoningSupportFor('claude', 'claude-fable-5-1', 'api_key'), 'yes');
-check('claude/claude-sonnet-5 → yes',
-    mc.reasoningSupportFor('claude', 'claude-sonnet-5', 'api_key'), 'yes');
 // BAT-1661 v2.11 §2a: opus-4-8 and sonnet-4-6 left the picker, so they resolve "unknown"
 // and Extended Thinking stops applying to a stored selection (BAT-1032 behaviour).
 check('claude/claude-opus-4-8 → unknown (left the picker, v2.11)',
     mc.reasoningSupportFor('claude', 'claude-opus-4-8', 'api_key'), 'unknown');
 check('claude/claude-sonnet-4-6 → unknown (left the picker, v2.11)',
     mc.reasoningSupportFor('claude', 'claude-sonnet-4-6', 'api_key'), 'unknown');
+// BAT-1786: the same for the three models this update drops.
+for (const id of ['claude-fable-5', 'claude-opus-5', 'claude-sonnet-5']) {
+    check(`claude/${id} → unknown (left the picker, BAT-1786)`,
+        mc.reasoningSupportFor('claude', id, 'api_key'), 'unknown');
+}
 
 // Known non-reasoning Claude model
 check('claude/claude-haiku-4-5 → no',
     mc.reasoningSupportFor('claude', 'claude-haiku-4-5', 'api_key'), 'no');
 
 // OpenAI api_key path
-check('openai/gpt-6-astra (api_key) → yes',
-    mc.reasoningSupportFor('openai', 'gpt-6-astra', 'api_key'), 'yes');
+check('openai/gpt-6.3-astra (api_key) → yes',
+    mc.reasoningSupportFor('openai', 'gpt-6.3-astra', 'api_key'), 'yes');
+check('openai/gpt-6.3-astra (oauth) → yes',
+    mc.reasoningSupportFor('openai', 'gpt-6.3-astra', 'oauth'), 'yes');
 check('openai/gpt-6.1-sol (api_key) → yes',
     mc.reasoningSupportFor('openai', 'gpt-6.1-sol', 'api_key'), 'yes');
 check('openai/gpt-6.2-sol (api_key) → yes',
@@ -548,7 +559,7 @@ for (const id of ['gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini']) {
 check('rule: padded retired id still matches (trimmed exact)', mc.applyRetiredModelRule('openai', 'oauth', ' gpt-5.4 '), 'gpt-6.2-sol');
 check('rule: custom id sharing a prefix is NOT retired (exact, not prefix)', mc.applyRetiredModelRule('openai', 'oauth', 'gpt-5.4-mini-ft'), 'gpt-5.4-mini-ft');
 check('rule: non-retired dropped id (gpt-5.6-sol) passes on oauth', mc.applyRetiredModelRule('openai', 'oauth', 'gpt-5.6-sol'), 'gpt-5.6-sol');
-check('rule: listed id passes', mc.applyRetiredModelRule('openai', 'oauth', 'gpt-6-astra'), 'gpt-6-astra');
+check('rule: listed id passes', mc.applyRetiredModelRule('openai', 'oauth', 'gpt-6.3-astra'), 'gpt-6.3-astra');
 check('rule: a non-retired value is returned byte-identical (no trim)', mc.applyRetiredModelRule('openai', 'oauth', ' gpt-6-astra '), ' gpt-6-astra ');
 check('rule: other provider untouched even with a retired-looking id', mc.applyRetiredModelRule('claude', 'oauth', 'gpt-5.4'), 'gpt-5.4');
 check('rule: null model passes through (never throws at config load)', mc.applyRetiredModelRule('openai', 'oauth', null), null);

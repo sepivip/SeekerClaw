@@ -124,13 +124,15 @@ class ModelRegistryDefaultsTest {
     fun `claude list is latest plus one previous per line`() {
         // BAT-1661 v2.11 (owner, 2026-11-18): the 5.5 line joins; Opus 4.8 and
         // Sonnet 4.6 leave the picker (their MODEL_CONTEXT_LIMITS entries stay).
+        // BAT-1786 (owner, 2026-12-23): Fable 5.2, Opus 5.6 and Sonnet 5.6 join; Fable 5,
+        // Opus 5 and Sonnet 5 leave the same way.
         val expected = listOf(
-            "claude-fable-5-1",  // latest Fable
-            "claude-fable-5",    // previous Fable
-            "claude-opus-5-5",   // latest Opus (the default)
-            "claude-opus-5",     // previous Opus — drops when the next Opus ships
-            "claude-sonnet-5-5", // latest Sonnet
-            "claude-sonnet-5",   // previous Sonnet
+            "claude-fable-5-2",  // latest Fable
+            "claude-fable-5-1",  // previous Fable
+            "claude-opus-5-6",   // latest Opus (the default)
+            "claude-opus-5-5",   // previous Opus — drops when the next Opus ships
+            "claude-sonnet-5-6", // latest Sonnet
+            "claude-sonnet-5-5", // previous Sonnet
             "claude-haiku-5-5",  // latest Haiku
             "claude-haiku-4-5",  // previous Haiku
         )
@@ -162,36 +164,45 @@ class ModelRegistryDefaultsTest {
      * Sol model, not the head (Astra is $10/$50 vs Sol's $4/$20 — offered, never
      * defaulted). gpt-6.2-sol and gpt-6.2-astra answered 200 on BOTH auth paths
      * with the exact agent payload (live, 2026-11-18), so there is no per-auth split.
+     *
+     * BAT-1786: gpt-6.3-astra joins as the latest Astra and gpt-6-astra leaves the picker
+     * (not retired). The default does not move.
      */
     @Test
     fun `openai list is latest plus one previous per tier, default gpt-6_2-sol (v2_11 supersedes D1)`() {
         val openai = providers().first { it.jsonObject["id"]!!.jsonPrimitive.content == "openai" }.jsonObject
         assertEquals(
-            listOf("gpt-6.2-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"),
+            listOf("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"),
             openai["models"]!!.jsonArray.map { it.jsonObject["id"]!!.jsonPrimitive.content },
         )
         assertEquals("gpt-6.2-sol", openai["defaultModel"]!!.jsonPrimitive.content)
     }
 
     /**
-     * BAT-1661 v2.11 — `thinkingBinding: true` on exactly the four first-party Claude
-     * models that run the prefix check (live-probed: fable-5-1 for BAT-1664; the three
-     * 5.5 models 2026-11-18, both auths). An unflagged checking model hits the
+     * BAT-1661 v2.11 — `thinkingBinding: true` on exactly the first-party Claude models
+     * that run the prefix check (live-probed: fable-5-1 for BAT-1664; the three
+     * 5.5 models 2026-11-18, both auths; BAT-1786 adds fable-5-2, opus-5-6 and sonnet-5-6). An unflagged checking model hits the
      * signature 400 on enforced accounts; a flagged non-checking one pays the C0 cost
-     * for nothing. Reasoning: the three 5.5 models are "yes" (observed), haiku-4-5 "no".
+     * for nothing. Reasoning: every flagged model is "yes" (observed), haiku-4-5 "no".
      */
     @Test
-    fun `claude thinkingBinding is set on exactly the four checking models`() {
+    fun `claude thinkingBinding is set on exactly the checking models`() {
         val claude = providers().first { it.jsonObject["id"]!!.jsonPrimitive.content == "claude" }.jsonObject
         val models = claude["models"]!!.jsonArray.map { it.jsonObject }
         // A JSON boolean only: Node checks `thinkingBinding === true`, so the string "true" is off.
         val flagged = models.filter { it["thinkingBinding"] == kotlinx.serialization.json.JsonPrimitive(true) }
             .map { it["id"]!!.jsonPrimitive.content }
-        assertEquals(listOf("claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"), flagged)
+        assertEquals(
+            listOf(
+                "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-6", "claude-opus-5-5",
+                "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5",
+            ),
+            flagged,
+        )
         val reasoning = models.associate { it["id"]!!.jsonPrimitive.content to it["reasoningSupport"]!!.jsonPrimitive.content }
-        for (id in listOf("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")) assertEquals(id, "yes", reasoning[id])
+        for (id in flagged) assertEquals(id, "yes", reasoning[id])
         assertEquals("claude-haiku-4-5", "no", reasoning["claude-haiku-4-5"])
-        assertEquals("claude-opus-5-5", claude["defaultModel"]!!.jsonPrimitive.content)
+        assertEquals("claude-opus-5-6", claude["defaultModel"]!!.jsonPrimitive.content)
     }
 
     /**

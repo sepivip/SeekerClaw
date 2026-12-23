@@ -178,7 +178,7 @@ object ConfigClaimImporter {
             "openrouter" -> "anthropic/claude-sonnet-4-6"
             "custom" -> ""
             "xai" -> "grok-4.6" // BAT-1124, bumped BAT-1316
-            else -> "claude-opus-5-5" // BAT-1315
+            else -> "claude-opus-5-6" // keep in sync with model-registry.json claude defaultModel
         }
         // Trim like botToken/ownerId above: reconcile's equality gate
         // compares trimmed values, so a padded model here would miss the
