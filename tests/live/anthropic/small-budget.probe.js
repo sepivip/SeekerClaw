@@ -197,13 +197,30 @@ function runJob({ mode, model, runs, credential, fake, calls = CALLS }) {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-small-budget-'));
         // The agent reads runtime_state.json from the PARENT of its work folder, so nest one level.
         const work = path.join(dir, 'workspace');
-        const done = (r) => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) { /* reported below */ } resolve({ mode, model, ...r, cleaned: !fs.existsSync(dir) }); };
+        let child = null;
+        // The retries cover Windows, where the files stay locked until the worker has exited.
+        const remove = () => { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (_) { /* reported below */ } };
+        // The folder holds the credential in plain text, so an interrupted run removes it too.
+        const onSignal = () => {
+            if (child) child.kill('SIGKILL');
+            remove();
+            console.log(fs.existsSync(dir) ? `\nStopped. Delete this folder, it holds the credential: ${dir}` : '\nStopped. The temporary folder was removed.');
+            process.exit(1);
+        };
+        process.once('SIGINT', onSignal);
+        process.once('SIGTERM', onSignal);
+        const done = (r) => {
+            process.removeListener('SIGINT', onSignal);
+            process.removeListener('SIGTERM', onSignal);
+            remove();
+            resolve({ mode, model, ...r, cleaned: !fs.existsSync(dir) });
+        };
         try {
             fs.mkdirSync(work);
             seedFixture(work, { provider: 'claude', model, authConfig: { authType: AUTH[mode].type, [AUTH[mode].field]: credential } });
         } catch (e) { return done({ error: `[seed] ${e.message}` }); }
         const env = { ...process.env, SB_JOB: JSON.stringify({ model, runs, fake, calls }) };
-        const child = fork(__filename, [work], { env, silent: true });
+        child = fork(__filename, [work], { env, silent: true });
         let msg = null, tail = '';
         child.stdout.resume();
         child.stderr.on('data', (d) => { tail = (tail + d).slice(-400); });
@@ -272,6 +289,7 @@ async function main() {
     const calls = opt('--calls', CALLS.join(',')).split(',').map((s) => s.trim());
     if (calls.some((c) => !CALLS.includes(c))) { console.log(`Use --calls with any of ${CALLS.join(',')}.`); process.exit(1); }
     const models = opt('--models', 'claude-opus-5-5,claude-opus-5-6').split(',').map((s) => s.trim()).filter(Boolean);
+    if (!models.length) { console.log('Use --models with at least one model id.'); process.exit(1); }
     if (!AUTH[mode] || !Number.isInteger(runs) || runs < 1) { console.log('Use --mode apikey|setup_token and --runs <n>.'); process.exit(1); }
     const credential = (process.env[AUTH[mode].env] || '').trim();
     console.log(`Small-budget Claude calls (BAT-1786) · ${AUTH[mode].env}=${redact(credential)} · runs=${runs}`);

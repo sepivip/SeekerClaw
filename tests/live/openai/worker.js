@@ -228,6 +228,10 @@ function selfCheck() {
         // adapter's `wantReasoning = isOAuth || model.includes('codex') || userToggle`.
         const isCodex = String(cfg.MODEL || '').includes('codex');
         if (REASONING_ON && !isCodex) {
+            // Fails on purpose for a model whose registry support is not "yes" (an unlisted id is
+            // "unknown"): the adapter would drop the reasoning fields, so --reasoning tests nothing.
+            const support = reasoningSupportFor('openai', cfg.MODEL, cfg.OPENAI_AUTH_TYPE);
+            A('--reasoning needs a model with registry reasoning support "yes"', support === 'yes', `support=${support}`);
             A('reasoning === {effort:"medium", summary:"auto"} (api_key, reasoning toggle on)',
                 b.reasoning && b.reasoning.effort === 'medium' && b.reasoning.summary === 'auto', JSON.stringify(b.reasoning));
             A("include === ['reasoning.encrypted_content'] (api_key, reasoning toggle on)",
