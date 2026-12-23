@@ -603,6 +603,14 @@ Each result has a `message` to relay, and one `outcome` whenever a draft was att
 **Diagnosis:** Android lets SeekerClaw open a screen only while SeekerClaw itself is on the phone's screen. While it is in the background (the usual case when the user chats from Telegram or Discord) the screen would be blocked silently, so the app refuses at once instead of waiting for a screen that never appears.
 **Fix:** ask the user to open SeekerClaw on the phone, then try again. Message and call drafts don't need this: they go through notifications.
 
+### Camera check came back empty or cut off (BAT-1786)
+**Symptoms:** `android_camera_check` succeeds, but `analysis` is `(No vision response)` or stops mid-sentence.
+**Diagnosis:** The photo was taken. The model sent no text, or its answer reached the length limit (`max_tokens`: 400 by default, 1024 at most). On Claude, the model's own thinking counts toward the same limit, so SeekerClaw adds 1024 tokens for it. An empty answer can also mean the model declined to describe the photo. The log does not say which one it was.
+**Fix:**
+1. The photo is saved at the returned `path`: offer to send it with `send_file`.
+2. Ask the user before you take another photo. Then use a narrower `prompt` and a higher `max_tokens` (up to 1024).
+3. Still empty → the user can send the photo in the chat, or switch model with `/model`.
+
 ---
 
 ## MCP (Model Context Protocol)
@@ -695,6 +703,11 @@ BAT-549 introduced reasoning content preservation across all 4 providers (narrow
 **Fix:**
 - "does not support" hint: switch to a yes-supporting model (Fable 5.2/5.1, Opus 5.6/5.5, Sonnet 5.6/5.5, Haiku 5.5, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Sol/Terra, GPT-6 Luna, Grok 4.6/4.5) via `/model` or Settings.
 - "not in known model list" hint: this is the safe default for models not in the registry. A model that has left the picker after an update (e.g. Opus 5, Sonnet 5, Fable 5, GPT-6 Astra) is in this state: it keeps working without Extended Thinking; pick a listed model to use it again. If the user is on Custom — or typed a custom model ID on Anthropic/OpenAI (supported since BAT-1032) — and knows their endpoint supports thinking, ask them to confirm — the toggle's request param genuinely isn't sent because the registry is the source of truth (a "thinking" status that lies about whether thinking is happening would be worse than no status). Not the same as reasoning the transport requires: with ChatGPT sign-in (and for a model ID containing `codex` on an API key) the OpenAI adapter always sends a reasoning setting, whatever the toggle, so a `reasoning` field in that request is normal; with an API key and an unlisted non-codex model it is omitted.
+
+### `/think off` But Claude Still Thinks (BAT-1786)
+**Symptoms:** Extended Thinking is off, but the user sees slow first words or more output tokens than the reply explains, or asks whether thinking is really off.
+**Diagnosis:** Not a defect. On the Anthropic provider, every listed model except Haiku 4.5 thinks at its own default level when the request does not mention thinking. The toggle decides whether SeekerClaw asks for thinking; it cannot stop these models from thinking. Their thinking counts as output tokens.
+**Fix:** To use no thinking on Anthropic, switch to Haiku 4.5: `/model claude-haiku-4-5`. For lower cost with thinking, Haiku 5.5 or a Sonnet model costs less than Opus or Fable. `/think hide` only hides the "Thinking..." status.
 
 ### Custom + DeepSeek V4: 400 Loop on `/resume` After Tool Calls
 **Symptoms:** User on Custom provider with a DeepSeek V4 model gets `400` errors after tool calls, often in a loop after `/resume`.

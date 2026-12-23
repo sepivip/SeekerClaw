@@ -1494,7 +1494,7 @@ function buildSystemBlocks(matchedSkills = [], chatId = null, activeModel = MODE
         lines.push('');
     } else if (activeModel && activeModel.includes('opus')) {
         lines.push('## Model Note');
-        lines.push('You are running on the most capable model. Take time for thorough analysis when needed.');
+        lines.push('You are running on a highly capable model. Take time for thorough analysis when needed.');
         lines.push('');
     }
     // Sonnet: no extra instructions (default, balanced)
@@ -1561,6 +1561,8 @@ function buildSystemBlocks(matchedSkills = [], chatId = null, activeModel = MODE
         lines.push(`User's "Display reasoning in chat" toggle: \`${displayOn ? 'on' : 'off'}\`.`);
         if (_support === 'yes' && reasoningOn) {
             lines.push('You are running with extended thinking enabled — take time for thorough multi-step analysis when warranted. Your thinking is preserved across tool calls within a turn (Anthropic interleaved thinking / OpenAI Responses encrypted_content / OpenRouter reasoning_details).');
+        } else if (_support === 'yes' && PROVIDER === 'claude') {
+            lines.push('With the toggle off, SeekerClaw does not ask for thinking, but this model still thinks at its own default level, and that counts toward output tokens. So don\'t tell the user that thinking is fully off. See DIAGNOSTICS.md → "/think off But Claude Still Thinks".');
         } else if (_support === 'no') {
             lines.push('Your model does not support extended thinking — the toggle is a no-op for you. Respond normally.');
         } else if (_support === 'unknown') {

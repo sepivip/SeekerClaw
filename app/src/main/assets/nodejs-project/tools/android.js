@@ -189,7 +189,7 @@ const tools = [
     },
     {
         name: 'android_camera_check',
-        description: 'Capture a photo and analyze it with Claude vision. Use only when the user explicitly asks what the camera sees (e.g. "check my dog"). Opens a screen on the phone, so it works only while SeekerClaw is open on the phone\'s screen; otherwise it returns `needs_foreground` — ask the user to open SeekerClaw, then try again.',
+        description: 'Capture a photo and describe it with your current AI model. If `analysis` is "(No vision response)", the model sent no text: see DIAGNOSTICS.md → "Camera check came back empty". Use only when the user explicitly asks what the camera sees (e.g. "check my dog"). Opens a screen on the phone, so it works only while SeekerClaw is open on the phone\'s screen; otherwise it returns `needs_foreground` — ask the user to open SeekerClaw, then try again.',
         input_schema: {
             type: 'object',
             properties: {

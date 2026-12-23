@@ -27,6 +27,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - **Photo descriptions get more room on Claude.** When the agent looked at a
   photo, the model's own thinking could use up the length limit, so the
   description came back empty or cut off. (BAT-1786)
+- **The agent describes its thinking correctly.** Most Claude models still think
+  when Extended Thinking is off. The agent now says so instead of reporting that
+  thinking is off. (BAT-1786)
 
 ### Notes
 
