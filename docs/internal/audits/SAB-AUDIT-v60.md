@@ -88,4 +88,4 @@ All four are **corrections**: the text was already wrong or missing before this 
 ## Remaining Gaps
 
 - The curated list in the `sab-audit` skill needs the two new rows from Section B. The skill is in another repository.
-- The camera-check fix has been tested offline only. The live re-measurement is a merge condition on BAT-1786.
+- None for the camera check: a live re-measurement on 2026-12-23 returned a complete description in 30 of 30 runs (Opus 5.5, Opus 5.6 and Fable 5.2).
