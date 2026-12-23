@@ -22,6 +22,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - **Sonnet 5.6 uses medium effort by default,** where Sonnet 5.5 used high.
   Both are Anthropic's own defaults. (BAT-1786)
 
+### Fixed
+
+- **Photo descriptions get more room on Claude.** When the agent looked at a
+  photo, the model's own thinking could use up the length limit, so the
+  description came back empty or cut off. (BAT-1786)
+
 ### Notes
 
 - Anthropic requires 30-day data retention for Opus 5.6 and the Fable models.

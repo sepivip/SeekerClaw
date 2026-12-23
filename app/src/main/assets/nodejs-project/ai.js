@@ -179,9 +179,15 @@ function getProviderApiKey() {
 // VISION
 // ============================================================================
 
+// BAT-1786: on Claude, thinking counts toward max_tokens, and current models think even when the
+// request does not ask for it. With the plain 400-token budget the thinking could use all of it and
+// leave no answer (Opus 5.5: 2 of 10 live runs, Fable 5.2: 1 of 3), so thinking gets its own room.
+const CLAUDE_VISION_THINKING_ROOM = 1024;
+
 async function visionAnalyzeImage(imageBase64, prompt, maxTokens = 400) {
     const safePrompt = (prompt || '').trim() || 'Describe what is happening in this image.';
-    const cappedMaxTokens = Math.max(128, Math.min(parseInt(maxTokens) || 400, 1024));
+    const cappedMaxTokens = Math.max(128, Math.min(parseInt(maxTokens) || 400, 1024))
+        + (PROVIDER === 'claude' ? CLAUDE_VISION_THINKING_ROOM : 0);
 
     // BAT-315: Provider-agnostic vision — use adapter's formatVision + toApiMessages
     const adapter = getAdapter(PROVIDER);

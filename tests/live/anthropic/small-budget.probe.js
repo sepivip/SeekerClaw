@@ -7,7 +7,7 @@
 // Thinking tokens count toward `max_tokens`, and Opus 5.5 / Opus 5.6 / Sonnet 5.6 / Fable
 // think even when the request does not ask for it. Three calls in ai.js use a small budget:
 //
-//   vision   visionAnalyzeImage, 400 by default   → the REAL function
+//   vision   visionAnalyzeImage, 400 by default plus 1024 for thinking → the REAL function
 //   session  generateSessionSummary, 500          → the REAL saveSessionSummary
 //   context  summarizeOldMessages, 256            → not exported and only reached at 85% of the
 //            context window, so its body is rebuilt here from the same literals. The probe refuses
@@ -23,7 +23,7 @@
 // USAGE
 //   op run --env-file=tests/live/anthropic/.env.op -- node tests/live/anthropic/small-budget.probe.js
 //   node tests/live/anthropic/small-budget.probe.js --self-check      # offline, no credentials
-//   … --mode setup_token --runs 1 --models claude-opus-5-6
+//   … --mode setup_token --runs 1 --models claude-opus-5-6 --calls vision,session
 //
 // Credentials: ANTHROPIC_API_KEY / SETUP_TOKEN from the environment, or .env.test. Never printed.
 // The seeded config.json holds the credential, so each worker's fixture lives in a temp directory
@@ -89,7 +89,7 @@ const TURNS = [
 
 // ── worker: one process = one auth mode + one model ─────────────────────────
 async function worker() {
-    const { model, runs, fake } = JSON.parse(process.env.SB_JOB);
+    const { model, runs, fake, calls } = JSON.parse(process.env.SB_JOB);
     let secrets = [];
     try {
         pinContextSource();
@@ -146,7 +146,7 @@ async function worker() {
         };
 
         const rows = [];
-        for (const call of CALLS) {
+        for (const call of calls) {
             for (let i = 0; i < runs; i++) {
                 seen.length = 0;
                 let thrown = null;
@@ -167,6 +167,7 @@ async function worker() {
                     outputTokens: (d.usage && d.usage.output_tokens) || null,
                     thinking: content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking'),
                     requests: seen.length,
+                    errorType: (d.error && d.error.type) || null,
                     note: redactIn(err, secrets).slice(0, 200),
                 });
             }
@@ -191,7 +192,7 @@ function fakeResponse(kind, sent) {
 }
 
 // ── parent ──────────────────────────────────────────────────────────────────
-function runJob({ mode, model, runs, credential, fake }) {
+function runJob({ mode, model, runs, credential, fake, calls = CALLS }) {
     return new Promise((resolve) => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-small-budget-'));
         // The agent reads runtime_state.json from the PARENT of its work folder, so nest one level.
@@ -201,7 +202,7 @@ function runJob({ mode, model, runs, credential, fake }) {
             fs.mkdirSync(work);
             seedFixture(work, { provider: 'claude', model, authConfig: { authType: AUTH[mode].type, [AUTH[mode].field]: credential } });
         } catch (e) { return done({ error: `[seed] ${e.message}` }); }
-        const env = { ...process.env, SB_JOB: JSON.stringify({ model, runs, fake }) };
+        const env = { ...process.env, SB_JOB: JSON.stringify({ model, runs, fake, calls }) };
         const child = fork(__filename, [work], { env, silent: true });
         let msg = null, tail = '';
         child.stdout.resume();
@@ -213,7 +214,7 @@ function runJob({ mode, model, runs, credential, fake }) {
 }
 
 function summarize(result) {
-    return CALLS.map((call) => {
+    return CALLS.filter((call) => result.rows.some((r) => r.call === call)).map((call) => {
         const rows = result.rows.filter((r) => r.call === call);
         const count = {};
         for (const r of rows) count[r.outcome] = (count[r.outcome] || 0) + 1;
@@ -224,7 +225,7 @@ function summarize(result) {
             maxOutput: tokens.length ? Math.max(...tokens) : null,
             thought: rows.filter((r) => r.thinking).length,
             cutOff: rows.filter((r) => r.outcome === 'text' && r.stopReason === 'max_tokens').length,
-            notes: [...new Set(rows.map((r) => r.note).filter(Boolean))],
+            notes: [...new Set(rows.filter((r) => r.note).map((r) => `status=${r.status ?? '-'} type=${r.errorType || '-'} ${r.note}`))],
         };
     });
 }
@@ -252,7 +253,7 @@ async function selfCheck() {
             ok(`${kind}: the ${call} call is classified "${kind}"`, row && row.outcome === kind);
         }
         if (kind === 'text') {
-            ok('the budgets are the production ones (400 / 500 / 256)', JSON.stringify(r.rows.map((x) => x.budget)) === '[400,500,256]');
+            ok('the budgets are the production ones (1424 / 500 / 256)', JSON.stringify(r.rows.map((x) => x.budget)) === '[1424,500,256]');
             ok('the requests name the model under test', r.rows.every((x) => x.model === 'claude-opus-5-5'));
         }
         ok(`${kind}: the temp fixture was removed`, r.cleaned);
@@ -268,6 +269,8 @@ async function main() {
     loadEnvTest(path.join(__dirname, '.env.test'));
     const mode = opt('--mode', 'apikey');
     const runs = Number(opt('--runs', '10'));
+    const calls = opt('--calls', CALLS.join(',')).split(',').map((s) => s.trim());
+    if (calls.some((c) => !CALLS.includes(c))) { console.log(`Use --calls with any of ${CALLS.join(',')}.`); process.exit(1); }
     const models = opt('--models', 'claude-opus-5-5,claude-opus-5-6').split(',').map((s) => s.trim()).filter(Boolean);
     if (!AUTH[mode] || !Number.isInteger(runs) || runs < 1) { console.log('Use --mode apikey|setup_token and --runs <n>.'); process.exit(1); }
     const credential = (process.env[AUTH[mode].env] || '').trim();
@@ -275,7 +278,7 @@ async function main() {
     if (!credential) { console.log(`${AUTH[mode].env} is missing.`); process.exit(1); }
     let setupError = false, allText = true;
     for (const model of models) {
-        const result = await runJob({ mode, model, runs, credential });
+        const result = await runJob({ mode, model, runs, credential, calls });
         print(result);
         if (result.error) setupError = true;
         else if (result.rows.some((r) => r.outcome !== 'text')) allText = false;
