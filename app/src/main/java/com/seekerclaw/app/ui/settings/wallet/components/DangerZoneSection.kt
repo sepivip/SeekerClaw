@@ -74,7 +74,10 @@ fun DangerZoneSection(
             burnerAddress = burnerAddress,
             actionLabel = "Wipe",
             title = "Wipe burner?",
-            body = "This permanently deletes the burner key from this device. Drain any remaining funds first — SeekerClaw cannot recover this key.",
+            // BAT-1735: a transaction already signed and handed to the agent before the wipe
+            // began cannot be recalled; the wipe stops anything after that.
+            body = "This permanently deletes the burner key from this device. Drain any remaining funds first — SeekerClaw cannot recover this key. " +
+                "A transaction the burner already signed before the wipe started can't be recalled.",
             onConfirm = {
                 showWipeDialog = false
                 onWipeClick()

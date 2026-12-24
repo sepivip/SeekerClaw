@@ -72,13 +72,8 @@ function setMcpExecuteTool(fn) {
 const pendingConfirmations = new Map(); // chatId -> { resolve, timer }
 const lastToolUseTime = new Map();      // toolName -> timestamp
 
-// BAT-255: Safe number-to-decimal-string conversion.
-// String(0.0000001) -> "1e-7" but we need "0.0000001" for parseInputAmountToLamports.
-function numberToDecimalString(n) {
-    const s = String(n);
-    if (!s.includes('e') && !s.includes('E')) return s;
-    return n.toFixed(20).replace(/\.?0+$/, '');
-}
+// BAT-255 / BAT-1735: amount conversion lives in caps/amount.js, shared by the cap preflight and
+// tools/solana.js (which requires it directly), so routing and execution read the same amount.
 
 // BAT-582 R1: BigInt → decimal string for confirmation-message display.
 // Inverse of caps/preflight's _decimalToAtomic; formats `atomicBig` (BigInt)
@@ -180,7 +175,6 @@ function _formatDcaTotalDeposit(amountPerCycle, totalCycles, inputToken) {
 
 // ── Wire cross-module dependencies ───────────────────────────────────────────
 
-solanaMod._setNumberToDecimalString(numberToDecimalString);
 memoryMod._setFormatBytes(fileMod.formatBytes);
 // DeerFlow P2: tool_search needs access to ALL tools (static + MCP).
 // Default to static TOOLS; main.js upgrades this after MCP is initialized.
@@ -198,7 +192,11 @@ function setFullToolRegistry(getter) { _fullToolGetter = getter; }
 // BAT-582 Phase 4: when the dynamic confirmation policy hook returns a custom
 // message (e.g. wallet_set_caps's old → new diff), pass it as `policyMessage`
 // and we use it as the "details" line instead of the per-tool template.
-function formatConfirmationMessage(toolName, input, policyMessage) {
+//
+// BAT-1735: `opts.wallet === 'main'` (set by the policy hook for a main-wallet route) adds a
+// "Wallet: Main wallet" line under the details, so the user sees which wallet signs without
+// losing the per-tool recipient / amount lines.
+function formatConfirmationMessage(toolName, input, policyMessage, opts) {
     const esc = (s) => {
         let v = String(s ?? '');
         if (v.length > 200) v = v.slice(0, 197) + '...';
@@ -339,6 +337,9 @@ function formatConfirmationMessage(toolName, input, policyMessage) {
                 details = `**${esc(toolName)}**`;
         }
     }
+    if (opts && opts.wallet === 'main') {
+        details += '\n  Wallet: **Main wallet** (approval popup)';
+    }
     // BAT-1784: only the owner's YES / NO counts (chat-ingress.js); anything else leaves it pending.
     return `⚠️ **Action requires confirmation:**\n\n${details}\n\nOnly the owner can confirm. Reply **YES** to proceed or **NO** to cancel; other replies leave this pending.\n_(Cancels automatically after 60s)_`;
 }
@@ -346,7 +347,7 @@ function formatConfirmationMessage(toolName, input, policyMessage) {
 // Send confirmation message and wait for user reply (Promise-based).
 // BAT-582 Phase 4: optional `policyMessage` overrides the per-tool template
 // (used by the dynamic confirmation policy hook for wallet_set_caps diffs etc.)
-function requestConfirmation(chatId, toolName, input, policyMessage) {
+function requestConfirmation(chatId, toolName, input, policyMessage, opts) {
     // BAT-326: Cron sessions use synthetic chatIds (e.g. "cron:abc123") that are not
     // valid Telegram chat IDs. Auto-deny confirmation-gated tools in cron turns with
     // a clear error rather than sending a Telegram message that will always fail.
@@ -357,7 +358,7 @@ function requestConfirmation(chatId, toolName, input, policyMessage) {
         return Promise.reject(new Error(`${toolName} requires user confirmation which is not available in ${ctx}. Confirmation-gated tools (swaps, transfers, etc.) cannot be used here.`));
     }
 
-    const msg = formatConfirmationMessage(toolName, input, policyMessage);
+    const msg = formatConfirmationMessage(toolName, input, policyMessage, opts);
     return new Promise((resolve) => {
         const timer = setTimeout(() => {
             pendingConfirmations.delete(chatId);

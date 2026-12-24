@@ -68,13 +68,17 @@ jobs:
         run: |
           set -e
           for t in \
+            agent-pay-cap-accounting \
             agent-pay-no-burner \
             agent-pay-post \
             agent-pay-preflight-balance \
             burner-cancel-zero-amount \
+            burner-cap-accounting \
+            burner-ledger-fail-closed \
             burner-signer \
             burner-signer-simulator \
             caps-preflight \
+            ledger-state \
             confirmation-policy \
             confirmation-policy-burner \
             confirmation-buttons-guard \
@@ -93,6 +97,7 @@ jobs:
             verify-swap-transaction \
             burner-policy \
             burner-policy-carveout \
+            burner-policy-ultra-sol-fee-replay \
             tools-solana-routing \
             solana-send-guard \
             solana-dca-routing \

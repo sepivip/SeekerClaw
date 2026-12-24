@@ -56,6 +56,7 @@ async function check(label, fn) {
     // ── Burner configured + zero amount → wouldAllow=true ───────────────────
     await check('wouldReserve(name, 0n) → wouldAllow=true when burner configured', async () => {
         mockStatus = {
+            ledger: 'ok',
             configured: true,
             pubkey: 'BURNER',
             capPerTxSol: '50000000',
@@ -76,7 +77,7 @@ async function check(label, fn) {
 
     // ── Zero amount + burner unconfigured → still rejected ──────────────────
     await check('wouldReserve(name, 0n) → wouldAllow=false when burner NOT configured', async () => {
-        mockStatus = { configured: false };
+        mockStatus = { ledger: 'ok', configured: false };
         const r = await wouldReserve('burner.pertx.sol', 0n);
         assert.strictEqual(r.wouldAllow, false);
         assert.strictEqual(r.reason, 'burner_not_configured');
@@ -84,7 +85,7 @@ async function check(label, fn) {
 
     // ── Negative amount → still rejected (not silently allowed) ─────────────
     await check('wouldReserve(name, -1n) → wouldAllow=false (negative_amount)', async () => {
-        mockStatus = { configured: true, capPerTxSol: '50000000', capDailySol: '100000000', spentTodaySol: '0' };
+        mockStatus = { ledger: 'ok', configured: true, capPerTxSol: '50000000', capDailySol: '100000000', spentTodaySol: '0' };
         const r = await wouldReserve('burner.pertx.sol', -1n);
         assert.strictEqual(r.wouldAllow, false);
         assert.strictEqual(r.reason, 'negative_amount');
@@ -101,6 +102,7 @@ async function check(label, fn) {
     // ── Positive amount path still works (regression — existing tests rely on this) ─
     await check('wouldReserve(name, 100000n) → wouldAllow=true under cap', async () => {
         mockStatus = {
+            ledger: 'ok',
             configured: true,
             capPerTxSol: '50000000',
             capDailySol: '100000000',

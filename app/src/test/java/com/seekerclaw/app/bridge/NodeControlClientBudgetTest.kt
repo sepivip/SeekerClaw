@@ -1,5 +1,6 @@
 package com.seekerclaw.app.bridge
 
+import com.seekerclaw.app.testing.ControlPort
 import com.seekerclaw.app.util.ServiceState
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -8,7 +9,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 
@@ -30,7 +30,7 @@ class NodeControlClientBudgetTest {
         // NodeControlClient targets 127.0.0.1:8766. A stalling server accepts the connection
         // (so it is NOT a fast connect-refused) but never writes a response → the client's READ
         // is what must be bounded by the budget.
-        server = ServerSocket(8766, 4, InetAddress.getByName("127.0.0.1"))
+        server = ControlPort.bind(backlog = 4)
         acceptThread = Thread {
             try {
                 while (!server.isClosed) {
@@ -44,9 +44,10 @@ class NodeControlClientBudgetTest {
 
     @After
     fun tearDown() {
-        ServiceState.setBridgeTokenForTest(null)
+        // Close the port first: a throw later in teardown must not leave 8766 bound.
         runCatching { server.close() }
         synchronized(accepted) { accepted.forEach { runCatching { it.close() } } }
+        ServiceState.setBridgeTokenForTest(null)
     }
 
     @Test

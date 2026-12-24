@@ -796,8 +796,9 @@ class SeekerClawService : Service() {
 
         // BAT-582 Phase 3: periodic sweep of stale Burner Wallet cap
         // reservations. Every 30s, any reservation whose expiresAtMs has
-        // passed is auto-released so its committed-to-cap bytes don't
-        // permanently consume the daily window. The coroutine lives on
+        // passed leaves the pending list: BAT-1735 COUNTS one the burner
+        // signed (its commit or release never arrived, and it may have
+        // landed) and drops one it never signed. The coroutine lives on
         // [scope] (SupervisorJob), so it's cancelled atomically with the
         // service in onDestroy.
         //
@@ -834,6 +835,7 @@ class SeekerClawService : Service() {
             applicationContext,
         )
         var cachedCapEnforcer: com.seekerclaw.app.data.caps.CapEnforcer? = null
+        var lastSweepSkip: String? = null
         scope.launch {
             while (isActive) {
                 try {
@@ -853,7 +855,33 @@ class SeekerClawService : Service() {
                             ?: com.seekerclaw.app.data.caps.CapEnforcer
                                 .get(applicationContext)
                                 .also { cachedCapEnforcer = it }
-                        enforcer.sweepStale()
+                        // BAT-1735: typed outcome. A busy lock or an unconfirmed write is retried
+                        // on the next tick; a mid-lifecycle ledger is left to Settings (quietly).
+                        when (val r = enforcer.sweepStale()) {
+                            is com.seekerclaw.app.data.caps.CapEnforcer.SweepResult.Failed -> LogCollector.append(
+                                "[Service] Burner cap sweep not applied (${r.code}); retrying in 30s",
+                                LogLevel.WARN,
+                            )
+                            // One DEBUG line per change of reason, not one every 30 s.
+                            is com.seekerclaw.app.data.caps.CapEnforcer.SweepResult.Skipped -> {
+                                if (r.why != lastSweepSkip) {
+                                    LogCollector.append("[Service] Burner cap sweep skipped: ${r.why}", LogLevel.DEBUG)
+                                }
+                                lastSweepSkip = r.why
+                            }
+                            is com.seekerclaw.app.data.caps.CapEnforcer.SweepResult.Swept -> {
+                                lastSweepSkip = null
+                                // BAT-1735 Part 2: a signed hold whose commit or release never
+                                // arrived is counted (DIAGNOSTICS "Burner Wallet").
+                                for (c in r.counted) {
+                                    LogCollector.append(
+                                        "[Service] Burner cap: counted expired signed reservation " +
+                                            "(${c.name}, ${c.atomicAmount}) — its commit or release never arrived",
+                                        LogLevel.WARN,
+                                    )
+                                }
+                            }
+                        }
                     }
                 } catch (e: Exception) {
                     // Sweep failures should never bring the service down.

@@ -6,12 +6,18 @@
 //
 // All cap math is BigInt against atomic-unit strings. No JS Number for
 // money anywhere. If /burner/status fails or burner is unconfigured,
-// preflight returns wouldAllow=false with a clear reason — the tool
-// then falls back to MWA.
+// preflight returns wouldAllow=false with a clear reason.
+//
+// BAT-1735 (contract v2.2 §2): the `ledger` field of /burner/status is read
+// BEFORE `configured`. Only ledger 'ok' (then `configured` decides) or
+// 'retired' (= not configured) let the no-burner policy apply. Any other
+// ledger value, a missing field, or a failed status call stops the burner
+// spend with a repair reason — it is never turned into a main-wallet route.
 
 'use strict';
 
 const { androidBridgeCall } = require('../bridge');
+const { classifyBurnerStatus, ledgerMessage, GENUINE_OVER_CAP_REASONS, isGenuineOverCap } = require('../wallet/ledger-state');
 
 /**
  * Map a cap-name (like "burner.daily.sol") to the relevant fields in a
@@ -69,26 +75,34 @@ async function wouldReserve(name, atomicAmount, statusOverride) {
         }
     }
 
-    // BAT-582 Phase 5: zero-amount path for cancels. Still verifies burner is
-    // configured (so the cancel can route to a real burner), but skips per-tx
-    // and daily window math. The Android side similarly skips reserve for
-    // amount=0 (handled in the cancel dispatch path — see wallet/dispatch.js).
+    // BAT-582 Phase 5: zero-amount path (a zero principal). Still verifies the
+    // burner is configured, but skips per-tx and daily window math. Cancels do
+    // not come here: they route by order ownership and reserve under the cancel
+    // name (wallet/dispatch.js), which a recovery hold does not stop (BAT-1735).
+    //
+    // BAT-1735: the ledger is checked BEFORE `configured` on both paths. A
+    // failed status call is `bridge_unreachable`; a non-ok ledger is its own
+    // block reason (ledger_unreadable, lifecycle_incomplete, record_missing,
+    // recovery_hold, ledger_unavailable). Only ledger ok/retired reach the
+    // `burner_not_configured` answer.
     if (amt === 0n) {
         const status = await fetchStatus();
-        if (!status || status.error) {
-            return { wouldAllow: false, reason: 'bridge_unreachable' };
+        const ls = classifyBurnerStatus(status);
+        if (ls.blockReason) {
+            return { wouldAllow: false, reason: ls.blockReason, ledgerBlocked: true, spendBlockedUntilMs: ls.spendBlockedUntilMs };
         }
-        if (!status.configured) {
+        if (!ls.configured) {
             return { wouldAllow: false, reason: 'burner_not_configured' };
         }
         return { wouldAllow: true };
     }
 
     const status = await fetchStatus();
-    if (!status || status.error) {
-        return { wouldAllow: false, reason: 'bridge_unreachable' };
+    const ls = classifyBurnerStatus(status);
+    if (ls.blockReason) {
+        return { wouldAllow: false, reason: ls.blockReason, ledgerBlocked: true, spendBlockedUntilMs: ls.spendBlockedUntilMs };
     }
-    if (!status.configured) {
+    if (!ls.configured) {
         return { wouldAllow: false, reason: 'burner_not_configured' };
     }
 
@@ -124,19 +138,8 @@ async function wouldReserve(name, atomicAmount, statusOverride) {
 // token and a tool. SOL and USDC are the only V1 cap dimensions.
 const SOL_DECIMALS = 9;
 const USDC_DECIMALS = 6;
-const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-
-function _isSol(tokenSymbolOrMint) {
-    if (!tokenSymbolOrMint) return false;
-    const s = String(tokenSymbolOrMint).trim().toLowerCase();
-    return s === 'sol' || s === 'so11111111111111111111111111111111111111112';
-}
-
-function _isUsdc(tokenSymbolOrMint) {
-    if (!tokenSymbolOrMint) return false;
-    const s = String(tokenSymbolOrMint).trim();
-    return s.toLowerCase() === 'usdc' || s === USDC_MINT;
-}
+// The capped-asset matchers live in a pure module shared with confirmation/policy.js.
+const { USDC_MINT, isSol: _isSol, isUsdc: _isUsdc } = require('./capped-assets');
 
 // BAT-582 R10: maximum total length for a decimal-string monetary input.
 // V8's BigInt construction is O(n²) in digit count. SOL has 9 decimals
@@ -147,9 +150,18 @@ function _isUsdc(tokenSymbolOrMint) {
 // catastrophic-backtracking-class behavior on degenerate inputs.
 const _MAX_DECIMAL_INPUT_LEN = 40;
 
+// BAT-1735: the spend tools routeFor serves. A blocked ledger stops every one of them, whatever
+// the asset. Same set the confirmation gate routes (policy.js has no bridge / config deps).
+const { SOLANA_WRITE_TOOLS: SPEND_TOOLS } = require('../confirmation/policy');
+const { amountToDecimalString, INVALID_AMOUNT_MESSAGE } = require('./amount');
+
+// BAT-1735 (Codex decision 2, PR #477): a number goes through the SAME conversion the execution
+// path uses (caps/amount.js), so `5e-7` SOL reads as 500 lamports here exactly as it does when the
+// handler builds the transaction. Pre-fix String(5e-7) = "5e-7" failed the regex and a capped
+// amount routed as "uncapped".
 function _decimalToAtomic(decimal, decimals) {
-    if (decimal == null) return null;
-    const s = String(decimal).trim();
+    const s = amountToDecimalString(decimal);
+    if (s == null) return null;
     // BAT-582 R10: cap input length BEFORE the regex + BigInt() pipeline.
     // Tool args are model-controlled — without this gate a pathological
     // string (e.g. "1" repeated 10^7 times) would burn CPU and heap.
@@ -175,21 +187,27 @@ function _decimalToAtomic(decimal, decimals) {
  * Returns null when the tool is non-spending (e.g. cancel) or the principal
  * isn't denominated in SOL or USDC (e.g. swapping BONK→JUP doesn't hit any cap;
  * the V1 design is intentionally narrow).
+ *
+ * BAT-1735 (Codex decision 2, PR #477): a SOL or USDC amount that can't be read
+ * exactly (too many decimals for the token, not a number, too long) is an INPUT
+ * error, never "uncapped": it returns `{ invalidAmount: true, capName, ... }`
+ * with `principalAtomic: null`. routeFor turns that into a stop.
  */
 function _principalForTool(toolName, args) {
     const a = args || {};
+    const invalid = (capName, dailyCapName) => ({ invalidAmount: true, capName, dailyCapName, principalAtomic: null });
 
     if (toolName === 'solana_send') {
         const amount = a.amount;
         // SOL is implicit when no token field (matches existing solana_send semantics)
         if (a.token == null || _isSol(a.token)) {
             const atomic = _decimalToAtomic(amount, SOL_DECIMALS);
-            if (atomic == null) return null;
+            if (atomic == null) return invalid('burner.pertx.sol', 'burner.daily.sol');
             return { capName: 'burner.pertx.sol', dailyCapName: 'burner.daily.sol', principalAtomic: atomic };
         }
         if (_isUsdc(a.token)) {
             const atomic = _decimalToAtomic(amount, USDC_DECIMALS);
-            if (atomic == null) return null;
+            if (atomic == null) return invalid('burner.pertx.usdc', 'burner.daily.usdc');
             return { capName: 'burner.pertx.usdc', dailyCapName: 'burner.daily.usdc', principalAtomic: atomic };
         }
         return null; // other SPL → uncapped (V1 boundary)
@@ -201,7 +219,7 @@ function _principalForTool(toolName, args) {
         // always a base58 mint (never a symbol), so match on it directly.
         if (_isUsdc(a.mint)) {
             const atomic = _decimalToAtomic(a.amount, USDC_DECIMALS);
-            if (atomic == null) return null;
+            if (atomic == null) return invalid('burner.pertx.usdc', 'burner.daily.usdc');
             return { capName: 'burner.pertx.usdc', dailyCapName: 'burner.daily.usdc', principalAtomic: atomic };
         }
         return null; // other SPL → uncapped (forces main / MWA)
@@ -212,12 +230,12 @@ function _principalForTool(toolName, args) {
         const amount = a.amount;
         if (_isSol(input)) {
             const atomic = _decimalToAtomic(amount, SOL_DECIMALS);
-            if (atomic == null) return null;
+            if (atomic == null) return invalid('burner.pertx.sol', 'burner.daily.sol');
             return { capName: 'burner.pertx.sol', dailyCapName: 'burner.daily.sol', principalAtomic: atomic };
         }
         if (_isUsdc(input)) {
             const atomic = _decimalToAtomic(amount, USDC_DECIMALS);
-            if (atomic == null) return null;
+            if (atomic == null) return invalid('burner.pertx.usdc', 'burner.daily.usdc');
             return { capName: 'burner.pertx.usdc', dailyCapName: 'burner.daily.usdc', principalAtomic: atomic };
         }
         return null;
@@ -228,12 +246,12 @@ function _principalForTool(toolName, args) {
         const amount = a.inputAmount;
         if (_isSol(input)) {
             const atomic = _decimalToAtomic(amount, SOL_DECIMALS);
-            if (atomic == null) return null;
+            if (atomic == null) return invalid('burner.pertx.sol', 'burner.daily.sol');
             return { capName: 'burner.pertx.sol', dailyCapName: 'burner.daily.sol', principalAtomic: atomic };
         }
         if (_isUsdc(input)) {
             const atomic = _decimalToAtomic(amount, USDC_DECIMALS);
-            if (atomic == null) return null;
+            if (atomic == null) return invalid('burner.pertx.usdc', 'burner.daily.usdc');
             return { capName: 'burner.pertx.usdc', dailyCapName: 'burner.daily.usdc', principalAtomic: atomic };
         }
         return null;
@@ -279,7 +297,9 @@ function _principalForTool(toolName, args) {
         const decimals = _isSol(input) ? SOL_DECIMALS : (_isUsdc(input) ? USDC_DECIMALS : null);
         if (decimals == null) return null;
         const perCycleAtomic = _decimalToAtomic(perCycle, decimals);
-        if (perCycleAtomic == null) return null;
+        if (perCycleAtomic == null) {
+            return _isSol(input) ? invalid('burner.pertx.sol', 'burner.daily.sol') : invalid('burner.pertx.usdc', 'burner.daily.usdc');
+        }
         const total = perCycleAtomic * cyclesBig;
         return _isSol(input)
             ? { capName: 'burner.pertx.sol',  dailyCapName: 'burner.daily.sol',  principalAtomic: total }
@@ -293,14 +313,22 @@ function _principalForTool(toolName, args) {
  * Decide which wallet should service `toolName` with `args`.
  *
  * Algorithm:
- *   1. Compute principal via _principalForTool. If null (non-spending or
- *      uncapped asset), fall back conservatively to the MAIN wallet.
- *   2. Read /burner/status. If burner is NOT configured → routing="main",
+ *   1. Compute principal via _principalForTool. If null and the tool is not
+ *      one of the five spend tools (SOLANA_WRITE_TOOLS), route MAIN.
+ *   2. Read /burner/status ONCE (or use statusOverride).
+ *      BAT-1735: the ledger is checked FIRST. A failed status call or a
+ *      ledger other than ok/retired → routing="burner", underCap=false,
+ *      ledgerBlocked=true, reason=<block code>, message=<repair step>.
+ *      This is a STOP: no caller may turn it into a main route. It applies to
+ *      spend tools with NO capped principal too (uncapped input such as
+ *      BONK→JUP, or an unparseable amount): principalAtomic/capName are null.
+ *      With ledger ok/retired those keep the main route (no_capped_principal).
+ *   3. Ledger ok/retired and burner NOT configured → routing="main",
  *      underCap=true (caller goes through MWA + confirmation).
- *   3. Run wouldReserve against per-tx + daily caps. If both pass →
+ *   4. Run wouldReserve against per-tx + daily caps. If both pass →
  *      routing="burner", underCap=true.
- *   4. Otherwise routing="burner", underCap=false. Caller (or the
- *      confirmation hook) decides whether to block or fall back to main.
+ *   5. Otherwise routing="burner", underCap=false (genuine over-cap). The
+ *      confirmation hook blocks; only an explicit main selection reaches main.
  *
  * @param {string} toolName
  * @param {object} args
@@ -315,12 +343,74 @@ function _principalForTool(toolName, args) {
  *     principalAtomic: string | null,  // BigInt-as-string; null when non-spending
  *     capName: string | null,
  *     reason?: string,
+ *     ledgerBlocked?: true,            // BAT-1735: a stop, never a main route
+ *     inputError?: true,               // BAT-1735: reason 'invalid_amount'; a stop, never a main route
+ *     ledger?: string,
+ *     spendBlockedUntilMs?: number | null,
+ *     message?: string,                // repair step (ledgerBlocked) or input-error text (inputError)
  * }>}
  */
 async function routeFor(toolName, args, statusOverride) {
     const principal = _principalForTool(toolName, args);
 
-    // Non-spending tools or uncapped assets → main path; let MWA handle.
+    // Non-spending tools → main path; let MWA handle. BAT-1735 (Codex, PR #477):
+    // a SPEND tool with no capped principal (uncapped asset, or a capped amount
+    // that doesn't parse) still reads the ledger first — while burner spending is
+    // stopped it STOPS too. The main route for it is only taken on a ledger that
+    // is ok / retired; an explicit main selection is handled by the callers.
+    if (!principal && !SPEND_TOOLS.has(toolName)) {
+        return {
+            routingDecision: 'main',
+            underCap: true,
+            principalAtomic: null,
+            capName: null,
+            reason: 'no_capped_principal',
+        };
+    }
+
+    // BAT-1735: one status snapshot for the ledger check AND both cap checks
+    // (pre-fix, a direct call fetched /burner/status once per wouldReserve).
+    let status = statusOverride;
+    if (status === undefined) {
+        try {
+            status = await androidBridgeCall('/burner/status', {}, 5000);
+        } catch (_) {
+            status = null;
+        }
+    }
+
+    // BAT-1735: ledger BEFORE configured. Mid-Wipe / mid-Import `configured`
+    // is false; pre-fix that fell into burner_not_configured → main.
+    const ls = classifyBurnerStatus(status);
+    if (ls.blockReason) {
+        return {
+            routingDecision: 'burner',
+            underCap: false,
+            principalAtomic: principal && principal.principalAtomic != null ? principal.principalAtomic.toString() : null,
+            capName: principal ? principal.capName : null,
+            reason: ls.blockReason,
+            ledgerBlocked: true,
+            ledger: ls.ledger,
+            spendBlockedUntilMs: ls.spendBlockedUntilMs,
+            message: ledgerMessage(ls.blockReason, ls.spendBlockedUntilMs),
+        };
+    }
+
+    // BAT-1735 (Codex decision 2): a SOL / USDC amount that can't be read exactly is an input
+    // error. It STOPS (`inputError`) — it is neither "uncapped" (main) nor an over-cap.
+    if (principal && principal.invalidAmount) {
+        return {
+            routingDecision: 'burner',
+            underCap: false,
+            principalAtomic: null,
+            capName: principal.capName,
+            reason: 'invalid_amount',
+            inputError: true,
+            message: INVALID_AMOUNT_MESSAGE,
+        };
+    }
+
+    // Ledger ok / retired and no capped principal → the uncapped main route (unchanged).
     if (!principal) {
         return {
             routingDecision: 'main',
@@ -332,9 +422,10 @@ async function routeFor(toolName, args, statusOverride) {
     }
 
     // Per-tx check.
-    const perTx = await wouldReserve(principal.capName, principal.principalAtomic, statusOverride);
+    const perTx = await wouldReserve(principal.capName, principal.principalAtomic, status);
     if (!perTx.wouldAllow) {
         // burner_not_configured → main path (no popup needed for main user; MWA handles confirmation).
+        // Reached only with ledger ok (key absent) or retired — see the ledger check above.
         if (perTx.reason === 'burner_not_configured') {
             return {
                 routingDecision: 'main',
@@ -344,8 +435,9 @@ async function routeFor(toolName, args, statusOverride) {
                 reason: 'burner_not_configured',
             };
         }
-        // Other failures (over cap, bridge unreachable, etc.) → routing=burner, underCap=false.
-        // The confirmation hook turns this into a block (or main fallback if _allowMainFallback set).
+        // Other failures (over cap, invalid cap values) → routing=burner, underCap=false.
+        // The confirmation hook turns this into a block. (Ledger / status failures
+        // returned above, before any cap math.)
         return {
             routingDecision: 'burner',
             underCap: false,
@@ -357,7 +449,7 @@ async function routeFor(toolName, args, statusOverride) {
 
     // Daily-cap check (already encodes spent + amt > limit logic).
     if (principal.dailyCapName) {
-        const daily = await wouldReserve(principal.dailyCapName, principal.principalAtomic, statusOverride);
+        const daily = await wouldReserve(principal.dailyCapName, principal.principalAtomic, status);
         if (!daily.wouldAllow) {
             if (daily.reason === 'burner_not_configured') {
                 return {
@@ -390,6 +482,8 @@ module.exports = {
     wouldReserve,
     routeFor,
     CAP_MAP,
+    GENUINE_OVER_CAP_REASONS,
+    isGenuineOverCap,
     // exposed for tests
     _principalForTool,
     _decimalToAtomic,

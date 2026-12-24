@@ -1,12 +1,12 @@
 package com.seekerclaw.app.service
 
+import com.seekerclaw.app.testing.ControlPort
 import com.seekerclaw.app.util.ServiceState
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -26,7 +26,7 @@ class LeaseRenewalTest {
 
     @Before
     fun setUp() {
-        server = ServerSocket(8766, 16, InetAddress.getByName("127.0.0.1"))
+        server = ControlPort.bind(backlog = 16)
         acceptThread = Thread {
             try {
                 while (!server.isClosed) {
@@ -51,10 +51,14 @@ class LeaseRenewalTest {
 
     @After
     fun tearDown() {
-        SeekerClawService.stopLeaseRenewal()
-        SeekerClawService.setLeaseRenewMsForTest(5_000L)
-        ServiceState.setBridgeTokenForTest(null)
-        runCatching { server.close() }
+        try {
+            SeekerClawService.stopLeaseRenewal()
+            SeekerClawService.setLeaseRenewMsForTest(5_000L)
+            ServiceState.setBridgeTokenForTest(null)
+        } finally {
+            // Always release 8766, even if the teardown above throws.
+            runCatching { server.close() }
+        }
     }
 
     @Test

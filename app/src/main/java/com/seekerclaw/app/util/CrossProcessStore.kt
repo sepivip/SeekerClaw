@@ -412,6 +412,62 @@ class CrossProcessStore<T> private constructor(
     }
 
     /**
+     * BAT-1735: [writeVerified] without the cross-process broadcast. A caller holding its own lock
+     * around the write (the burner ledger's `SidecarFileLock`) sends [notifyChanged] after
+     * releasing that lock, so no IPC runs under it. Same exceptions as [writeVerified]; on
+     * [SafeFs.WriteUnconfirmed] the new bytes may be visible, so the caller still notifies.
+     */
+    fun writeVerifiedQuiet(value: T) {
+        val snapshot: T = cloneSafe(value)
+        val bytes = json.encodeToString(serializer, snapshot).toByteArray(Charsets.UTF_8)
+        synchronized(writeLock) {
+            var visible = false
+            try {
+                SafeFs.writeAtomicVerified(filesDirRoot.toPath(), file.toPath(), bytes)
+                visible = true
+            } catch (e: SafeFs.WriteUnconfirmed) {
+                visible = true
+                throw e
+            } finally {
+                if (visible) _state.value = snapshot
+            }
+        }
+    }
+
+    /**
+     * BAT-1735: deletes the store file with a checked directory fsync and confirms the entry is
+     * gone ([SafeFs.deleteChecked]), without broadcasting (see [writeVerifiedQuiet]). Throws
+     * [SafeFs.WriteNotApplied] when the file is still present (or the delete never ran) and
+     * [SafeFs.WriteUnconfirmed] when it is gone but the directory fsync failed. A missing file is
+     * not an error. [state] falls back to the initial value once the file is gone.
+     */
+    fun deleteVerifiedQuiet() {
+        synchronized(writeLock) {
+            try {
+                SafeFs.deleteChecked(filesDirRoot.toPath(), file.toPath())
+            } catch (e: Exception) {
+                val gone = try {
+                    !SafeFs.existsNoFollow(file.toPath())
+                } catch (_: Exception) {
+                    false
+                }
+                if (gone) {
+                    _state.value = cloneSafe(initialSnapshot)
+                    throw SafeFs.WriteUnconfirmed("delete not confirmed: $file (${e.javaClass.simpleName})", e)
+                }
+                throw SafeFs.WriteNotApplied("delete not applied: $file (${e.javaClass.simpleName})", e)
+            }
+            _state.value = cloneSafe(initialSnapshot)
+        }
+    }
+
+    /** BAT-1735: the broadcast [writeVerifiedQuiet] / [deleteVerifiedQuiet] leave to the caller. */
+    fun notifyChanged() = broadcastChanged()
+
+    /** BAT-1735: the directory holding this store's file (the ledger's lock lives beside it). */
+    val directory: File get() = filesDirRoot
+
+    /**
      * BAT-1157: re-proves the current file durable by rewriting its exact bytes
      * ([SafeFs.rewriteVerified]). Throws the same two exception types as [writeVerified].
      */

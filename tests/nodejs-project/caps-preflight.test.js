@@ -24,7 +24,7 @@ require.cache[configPath] = {
 // `_bridgeCallCount` lets the BAT-582 R3 statusOverride test count how many
 // /burner/status round-trips routeFor issues with vs. without an override.
 const bridgePath = require.resolve(path.join(BUNDLE, 'bridge.js'));
-let _burnerStatus = { configured: false };
+let _burnerStatus = { ledger: 'ok', configured: false };
 let _bridgeCallCount = 0;
 require.cache[bridgePath] = {
     id: bridgePath,
@@ -159,13 +159,14 @@ async function check(label, fn) {
 
     // ── wouldReserve — reads bridge ────────────────────────────────────────
     await check('wouldReserve: burner_not_configured when status.configured=false', async () => {
-        _burnerStatus = { configured: false };
+        _burnerStatus = { ledger: 'ok', configured: false };
         const r = await wouldReserve('burner.pertx.sol', '1');
         assert.strictEqual(r.wouldAllow, false);
         assert.strictEqual(r.reason, 'burner_not_configured');
     });
     await check('wouldReserve: under cap → wouldAllow=true', async () => {
         _burnerStatus = {
+            ledger: 'ok',
             configured: true,
             capPerTxSol: '50000000',
             capDailySol: '200000000',
@@ -188,7 +189,7 @@ async function check(label, fn) {
 
     // ── routeFor — routing decision matrix ───────────────────────────────
     await check('routeFor: burner not configured → routing=main, underCap=true', async () => {
-        _burnerStatus = { configured: false };
+        _burnerStatus = { ledger: 'ok', configured: false };
         const r = await routeFor('solana_send', { to: 'X', amount: '0.001' });
         assert.strictEqual(r.routingDecision, 'main');
         assert.strictEqual(r.underCap, true);
@@ -196,6 +197,7 @@ async function check(label, fn) {
 
     await check('routeFor: burner under cap → routing=burner, underCap=true', async () => {
         _burnerStatus = {
+            ledger: 'ok',
             configured: true,
             capPerTxSol: '50000000',
             capDailySol: '200000000',
@@ -226,6 +228,7 @@ async function check(label, fn) {
 
     await check('routeFor: USDC under cap', async () => {
         _burnerStatus = {
+            ledger: 'ok',
             configured: true,
             capPerTxSol: '0',
             capDailySol: '0',
@@ -253,6 +256,7 @@ async function check(label, fn) {
     // when an override is supplied (vs. 2 without — per-tx + daily checks).
     await check('routeFor: statusOverride bypasses bridge fetch (saves 2 round-trips)', async () => {
         _burnerStatus = {
+            ledger: 'ok',
             configured: true,
             capPerTxSol: '50000000',
             capDailySol: '200000000',
@@ -262,14 +266,16 @@ async function check(label, fn) {
             spentTodayUsdc: '0',
         };
 
-        // Baseline — no override; routeFor should hit the bridge twice
-        // (per-tx + daily). This pins the pre-fix call count so a future
-        // refactor that accidentally adds extra fetches gets caught.
+        // Baseline — no override. BAT-1735: routeFor reads /burner/status ONCE
+        // and uses that single snapshot for the ledger check AND both cap checks
+        // (pre-BAT-1735 it fetched twice, once per wouldReserve, so the per-tx
+        // and daily checks could read different snapshots). This pins the call
+        // count so a future refactor that adds extra fetches gets caught.
         _bridgeCallCount = 0;
         const noOverride = await routeFor('solana_send', { to: 'X', amount: '0.001' });
         assert.strictEqual(noOverride.routingDecision, 'burner');
-        assert.strictEqual(_bridgeCallCount, 2,
-            `expected 2 bridge fetches without override; got ${_bridgeCallCount}`);
+        assert.strictEqual(_bridgeCallCount, 1,
+            `expected 1 bridge fetch without override; got ${_bridgeCallCount}`);
 
         // With override — same status payload, but routeFor should make
         // ZERO bridge calls because both wouldReserve invocations reuse the
@@ -287,7 +293,7 @@ async function check(label, fn) {
         // works on the zero path too (otherwise getWalletState's hot-path
         // optimization would silently miss the cancel branch).
         _bridgeCallCount = 0;
-        const r = await wouldReserve('burner.pertx.sol', '0', { configured: true });
+        const r = await wouldReserve('burner.pertx.sol', '0', { ledger: 'ok', configured: true });
         assert.strictEqual(r.wouldAllow, true);
         assert.strictEqual(_bridgeCallCount, 0);
     });
