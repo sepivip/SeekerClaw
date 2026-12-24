@@ -41,8 +41,8 @@ import java.util.Arrays
  *   ledger. A failure leaves `wiping`, in which nothing signs.
  * - **Import**: 1. ledger → `importing` with a NEW generation (a first import creates the record
  *   with caps 0; a replacement keeps today's spend and every hold, so swapping keys never grants
- *   a fresh budget; over a v2.4.0 record that has no readable key the caps go to 0 in this same
- *   write, BAT-1790); 2. verified key store; 3. if still `importing` under that generation →
+ *   a fresh budget; with no readable key to replace, the caps go to 0 in this same write,
+ *   BAT-1790); 2. verified key store; 3. if still `importing` under that generation →
  *   `active`. Refused while `wiping`, and for the pubkey of a retired key.
  * - **Retire**: only from `wiping` (key removal could not be confirmed) → `retired`, a terminal
  *   fence that never signs; routing treats it as no burner by the user's choice.
@@ -102,7 +102,8 @@ class BurnerWalletLifecycle internal constructor(
     private fun importLocked(expanded64: ByteArray, pubkey: String): Result {
         val gen = ReservationLedger.newGeneration()
         // BAT-1790: whether the burner has a key that decrypts now. The vault lock is held, so no
-        // other lifecycle step can change it before the record step below uses it.
+        // other lifecycle step can change it before the record step below uses it. A commit or a
+        // sweep can still adopt a v2.4.0 record in between, so [keptOnImport] doesn't rely on that.
         val hasReadableKey = try {
             runBlocking { keyVault.getPubkey(BURNER_ID) } != null
         } catch (_: Exception) {
@@ -185,14 +186,16 @@ class BurnerWalletLifecycle internal constructor(
     /**
      * What an import keeps of the record [s] it replaces: today's spend, every hold, and the caps.
      *
-     * BAT-1790: a v2.4.0 record keeps its caps only when the burner's key is there and decrypts.
-     * v2.4.0 and older took caps from chat with no burner, so without that key they are not limits
-     * the user set for this burner, and they must not become live. They go to 0 in the import's
-     * first durable write, so an interrupted import can't bring them back either. Null when the key
-     * file can't be checked: the import is refused and nothing changes.
+     * BAT-1790: the caps are kept only when the key being replaced is there and decrypts. v2.4.0
+     * and older took caps from chat with no burner, so without that key they are not known to be
+     * limits the user set for a burner, and they must not become live. They go to 0 in the import's
+     * first durable write, so an interrupted import can't bring them back either. An `active` record
+     * follows the same rule, because it can be a v2.4.0 one that a commit or a sweep has just
+     * adopted. In the other states an earlier step already decided. Null when the key file can't be
+     * checked: the import is refused and nothing changes.
      */
     private fun keptOnImport(s: BurnerCapsState, hasReadableKey: Boolean): BurnerCapsState? {
-        if (!s.isLegacy) return s
+        if (!s.isActiveOrLegacy) return s
         val key = keyFileState()
         return when {
             key == KeyFileState.UNKNOWN -> null

@@ -358,13 +358,32 @@ class LeftoverRecordTest {
         assertTrue(rig.keyFile.isDirectory)
     }
 
+    /** CodeRabbit on PR #492: adopting the record must not let its caps through. */
     @Test
-    fun `control - replacing the key of a current burner keeps its caps, readable key or not`() {
+    fun `an old record adopted just before or during the import still loses its caps when the key can't be read`() {
+        for (during in listOf(false, true)) {
+            leave(oldRecord(spentSol = "10", pending = holds("a" to 1_000)))
+            putKey(1)
+            rig.vault.decrypts = false
+            val commit = { assertEquals(CommitResult.Committed, runBlocking { rig.enforcer.commit("a") }) }
+            if (during) rig.vault.afterGetPubkey = commit else commit()
+            assertEquals(Result.Ok, rig.lifecycle.import(key(2), pub(2)))
+            assertZeroCaps("during=$during", rig.record()!!)
+            assertEquals("counted once", "1010", rig.record()!!.spentSol)
+            rig = BurnerRig(dir)
+        }
+    }
+
+    @Test
+    fun `a current burner keeps its caps when a readable key is replaced, and only then`() {
         rig.activeBurner(1)
-        rig.vault.decrypts = false
         assertEquals(Result.Ok, rig.lifecycle.import(key(2), pub(2)))
         assertEquals(BurnerRig.CAP_DAILY, rig.record()!!.capDailySol)
         assertFalse(rig.record()!!.isLegacy)
+
+        rig.vault.decrypts = false
+        assertEquals(Result.Ok, rig.lifecycle.import(key(3), pub(3)))
+        assertZeroCaps("unreadable key", rig.record()!!)
     }
 
     private fun holds(vararg h: Pair<String, Long>): String = h.joinToString(",") { (id, amount) ->
