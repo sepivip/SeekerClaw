@@ -21,6 +21,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
   default, as before. (BAT-1786)
 - **Sonnet 5.6 uses medium effort by default,** where Sonnet 5.5 used high.
   Both are Anthropic's own defaults. (BAT-1786)
+- **Confirmations name the main wallet.** With a burner wallet set up, the
+  confirmation for a send, limit order or DCA order from your main wallet says
+  "Main wallet", so you can see which wallet will sign. A swap from a token
+  other than SOL or USDC is not labeled, because either wallet may sign it.
+  (BAT-1735)
 
 ### Fixed
 
@@ -37,6 +42,25 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
   returns. Until then, heartbeats are skipped, and a reminder or task result
   that can't be delivered is recorded as failed. Reported by
   [antcybersec](https://github.com/antcybersec). (BAT-1784)
+- **Every burner payment counts toward your daily cap.** Once the burner wallet
+  signs a transaction, its amount counts for that day, even if the app restarts,
+  the network times out or the result is unclear. Before, a payment that went
+  through could be missed, so the burner could spend past its daily cap. An
+  amount can now count even when the transaction didn't go through. The total
+  resets at 00:00 UTC; a payment still in progress then counts in the new day.
+  Setting the phone's clock back no longer resets it. Wiping the burner or
+  resetting its spending record still clears it. (BAT-1735)
+- **A burner problem stops the payment instead of switching wallets.** If the
+  burner's spending record can't be read, or a wipe or import didn't finish,
+  burner payments stop and Settings → Burner Wallet shows the repair step.
+  Resetting the record sets the caps to 0 and pauses burner spending until
+  00:00 UTC. (BAT-1735)
+- **Swaps retry only when it is safe.** The agent retries a burner swap only
+  when Jupiter confirms that the last attempt failed on slippage. If the result
+  is unclear, it asks you to check the wallet first. (BAT-1735)
+- **High network fees no longer eat a small swap to SOL.** The burner refuses
+  the swap when the network fees would pass 10% of the guaranteed SOL or
+  0.01 SOL. (BAT-1735)
 - **Photo descriptions get more room on Claude.** When the agent looked at a
   photo, the model's own thinking could use up the length limit, so the
   description came back empty or cut off. (BAT-1786)
@@ -49,6 +73,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - Anthropic requires 30-day data retention for Opus 5.6 and the Fable models.
   If your Anthropic organization uses zero data retention and messages fail
   with "data retention enabled", select Opus 5.5 or Sonnet 5.6. (BAT-1786)
+- After you reset the burner's spending record, an order the burner placed can't
+  be cancelled until 00:00 UTC, and only once you have set the SOL
+  per-transaction cap again. (BAT-1735)
 
 ## [2.4.0] - 2026-11-27
 
