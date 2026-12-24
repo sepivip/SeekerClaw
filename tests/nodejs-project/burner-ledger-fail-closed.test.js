@@ -686,6 +686,56 @@ async function gate(tool, args, triggerV2 = false) {
         });
     }
 
+    // ════ H. A leftover v2.4.0 record with no burner key (BAT-1790) ══════════
+    // The exact body /burner/status returns for it (pinned in LeftoverRecordTest.kt). It is "no
+    // burner": spends go to the main wallet after the ordinary confirmation, as in v2.4.0. The
+    // control is what the bridge answered before the fix: the same body with ledger "unavailable".
+    console.log('\nH. leftover v2.4.0 record, no burner key');
+    const leftover = (ledger) => ({
+        configured: false, ledger,
+        capPerTxSol: '0', capPerTxUsdc: '0', capDailySol: '0', capDailyUsdc: '0',
+        spentTodaySol: '0', spentTodayUsdc: '0',
+        network: 'mainnet', heliusConfigured: false, activeRpc: 'public',
+    });
+    for (const sp of [...SPENDS, ...UNCAPPED]) {
+        await check(`H gate(${sp.name}) → ordinary confirmation; control: ledger unavailable blocks`, async () => {
+            statusImpl = () => leftover('ok');
+            const { ws, policy } = await gate(sp.tool, sp.args, sp.triggerV2 === true);
+            assert.deepStrictEqual(policy, { policy: 'confirm' });
+            assert.strictEqual(ws.burnerConfigured, false);
+            reset();
+            statusImpl = () => leftover('unavailable');
+            const control = await gate(sp.tool, sp.args, sp.triggerV2 === true);
+            assert.strictEqual(control.policy.policy, 'block');
+            assert.strictEqual(control.policy.reason, 'ledger_unavailable');
+        });
+    }
+    for (const [name, run, reached] of [
+        ['solana_send SOL', () => H.solana_send({ to: RECIPIENT, amount: 0.01 }), () => endpoints().includes('/solana/sign')],
+        ['solana_send_token USDC', () => H.solana_send_token({ to: RECIPIENT, mint: USDC_MINT, amount: '1' }), () => endpoints().includes('/solana/sign')],
+        ['solana_swap SOL→USDC (capped input)', () => H.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.01 }), () => jupiterProgress().length > 0],
+        ['solana_swap BONK→JUP (uncapped input)', () => H.solana_swap({ inputToken: 'BONK', outputToken: 'JUP', amount: 5 }), () => jupiterProgress().length > 0],
+    ]) {
+        await check(`H handler ${name} → goes to the main wallet, never the burner; control: ledger unavailable stops`, async () => {
+            bridgeResponses['/solana/sign'] = { signature: Buffer.from('SIG').toString('base64') };
+            statusImpl = () => leftover('ok');
+            const r = await run();
+            assert.ok(reached(), `must get past the ledger stop: ${JSON.stringify(r)} bridge=${endpoints().join(',')}`);
+            assertNoBurnerMutation(name);
+            reset();
+            statusImpl = () => leftover('unavailable');
+            const control = await run();
+            assert.strictEqual(control && control.error, 'ledger_unavailable', JSON.stringify(control));
+            assert.ok(!reached(), 'the control must stop');
+            assertNoMainWallet(name);
+        });
+    }
+    await check('H the ledger_unavailable text points to Settings, and never to the main wallet', async () => {
+        const text = ledgerMessage('ledger_unavailable');
+        assert.ok(/Settings → Burner Wallet/.test(text), text);
+        assertNoMainMention(text, 'ledger_unavailable');
+    });
+
     // ════ F. agent_pay handler ═══════════════════════════════════════════════
     console.log('\nF. tools/agent_pay handler');
     for (const [mname, args] of [['GET', AGENT_PAY_GET], ['POST', AGENT_PAY_POST]]) {
