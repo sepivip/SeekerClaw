@@ -669,15 +669,18 @@ async function gate(tool, args, triggerV2 = false) {
     // Explicit main on an uncapped send_token stays open under a stop: gate confirm wallet:"main",
     // handler goes to the main wallet (never a ledger code, never a burner mutation).
     for (const st of BLOCKING) {
-        await check(`G solana_send_token BONK source:"main" [${st.label}] → gate confirm wallet:"main"; handler not stopped`, async () => {
+        await check(`G solana_send_token BONK source:"main" [${st.label}] → gate confirm wallet:"main"; handler reaches the MWA signer`, async () => {
             statusImpl = st.impl;
             const args = { to: RECIPIENT, mint: BONK_MINT, amount: '5', source: 'main' };
             const { policy } = await gate('solana_send_token', args);
             assert.strictEqual(policy.policy, 'confirm', JSON.stringify(policy));
             assert.strictEqual(policy.wallet, 'main');
             reset(); statusImpl = st.impl;
+            bridgeResponses['/solana/sign'] = { signature: Buffer.from('SIG').toString('base64') };
             const r = await H.solana_send_token(args);
-            assert.ok(!(r && r.error === st.code), `explicit main must not be ledger-stopped: ${JSON.stringify(r)}`);
+            // Reaching the main signer is the proof: any earlier refusal would also have "no ledger code".
+            assert.ok(r && !r.error, `explicit main must go through: ${JSON.stringify(r)}`);
+            assert.ok(endpoints().includes('/solana/sign'), `explicit main must reach the MWA signer: bridge=${endpoints().join(',')}`);
             assert.ok(!endpoints().includes('/burner/status'), 'explicit main never reads the burner status');
             assertNoBurnerMutation('explicit main send_token BONK');
         });
