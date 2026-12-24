@@ -1,29 +1,48 @@
 package com.seekerclaw.app.data.caps
 
 import com.seekerclaw.app.util.CrossProcessStore
+import com.seekerclaw.app.util.SafeFs
+import com.seekerclaw.app.util.SidecarFileLock
 import java.math.BigInteger
+import java.util.UUID
 
 /**
- * ReservationLedger — persistence helper for in-flight cap reservations
- * and the rolling 24h spend window (BAT-582).
+ * ReservationLedger — the burner spend ledger (`burner_caps.json`): caps, the UTC-day spend
+ * window, in-flight reservations, and the wallet lifecycle (BAT-582, BAT-1735).
  *
- * Backed by a [CrossProcessStore] of [BurnerCapsState]. The store is the
- * single source of truth across processes (UI + `:node` service); writes
- * are atomic via tmp + ATOMIC_MOVE, observer-driven cross-process
- * notification (FileObserver + broadcast).
+ * ## One transaction boundary, both processes (BAT-1735 §A)
+ * The ledger has writers in BOTH processes: the UI process (Settings caps save, wipe, import,
+ * recovery) and `:node` (the bridge's reserve / mark / commit / release / caps write, and the 30 s
+ * sweep). [CrossProcessStore.update] only serialises within one process, so before BAT-1735 a
+ * Settings save racing a sweep or a debit was lost (last writer wins).
  *
- * **Single-writer contract:** only [CapEnforcer] is allowed to call this
- * class's mutators. CapEnforcer holds a process-local mutex around
- * `reserve()` so the read-modify-write sequence is atomic w.r.t. other
- * tool calls in the same process. Cross-process concurrent writes degrade
- * to last-writer-wins (filesystem move semantics) — there is exactly one
- * writer process by design (the main UI process via the bridge).
+ * Every write now goes through [transaction]:
+ * 1. [lock] — a [SidecarFileLock] on `burner_caps.lock` beside the ledger, which excludes this
+ *    process's other threads AND the other process. One instance per process (owned by the
+ *    [CapEnforcer] singleton). The lock file is never deleted, wipe included.
+ * 2. a validated read ([readValidated]): a file that decodes but fails
+ *    [BurnerCapsState.invalidReason] is [Read.Unreadable], never a silent 0;
+ * 3. the transition, computed from that read, with `now` sampled inside the lock;
+ * 4. a verified write ([CrossProcessStore.writeVerifiedQuiet]: checked directory fsync and a
+ *    byte-for-byte read-back) or a checked delete. A transition that changes nothing writes
+ *    nothing (the sweep used to rewrite the file every 30 s);
+ * 5. the cross-process broadcast, sent AFTER the lock is released.
  *
- * Money math is BigInteger-only. Atomic-unit strings on disk; never
- * `Long` or `Double` for monetary values.
+ * ## Lock order (BAT-1735 §5, Codex G2)
+ * `burner_key.lock` (the vault lock, [com.seekerclaw.app.data.wallet.BurnerWalletLifecycle]) →
+ * `burner_caps.lock` ([lock]) → the store's in-process `writeLock` (inside the verified write).
+ * Nothing else is taken under any of them. `KeyVault.signTransaction` runs with no lock.
+ *
+ * ## Never on the main thread
+ * A transaction does disk I/O and may wait for the other process, so it refuses to run on the
+ * main looper ([TxResult.MainThread]).
+ *
+ * Money math is BigInteger-only. Atomic-unit strings on disk; never `Long` or `Double`.
  */
 class ReservationLedger(
     private val store: CrossProcessStore<BurnerCapsState>,
+    private val lock: SidecarFileLock = SidecarFileLock({ store.directory }, LOCK_NAME, LOCK_BUDGET_MS),
+    private val isMainThread: () -> Boolean = ::onMainLooper,
 ) {
 
     data class Reservation(
@@ -34,258 +53,226 @@ class ReservationLedger(
         val expiresAtMs: Long,
     )
 
-    /** Snapshot of the current persisted state. */
-    fun snapshot(): BurnerCapsState = store.read()
+    // ------------------------------------------------------------------------- reading
 
-    /**
-     * Look up a pending reservation by id. Returns null if no reservation
-     * with that id exists in the current pending set (i.e., either it
-     * never existed, or it was already committed/released and removed).
-     *
-     * Caller (CapEnforcer.lookupReservation) layers a "previously disposed"
-     * check on top so /burner/sign-transaction can return a different
-     * error code when the id was committed/released vs. genuinely unknown.
-     */
-    fun findPending(reservationId: String): PendingReservation? {
-        return store.read().pending.firstOrNull { it.id == reservationId }
+    /** The ledger as read from disk, validated. */
+    sealed class Read {
+        /** No ledger file (confirmed missing). */
+        object Absent : Read()
+
+        /** A file that does not decode, decodes to an invalid record, or could not be read. */
+        data class Unreadable(val reason: String) : Read()
+
+        data class Present(val state: BurnerCapsState) : Read()
     }
 
-    /**
-     * Append a new reservation. Caller (CapEnforcer.reserve) holds the
-     * mutex AND has already verified the cap math. The transform here
-     * is straight append — we don't second-guess the caller.
-     *
-     * Also rolls the 24h spend window if the wall clock has advanced
-     * past it; new reservations after rollover see `spent*` = 0.
-     */
-    suspend fun add(reservation: Reservation): Boolean {
-        return store.update { current ->
-            val rolled = rolloverIfNeeded(current, reservation.createdAtMs)
-            rolled.copy(
-                pending = rolled.pending + PendingReservation(
-                    id = reservation.id,
-                    name = reservation.name,
-                    atomicAmount = reservation.atomicAmount.toString(),
-                    createdAtMs = reservation.createdAtMs,
-                    expiresAtMs = reservation.expiresAtMs,
-                ),
-            )
+    /** One no-follow read of the file, validated. No lock: the file only changes by rename. */
+    fun readValidated(): Read = when (val r = store.readState()) {
+        CrossProcessStore.ReadState.Absent -> Read.Absent
+        is CrossProcessStore.ReadState.Unreadable -> Read.Unreadable(r.reason)
+        is CrossProcessStore.ReadState.Present -> {
+            val why = BurnerCapsState.invalidReason(r.value)
+            if (why != null) Read.Unreadable(why) else Read.Present(r.value)
         }
     }
 
     /**
-     * Move a reservation from "pending" to "spent" — counts against the
-     * daily total. Idempotent: a second commit with the same id is a
-     * no-op (the reservation has already been removed from `pending`).
-     *
-     * Window rollover is applied before the spend lands so a commit
-     * that crosses 00:00 UTC counts in the new window, not against
-     * the old window's stale total.
+     * Snapshot for display. A missing or invalid ledger reads as the zero-cap defaults; callers
+     * that must tell those apart use [readValidated].
      */
-    suspend fun commit(reservationId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
-        return store.update { raw ->
-            val current = rolloverIfNeeded(raw, nowMs)
-            val reservation = current.pending.firstOrNull { it.id == reservationId }
-                ?: return@update current  // already committed/released → no-op
-            val newPending = current.pending.filterNot { it.id == reservationId }
-            val (newSpentSol, newSpentUsdc) = applySpend(
-                current = current,
-                name = reservation.name,
-                atomicAmount = BigInteger(reservation.atomicAmount),
-            )
-            current.copy(
-                pending = newPending,
-                spentSol = newSpentSol,
-                spentUsdc = newSpentUsdc,
-            )
-        }
+    fun snapshot(): BurnerCapsState = (readValidated() as? Read.Present)?.state ?: BurnerCapsState()
+
+    // ------------------------------------------------------------------------- transaction
+
+    /** What a transition does to the file. */
+    sealed class Change {
+        object None : Change()
+        /**
+         * [confirm] = true re-runs the verified write even when [state] equals what is on disk:
+         * an earlier write of the same value may have renamed into place without a durable
+         * directory sync, and the caller is about to rely on it (a Settings save, a wipe fence).
+         */
+        data class Write(val state: BurnerCapsState, val confirm: Boolean = false) : Change()
+        object Delete : Change()
+    }
+
+    /** A transition's file change plus the value it reports. */
+    data class Step<out R>(val change: Change, val value: R)
+
+    sealed class TxResult<out R> {
+        /** The change (possibly none) is on disk and confirmed. */
+        data class Done<R>(val value: R) : TxResult<R>()
+
+        /** The lock was not acquired within the budget: nothing ran. */
+        data class NotAcquired(val reason: String) : TxResult<Nothing>()
+
+        /** The write or delete failed before it took effect: the file is unchanged. */
+        data class NotApplied<R>(val value: R) : TxResult<R>()
+
+        /** The write or delete may be visible but its durability is unknown. */
+        data class Unconfirmed<R>(val value: R) : TxResult<R>()
+
+        /** Called on the main looper: refused, nothing ran. */
+        object MainThread : TxResult<Nothing>()
     }
 
     /**
-     * Idempotent: removes from "pending" without affecting daily spent.
-     * Returns true if a write happened; false if the reservation was
-     * already gone (still considered success — release is idempotent).
+     * Runs [block] under the ledger lock with the validated state and `now` read inside the lock,
+     * then applies its [Change]. A [Change.Write] equal to the state read is skipped (no write,
+     * no broadcast) unless it asks to [Change.Write.confirm] durability. [budgetMs] bounds the wait for the lock, not the work. An exception from
+     * [block] propagates after the lock is released.
      */
-    suspend fun release(reservationId: String): Boolean {
-        return store.update { current ->
-            val present = current.pending.any { it.id == reservationId }
-            if (!present) return@update current
-            current.copy(pending = current.pending.filterNot { it.id == reservationId })
-        }
-    }
-
-    /**
-     * Update cap configuration fields. Non-null values overwrite; null
-     * leaves the field unchanged. Single canonical writer (CapEnforcer)
-     * is the only caller — bridge endpoints route through CapEnforcer
-     * to enforce the contract that cap state is mutated through one path.
-     */
-    suspend fun updateCaps(
-        capPerTxSol: String? = null,
-        capPerTxUsdc: String? = null,
-        capDailySol: String? = null,
-        capDailyUsdc: String? = null,
-    ): Boolean {
-        return store.update { current ->
-            current.copy(
-                capPerTxSol = capPerTxSol ?: current.capPerTxSol,
-                capPerTxUsdc = capPerTxUsdc ?: current.capPerTxUsdc,
-                capDailySol = capDailySol ?: current.capDailySol,
-                capDailyUsdc = capDailyUsdc ?: current.capDailyUsdc,
-            )
-        }
-    }
-
-    /** BAT-1409 P1-I: the outcome of [updateCapsNoRaise]. */
-    sealed class NoRaiseResult {
-        object Applied : NoRaiseResult()
-
-        /** One or more fields would raise a cap: nothing was written. */
-        data class Raised(val fields: List<String>) : NoRaiseResult()
-
-        object Failed : NoRaiseResult()
-    }
-
-    /**
-     * BAT-1409 P1-I — the bridge's cap write: like [updateCaps], but a request that would RAISE
-     * any cap changes nothing. The comparison runs inside `store.update` on the current value, in
-     * atomic BigInteger units; any positive value over a current 0 / blank / malformed cap counts
-     * as a raise; equal and lower values are allowed. Raising caps is Settings-only.
-     */
-    suspend fun updateCapsNoRaise(
-        capPerTxSol: String? = null,
-        capPerTxUsdc: String? = null,
-        capDailySol: String? = null,
-        capDailyUsdc: String? = null,
-    ): NoRaiseResult {
-        var raised: List<String> = emptyList()
-        val ok = store.update { current ->
-            val r = mutableListOf<String>()
-            if (isRaise(capPerTxSol, current.capPerTxSol)) r += "capPerTxSol"
-            if (isRaise(capPerTxUsdc, current.capPerTxUsdc)) r += "capPerTxUsdc"
-            if (isRaise(capDailySol, current.capDailySol)) r += "capDailySol"
-            if (isRaise(capDailyUsdc, current.capDailyUsdc)) r += "capDailyUsdc"
-            raised = r
-            if (r.isNotEmpty()) {
-                current
-            } else {
-                current.copy(
-                    capPerTxSol = capPerTxSol ?: current.capPerTxSol,
-                    capPerTxUsdc = capPerTxUsdc ?: current.capPerTxUsdc,
-                    capDailySol = capDailySol ?: current.capDailySol,
-                    capDailyUsdc = capDailyUsdc ?: current.capDailyUsdc,
-                )
+    fun <R> transaction(
+        nowMs: () -> Long,
+        budgetMs: Long = LOCK_BUDGET_MS,
+        // Runs under the lock once the change is CONFIRMED (never after NotApplied/Unconfirmed),
+        // so in-process bookkeeping that depends on it is visible before the next transaction.
+        onConfirmed: ((R) -> Unit)? = null,
+        block: (read: Read, now: Long) -> Step<R>,
+    ): TxResult<R> {
+        if (isMainThread()) return TxResult.MainThread
+        var notify = false
+        val outcome = lock.withLock(budgetMs) {
+            val read = readValidated()
+            val step = block(read, nowMs())
+            val current = (read as? Read.Present)?.state
+            try {
+                when (val c = step.change) {
+                    Change.None -> Unit
+                    is Change.Write -> if (c.confirm || c.state != current) {
+                        beforeWriteForTest?.invoke(c.state)
+                        try {
+                            store.writeVerifiedQuiet(c.state)
+                        } finally {
+                            notify = true
+                        }
+                    }
+                    Change.Delete -> if (read !is Read.Absent) {
+                        beforeWriteForTest?.invoke(null)
+                        try {
+                            store.deleteVerifiedQuiet()
+                        } finally {
+                            notify = true
+                        }
+                    }
+                }
+                onConfirmed?.invoke(step.value)
+                TxResult.Done(step.value)
+            } catch (e: SafeFs.WriteNotApplied) {
+                notify = false
+                TxResult.NotApplied(step.value)
+            } catch (e: SafeFs.WriteUnconfirmed) {
+                TxResult.Unconfirmed(step.value)
+            } catch (e: Exception) {
+                // Both verified forms wrap every I/O failure in the two types above, so this is an
+                // encode failure before any rename: nothing changed on disk.
+                notify = false
+                TxResult.NotApplied(step.value)
             }
         }
-        return when {
-            raised.isNotEmpty() -> NoRaiseResult.Raised(raised)
-            ok -> NoRaiseResult.Applied
-            else -> NoRaiseResult.Failed
+        if (notify) store.notifyChanged()
+        return when (outcome) {
+            is SidecarFileLock.Outcome.Ran -> outcome.value
+            is SidecarFileLock.Outcome.NotAcquired -> TxResult.NotAcquired(outcome.reason)
         }
     }
 
-    /** True when [requested] (null = unchanged) is above [current]; see [updateCapsNoRaise]. */
-    private fun isRaise(requested: String?, current: String): Boolean {
+    // ------------------------------------------------------------------------- pure transitions
+
+    /**
+     * The state a write should persist: a v2.4.0 ledger is adopted (fresh [generation], `active`)
+     * on its first write, keeping every total and hold. Legacy holds keep `signed == null`, so
+     * they can never be marked and still count.
+     */
+    internal fun adopt(s: BurnerCapsState): BurnerCapsState =
+        if (s.isLegacy) s.copy(generation = newGeneration(), lifecycle = BurnerCapsState.Lifecycle.ACTIVE) else s
+
+    /**
+     * BAT-1735 §D (C4): roll the UTC-day spend window FORWARD only.
+     *
+     * The window is `windowStartMs` (a UTC midnight). When [nowMs]'s UTC day is LATER than the
+     * stored window, the spend totals reset to "0" and the window moves to that day. Otherwise —
+     * the same day, OR an earlier day because the clock was set back or `now` was sampled
+     * before a newer write landed — the stored window and its totals are KEPT. (v2.4.0 reset on
+     * ANY mismatch, so setting the clock back one day zeroed today's spend.)
+     *
+     * Pending reservations are never touched here: a hold counts in every window it spans.
+     * The first write of a fresh ledger (`windowStartMs == 0`) also lands in the "later" case.
+     *
+     * Pure: used both inside write transitions and by read-only paths (status, the reserve
+     * check), so every reader agrees on today's total.
+     */
+    internal fun rolloverIfNeeded(current: BurnerCapsState, nowMs: Long): BurnerCapsState {
+        val day = floorUtcDay(nowMs)
+        return if (day > current.windowStartMs) {
+            current.copy(windowStartMs = day, spentSol = "0", spentUsdc = "0")
+        } else {
+            current
+        }
+    }
+
+    /** Pending + committed spend in today's window for the daily cap [name] (".sol" / ".usdc"). */
+    internal fun spentInWindow(state: BurnerCapsState, name: String, nowMs: Long): BigInteger {
+        val current = rolloverIfNeeded(state, nowMs)
+        val isSol = name.endsWith(".sol")
+        val isUsdc = name.endsWith(".usdc")
+        if (!isSol && !isUsdc) return BigInteger.ZERO
+        // Validated on read: every amount here parses.
+        val committed = BigInteger(if (isSol) current.spentSol else current.spentUsdc)
+        val pendingSum = current.pending
+            .filter { (isSol && it.name.endsWith(".sol")) || (isUsdc && it.name.endsWith(".usdc")) }
+            .fold(BigInteger.ZERO) { acc, r -> acc + BigInteger(r.atomicAmount) }
+        return committed + pendingSum
+    }
+
+    /** Moves [reservation] from pending to the spent total of today's window. */
+    internal fun applyCommit(state: BurnerCapsState, reservation: PendingReservation, nowMs: Long): BurnerCapsState {
+        val current = rolloverIfNeeded(state, nowMs)
+        val amount = BigInteger(reservation.atomicAmount)
+        val isSol = reservation.name.endsWith(".sol")
+        return current.copy(
+            pending = current.pending.filterNot { it.id == reservation.id },
+            spentSol = if (isSol) (BigInteger(current.spentSol) + amount).toString() else current.spentSol,
+            spentUsdc = if (!isSol) (BigInteger(current.spentUsdc) + amount).toString() else current.spentUsdc,
+        )
+    }
+
+    /** True when [requested] (null = unchanged) is above [current]; see `CapEnforcer.setCapsNoRaise`. */
+    internal fun isRaise(requested: String?, current: String): Boolean {
         if (requested == null) return false
         val next = try { BigInteger(requested) } catch (_: Exception) { return true }
-        val cur = try { if (current.isBlank()) null else BigInteger(current) } catch (_: Exception) { null }
+        val cur = try { BigInteger(current) } catch (_: Exception) { null }
         if (cur == null || cur.signum() <= 0) return next.signum() > 0
         return next > cur
     }
 
-    /**
-     * Sum of pending + committed amounts in the current 24h window for
-     * the given cap [name]. The Node-side preflight uses similar math
-     * via `/burner/status`; this method is the local Kotlin equivalent
-     * for CapEnforcer.reserve()'s in-mutex check.
-     *
-     * Window-name resolution rules (matching the CAP_MAP shape):
-     *   - "burner.daily.sol"  → spentSol + sum(pending where SOL-named)
-     *   - "burner.daily.usdc" → spentUsdc + sum(pending where USDC-named)
-     *   - per-tx caps are NOT tracked here; CapEnforcer compares the
-     *     incoming amount alone against per-tx limits, no lookback.
-     */
-    fun spentInWindow(name: String, nowMs: Long): BigInteger {
-        val current = rolloverIfNeeded(store.read(), nowMs)
-        val isSol = name.endsWith(".sol")
-        val isUsdc = name.endsWith(".usdc")
-        if (!isSol && !isUsdc) return BigInteger.ZERO
-
-        val committed = safeBigInt(if (isSol) current.spentSol else current.spentUsdc)
-        val pendingSum = current.pending
-            .filter { (isSol && it.name.endsWith(".sol")) || (isUsdc && it.name.endsWith(".usdc")) }
-            .fold(BigInteger.ZERO) { acc, r -> acc + safeBigInt(r.atomicAmount) }
-        return committed + pendingSum
-    }
-
-    private fun safeBigInt(s: String): BigInteger {
-        if (s.isBlank()) return BigInteger.ZERO
-        return try { BigInteger(s) } catch (_: Exception) { BigInteger.ZERO }
-    }
-
-    /**
-     * Release any reservation older than its TTL. Returns count released.
-     * Called by the periodic sweep timer in the service.
-     */
-    suspend fun sweepStale(nowMs: Long): Int {
-        var released = 0
-        store.update { current ->
-            val (stale, fresh) = current.pending.partition { it.expiresAtMs <= nowMs }
-            released = stale.size
-            if (released == 0) return@update current
-            current.copy(pending = fresh)
-        }
-        return released
-    }
-
-    // --- helpers ---
-
-    /**
-     * If [nowMs] has crossed into a new UTC 24h window, reset the
-     * spend totals and update [windowStartMs]. Pending reservations
-     * are NOT cleared — they belong to whichever window committed them.
-     */
-    internal fun rolloverIfNeeded(current: BurnerCapsState, nowMs: Long): BurnerCapsState {
-        val newWindowStart = floorUtcDay(nowMs)
-        if (current.windowStartMs == newWindowStart) return current
-        // Crossing a window boundary always zeroes committed spend AND
-        // updates windowStartMs. First-call case (windowStartMs == 0)
-        // also lands here cleanly.
-        return current.copy(
-            windowStartMs = newWindowStart,
-            spentSol = "0",
-            spentUsdc = "0",
-        )
-    }
-
-    /**
-     * Apply a committed-spend delta to the appropriate field based on
-     * cap name. Returns (newSpentSol, newSpentUsdc) decimal strings.
-     */
-    private fun applySpend(
-        current: BurnerCapsState,
-        name: String,
-        atomicAmount: BigInteger,
-    ): Pair<String, String> {
-        val isSol = name.endsWith(".sol")
-        val isUsdc = name.endsWith(".usdc")
-        return when {
-            isSol -> {
-                val newSpent = safeBigInt(current.spentSol) + atomicAmount
-                Pair(newSpent.toString(), current.spentUsdc)
-            }
-            isUsdc -> {
-                val newSpent = safeBigInt(current.spentUsdc) + atomicAmount
-                Pair(current.spentSol, newSpent.toString())
-            }
-            else -> Pair(current.spentSol, current.spentUsdc)
-        }
-    }
-
     companion object {
+        const val LOCK_NAME = "burner_caps.lock"
+
+        /**
+         * How long a ledger transaction waits for the lock. Below the 5 s Node bridge timeout
+         * for reserve/commit (`wallet/dispatch.js`). The work inside the lock is one verified
+         * write; the device measurement gate (contract §5) checks this budget under contention.
+         */
+        const val LOCK_BUDGET_MS = 2_000L
+
         /** Floor [ms] to UTC midnight (00:00:00.000) of the same day. */
-        fun floorUtcDay(ms: Long): Long {
-            return (ms / BurnerCapsState.WINDOW_MS) * BurnerCapsState.WINDOW_MS
+        fun floorUtcDay(ms: Long): Long = Math.floorDiv(ms, BurnerCapsState.WINDOW_MS) * BurnerCapsState.WINDOW_MS
+
+        /** The next UTC midnight strictly after [ms]. */
+        fun nextUtcMidnight(ms: Long): Long = floorUtcDay(ms) + BurnerCapsState.WINDOW_MS
+
+        fun newGeneration(): String = UUID.randomUUID().toString()
+
+        /** Test seam: runs right before a write or delete inside the lock (null = delete). */
+        @Volatile
+        internal var beforeWriteForTest: ((BurnerCapsState?) -> Unit)? = null
+
+        private fun onMainLooper(): Boolean = try {
+            val main = android.os.Looper.getMainLooper()
+            main != null && main.thread === Thread.currentThread()
+        } catch (_: Throwable) {
+            false
         }
     }
 }

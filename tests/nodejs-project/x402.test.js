@@ -71,6 +71,7 @@ function _resetBridgeDefaults() {
     bridgeCalls.length = 0;
     bridgeResponses.clear();
     _setBridgeResponse('/burner/status', {
+        ledger: 'ok',
         configured: true,
         pubkey: VALID_BURNER_PUBKEY,
         balanceSol: '100000000', balanceUsdc: '50000000',

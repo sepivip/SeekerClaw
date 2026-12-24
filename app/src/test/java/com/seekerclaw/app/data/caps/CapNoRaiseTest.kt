@@ -1,6 +1,6 @@
 package com.seekerclaw.app.data.caps
 
-import com.seekerclaw.app.data.caps.ReservationLedger.NoRaiseResult
+import com.seekerclaw.app.data.caps.CapEnforcer.CapsResult
 import com.seekerclaw.app.util.CrossProcessStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -13,7 +13,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -41,6 +40,8 @@ class CapNoRaiseTest {
             serializer = BurnerCapsState.serializer(),
             initial = BurnerCapsState(),
         )
+        // BAT-1735: the record exists from the burner's first import (caps "0").
+        store.writeVerified(BurnerCapsState(generation = "gen-test", lifecycle = BurnerCapsState.Lifecycle.ACTIVE))
         enforcer = CapEnforcer(ledger = ReservationLedger(store), clock = { 1_700_000_000_000L })
     }
 
@@ -50,7 +51,7 @@ class CapNoRaiseTest {
     }
 
     private fun settings(perTxSol: String, dailySol: String, perTxUsdc: String = "0", dailyUsdc: String = "0") = runBlocking {
-        assertTrue(enforcer.setCaps(capPerTxSol = perTxSol, capPerTxUsdc = perTxUsdc, capDailySol = dailySol, capDailyUsdc = dailyUsdc))
+        assertEquals(CapsResult.Saved, enforcer.setCaps(capPerTxSol = perTxSol, capPerTxUsdc = perTxUsdc, capDailySol = dailySol, capDailyUsdc = dailyUsdc))
     }
 
     private fun status() = runBlocking { enforcer.status() }
@@ -58,7 +59,7 @@ class CapNoRaiseTest {
     @Test
     fun loweringAndKeepingApply() = runBlocking {
         settings(perTxSol = "100", dailySol = "1000")
-        assertEquals(NoRaiseResult.Applied, enforcer.setCapsNoRaise(capPerTxSol = "50", capDailySol = "1000"))
+        assertEquals(CapsResult.Saved, enforcer.setCapsNoRaise(capPerTxSol = "50", capDailySol = "1000"))
         assertEquals("50", status().capPerTxSol)
         assertEquals("1000", status().capDailySol)
     }
@@ -67,33 +68,33 @@ class CapNoRaiseTest {
     fun anyRaisingFieldRejectsTheWholeRequest() = runBlocking {
         settings(perTxSol = "100", dailySol = "1000")
         val r = enforcer.setCapsNoRaise(capPerTxSol = "50", capDailySol = "1001")
-        assertEquals(NoRaiseResult.Raised(listOf("capDailySol")), r)
+        assertEquals(CapsResult.Raised(listOf("capDailySol")), r)
         assertEquals("nothing applied, not even the lowered field", "100", status().capPerTxSol)
         assertEquals("1000", status().capDailySol)
     }
 
     @Test
     fun anyPositiveValueOverAZeroOrBlankCapIsARaise() = runBlocking {
-        // A fresh store holds blank caps; Settings-set zero means "disabled".
-        assertEquals(NoRaiseResult.Raised(listOf("capPerTxSol")), enforcer.setCapsNoRaise(capPerTxSol = "1"))
+        // A fresh record holds "0" caps; Settings-set zero means "disabled".
+        assertEquals(CapsResult.Raised(listOf("capPerTxSol")), enforcer.setCapsNoRaise(capPerTxSol = "1"))
         settings(perTxSol = "0", dailySol = "0")
-        assertEquals(NoRaiseResult.Raised(listOf("capPerTxSol", "capDailySol")), enforcer.setCapsNoRaise(capPerTxSol = "1", capDailySol = "5"))
-        assertEquals(NoRaiseResult.Applied, enforcer.setCapsNoRaise(capPerTxSol = "0"))
+        assertEquals(CapsResult.Raised(listOf("capPerTxSol", "capDailySol")), enforcer.setCapsNoRaise(capPerTxSol = "1", capDailySol = "5"))
+        assertEquals(CapsResult.Saved, enforcer.setCapsNoRaise(capPerTxSol = "0"))
     }
 
     @Test
     fun comparisonIsInAtomicIntegerUnitsNotText() = runBlocking {
         settings(perTxSol = "9", dailySol = "100")
         // "10" sorts before "9" as text; as an integer it is a raise.
-        assertEquals(NoRaiseResult.Raised(listOf("capPerTxSol")), enforcer.setCapsNoRaise(capPerTxSol = "10"))
-        assertEquals(NoRaiseResult.Applied, enforcer.setCapsNoRaise(capDailySol = "099"))
+        assertEquals(CapsResult.Raised(listOf("capPerTxSol")), enforcer.setCapsNoRaise(capPerTxSol = "10"))
+        assertEquals(CapsResult.Saved, enforcer.setCapsNoRaise(capDailySol = "099"))
     }
 
     @Test
     fun invalidValuesAreRefusedBeforeAnyWrite() = runBlocking {
         settings(perTxSol = "100", dailySol = "1000")
-        assertNull(enforcer.setCapsNoRaise(capPerTxSol = "-1"))
-        assertNull(enforcer.setCapsNoRaise(capPerTxSol = "1.5"))
+        assertEquals(CapsResult.Invalid, enforcer.setCapsNoRaise(capPerTxSol = "-1"))
+        assertEquals(CapsResult.Invalid, enforcer.setCapsNoRaise(capPerTxSol = "1.5"))
         assertEquals("100", status().capPerTxSol)
     }
 
@@ -121,17 +122,17 @@ class CapNoRaiseTest {
     private fun requestOf(caps: List<String>): Int? =
         caps.mapIndexed { i, v -> v.toLong() - (i + 1) * 100_000_000L }.toSet().singleOrNull()?.toInt()
 
-    private suspend fun settingsWrite(r: Int): Boolean = tuple(r).let { enforcer.setCaps(it[0], it[1], it[2], it[3]) }
+    private suspend fun settingsWrite(r: Int): Boolean = tuple(r).let { enforcer.setCaps(it[0], it[1], it[2], it[3]) == CapsResult.Saved }
 
-    private suspend fun bridgeWrite(r: Int): NoRaiseResult? = tuple(r).let { enforcer.setCapsNoRaise(it[0], it[1], it[2], it[3]) }
+    private suspend fun bridgeWrite(r: Int): CapsResult = tuple(r).let { enforcer.setCapsNoRaise(it[0], it[1], it[2], it[3]) }
 
     @Test
     fun aBridgeRaiseNeverLandsAndRequestsNeverMixUnderConcurrentWrites() = runBlocking {
         assertTrue(settingsWrite(20_000))
         val settingsWritten = ConcurrentHashMap.newKeySet<Int>().apply { add(20_000) }
         val lowersApplied = ConcurrentHashMap.newKeySet<Int>()
-        val raiseResults = ConcurrentLinkedQueue<NoRaiseResult?>()
-        val lowerResults = ConcurrentLinkedQueue<NoRaiseResult?>()
+        val raiseResults = ConcurrentLinkedQueue<CapsResult>()
+        val lowerResults = ConcurrentLinkedQueue<CapsResult>()
         val seen = ConcurrentLinkedQueue<BurnerCapsState>()
         val workers = 4
         val perWorker = 40
@@ -153,7 +154,7 @@ class CapNoRaiseTest {
                             val r = 10_000 + w * perWorker + i
                             val res = bridgeWrite(r)
                             lowerResults += res
-                            if (res == NoRaiseResult.Applied) lowersApplied += r
+                            if (res == CapsResult.Saved) lowersApplied += r
                         }
                     },
                     launch {
@@ -178,8 +179,8 @@ class CapNoRaiseTest {
         }
 
         assertEquals(workers * perWorker, raiseResults.size)
-        for (r in raiseResults) assertEquals("every bridge raise is refused, every field named", NoRaiseResult.Raised(allFields), r)
-        for (r in lowerResults) assertTrue("a lower is applied or refused, never failed: $r", r == NoRaiseResult.Applied || r is NoRaiseResult.Raised)
+        for (r in raiseResults) assertEquals("every bridge raise is refused, every field named", CapsResult.Raised(allFields), r)
+        for (r in lowerResults) assertTrue("a lower is applied or refused, never failed: $r", r == CapsResult.Saved || r is CapsResult.Raised)
         for (s in seen) {
             val r = requestOf(fieldsOf(s))
             assertTrue("a mixed state was published: ${fieldsOf(s)}", r != null)
@@ -208,7 +209,7 @@ class CapNoRaiseTest {
                 assertTrue(settings.await())
                 lowers.awaitAll()
             }
-            for (r in results) assertTrue("round $round: $r", r == NoRaiseResult.Applied || r is NoRaiseResult.Raised)
+            for (r in results) assertTrue("round $round: $r", r == CapsResult.Saved || r is CapsResult.Raised)
             assertEquals("round $round ends at the Settings write", tuple(s), fieldsOf(store.read()))
         }
     }

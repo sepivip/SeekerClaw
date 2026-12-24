@@ -551,6 +551,8 @@ class LinkHygiene(
             "xai_oauth.json", "xai_oauth.lock", "xai_oauth.migrated",
             "openai_oauth.json", "openai_oauth.lock", "openai_oauth.migrated", // BAT-1157
             "skill_state.json", "skill_state.init", "skill_state.floor", "skill_state.lock",
+            // BAT-1735: the burner ledger lock and the burner vault lock (never deleted).
+            "burner_caps.lock", "burner_key.lock",
             // BAT-1661: the model-selection lock and the repair intent (written via .kwrite/;
             // the .tmp name is listed so a planted link there is also refused).
             "model_selection.lock", "model_repair_intent.json", "model_repair_intent.json.tmp",

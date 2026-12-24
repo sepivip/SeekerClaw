@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -33,7 +35,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.seekerclaw.app.config.ConfigManager
+import com.seekerclaw.app.data.caps.BurnerCapsState
 import com.seekerclaw.app.data.caps.CapEnforcer
+import com.seekerclaw.app.data.wallet.BurnerWalletLifecycle
 import com.seekerclaw.app.data.wallet.EncryptedPrefsKeyVault
 import com.seekerclaw.app.data.wallet.KeyImporter
 import com.seekerclaw.app.data.wallet.SolanaBalanceFetcher
@@ -65,8 +69,15 @@ private const val BURNER_ID = "burner"
 
 /**
  * BurnerWalletScreen — Settings UI for the autonomous Burner Wallet
- * (BAT-582 Phase 3, paste-only hardened in BAT-936). One screen, two
- * modes:
+ * (BAT-582 Phase 3, paste-only hardened in BAT-936).
+ *
+ * **BAT-1735:** the mode comes from the spending record's state ([CapEnforcer.status]), not
+ * only from whether a key decrypts — mid-wipe the key is gone but the wipe is not finished.
+ * Besides the two everyday modes below, the screen offers the Settings-only recovery flows:
+ * finish an interrupted wipe (or retire a key whose removal can't be confirmed), finish an
+ * interrupted import, start a new spending record when it is missing or unreadable. Wipe and
+ * import run through [BurnerWalletLifecycle] in an application-scoped job, so leaving the
+ * screen does not stop them half-way. The everyday modes:
  *
  *   1. **Empty** — no burner configured. Hero warning + masked paste field
  *      + Test/Save flow. Once Save lands, transitions to Configured mode.
@@ -112,6 +123,9 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val keyVault = remember { EncryptedPrefsKeyVault(context.applicationContext) }
     val capEnforcer = remember { CapEnforcer.get(context.applicationContext) }
+    val lifecycle = remember { BurnerWalletLifecycle.get(context.applicationContext) }
+    // True while a lifecycle operation runs: its buttons are disabled.
+    var busy by remember { mutableStateOf(false) }
     // BAT-1000: pass a per-call provider that reads from ConfigManager so
     // toggling the Helius API Key in Settings → Solana Wallet immediately
     // routes balance fetches through Helius (or back to public RPC if the
@@ -137,19 +151,35 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
     var lastFetchedPubkey by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(refreshKey) {
-        val pk = withContext(Dispatchers.IO) {
-            try {
-                keyVault.getPubkey(BURNER_ID)
-            } catch (_: Exception) {
-                null
-            }
-        }
-        val s = withContext(Dispatchers.IO) {
-            try {
+        // BAT-1735: a coherent snapshot. The record is read before and after the key, so the
+        // address shown and the record a wipe is bound to (SeenRecord) belong together; if a
+        // lifecycle op changed the record in between, read again. A record that never holds
+        // still shows "status unavailable", which offers no destructive action.
+        val (pk, s) = withContext(Dispatchers.IO) {
+            fun readStatus() = try {
                 capEnforcer.status()
             } catch (_: Exception) {
                 null
             }
+            var snapshot: Pair<String?, CapEnforcer.CapStatus?>? = null
+            repeat(3) {
+                if (snapshot != null) return@repeat
+                val before = readStatus()
+                val key = try {
+                    keyVault.getPubkey(BURNER_ID)
+                } catch (_: Exception) {
+                    null
+                }
+                val after = readStatus()
+                if (before != null && after != null &&
+                    before.generation == after.generation &&
+                    before.lifecycle == after.lifecycle &&
+                    before.recordPresent == after.recordPresent
+                ) {
+                    snapshot = key to after
+                }
+            }
+            snapshot ?: (null to null)
         }
         pubkey = pk
         status = s
@@ -199,6 +229,26 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
         ) {
             HeroBanner()
 
+            val runOp: (String, () -> BurnerWalletLifecycle.Result) -> Unit = { okMsg, op ->
+                if (!busy) {
+                    busy = true
+                    scope.launch {
+                        try {
+                            val r = BurnerWalletLifecycle.runDetached(op).await()
+                            Toast.makeText(context, lifecycleMessage(r, okMsg), Toast.LENGTH_LONG).show()
+                        } finally {
+                            // Also on leaving the screen; the detached op itself keeps running.
+                            busy = false
+                            refreshKey += 1
+                        }
+                    }
+                }
+            }
+            // The wipe carries the record this screen showed; a record that changed since
+            // (an import finished before the refresh) refuses with `stale`.
+            val seen = BurnerWalletLifecycle.SeenRecord(status?.generation, status?.lifecycle, pubkey, status?.recordPresent)
+            val onWipe = { runOp("Burner wiped") { lifecycle.wipe(seen) } }
+
             if (!loaded) {
                 Text(
                     text = "Loading…",
@@ -206,33 +256,140 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                     fontSize = 13.sp,
                     color = SeekerClawColors.TextDim,
                 )
-            } else if (pubkey == null) {
-                EmptyStateSection(
-                    keyVault = keyVault,
-                    onSaved = {
-                        refreshKey += 1
-                    },
+            } else when (screenMode(pubkey, status)) {
+                ScreenMode.EMPTY -> EmptyStateSection(
+                    lifecycle = lifecycle,
+                    onSaved = { refreshKey += 1 },
+                    busy = busy,
+                    onBusyChange = { busy = it },
                 )
-            } else {
-                ConfiguredStateSection(
-                    pubkey = pubkey!!,
-                    status = status,
-                    balances = balances,
-                    balancesLoading = balancesLoading,
-                    onRefreshBalances = refreshBalances,
-                    onCapsChanged = { caps ->
-                        scope.launch {
-                            saveCaps(context, capEnforcer, caps)
-                            refreshKey += 1
-                        }
-                    },
-                    onWipe = {
-                        scope.launch {
-                            wipeBurner(context, keyVault, capEnforcer)
-                            refreshKey += 1
-                        }
-                    },
-                )
+                ScreenMode.CONFIGURED -> {
+                    if (status?.ledger == CapEnforcer.LedgerStatus.RECOVERY_HOLD) {
+                        RecoveryHoldBanner(status!!.spendBlockedUntilMs)
+                    }
+                    ConfiguredStateSection(
+                        pubkey = pubkey!!,
+                        status = status,
+                        balances = balances,
+                        balancesLoading = balancesLoading,
+                        onRefreshBalances = refreshBalances,
+                        onCapsChanged = { caps ->
+                            scope.launch {
+                                saveCaps(context, capEnforcer, caps)
+                                refreshKey += 1
+                            }
+                        },
+                        onWipe = onWipe,
+                        wipeEnabled = !busy,
+                    )
+                }
+                ScreenMode.WIPE_INCOMPLETE -> {
+                    RecoveryCard(
+                        title = "Wipe not finished",
+                        body = "The last wipe was interrupted or could not confirm the key was removed. " +
+                            "Nothing signs until it finishes. Tap Finish wipe. If the key still can't be " +
+                            "removed, retire it: it will never sign again.",
+                        enabled = !busy,
+                        actions = listOf(
+                            "Finish wipe" to onWipe,
+                            "Retire this key" to { runOp("Burner retired") { lifecycle.retire(seen) } },
+                        ),
+                    )
+                }
+                ScreenMode.IMPORT_INCOMPLETE -> {
+                    RecoveryCard(
+                        title = "Import not finished",
+                        body = "The last key import was interrupted. Nothing signs until you import the key " +
+                            "again or wipe the burner. Today's spending is kept either way.",
+                        enabled = !busy,
+                        actions = emptyList(),
+                    )
+                    EmptyStateSection(
+                        lifecycle = lifecycle,
+                        onSaved = { refreshKey += 1 },
+                        title = "Import again",
+                        busy = busy,
+                        onBusyChange = { busy = it },
+                    )
+                    RecoveryWipe(pubkey = pubkey, enabled = !busy, onWipe = onWipe)
+                }
+                ScreenMode.RECORD_MISSING -> {
+                    var confirmNew by remember { mutableStateOf(false) }
+                    RecoveryCard(
+                        title = "Spending record missing",
+                        body = "The burner key is on this device, but its spending record is gone. " +
+                            "Start a new record (caps start at 0 and burner spending stays off until " +
+                            "00:00 UTC), or wipe the burner.",
+                        enabled = !busy,
+                        actions = listOf("Start new spending record" to { confirmNew = true }),
+                    )
+                    RecoveryWipe(pubkey = pubkey, enabled = !busy, onWipe = onWipe)
+                    if (confirmNew) {
+                        RecordResetDialog(
+                            title = "Start a new spending record?",
+                            pubkey = pubkey,
+                            onConfirm = {
+                                confirmNew = false
+                                runOp("New spending record started") { lifecycle.startNewRecord(seen) }
+                            },
+                            onDismiss = { confirmNew = false },
+                        )
+                    }
+                }
+                ScreenMode.UNREADABLE -> {
+                    var confirmReset by remember { mutableStateOf(false) }
+                    RecoveryCard(
+                        title = "Spending record unreadable",
+                        body = "The burner's spending record can't be read, so the burner can't spend. " +
+                            "Reset it (caps start at 0 and burner spending stays off until 00:00 UTC), " +
+                            "or wipe the burner. If a wipe was in progress, wipe again.",
+                        enabled = !busy,
+                        actions = listOf("Reset spending record" to { confirmReset = true }),
+                    )
+                    RecoveryWipe(pubkey = pubkey, enabled = !busy, onWipe = onWipe)
+                    if (confirmReset) {
+                        RecordResetDialog(
+                            title = "Reset spending record?",
+                            pubkey = pubkey,
+                            onConfirm = {
+                                confirmReset = false
+                                runOp("Spending record reset") { lifecycle.startNewRecord(seen) }
+                            },
+                            onDismiss = { confirmReset = false },
+                        )
+                    }
+                }
+                ScreenMode.RETIRED -> {
+                    RecoveryCard(
+                        title = "Burner retired",
+                        body = "Removing the old key could not be confirmed, so it was retired: it never " +
+                            "signs again. Tap Finish wipe to try removing it again, or import a different key.",
+                        enabled = !busy,
+                        actions = listOf("Finish wipe" to onWipe),
+                    )
+                    EmptyStateSection(
+                        lifecycle = lifecycle,
+                        onSaved = { refreshKey += 1 },
+                        title = "Import a different key",
+                        busy = busy,
+                        onBusyChange = { busy = it },
+                    )
+                }
+                ScreenMode.UNAVAILABLE -> {
+                    RecoveryCard(
+                        title = "Burner status unavailable",
+                        body = "The burner's key or spending record could not be checked, or they don't " +
+                            "match (a spending record with no key). Nothing signs until this is resolved. " +
+                            "Try again; if it persists, wipe the burner.",
+                        enabled = !busy,
+                        actions = listOf("Try again" to { refreshKey += 1 }),
+                    )
+                    // A record that exists can always be wiped: wipe works over any record and a
+                    // missing key counts as removed.
+                    if (status?.recordPresent == true) {
+                        RecoveryWipe(pubkey = pubkey, enabled = !busy, onWipe = onWipe)
+                    }
+                }
             }
 
             Spacer(Modifier.height(Spacing.xl))
@@ -312,8 +469,13 @@ private fun HeroBanner() {
 
 @Composable
 private fun EmptyStateSection(
-    keyVault: EncryptedPrefsKeyVault,
+    lifecycle: BurnerWalletLifecycle,
     onSaved: () -> Unit,
+    title: String = "Set up burner",
+    // The screen's single operation gate: an import and a wipe / retire / reset never overlap,
+    // so Finish wipe can't run against a key imported after the user saw the wipe target.
+    busy: Boolean = false,
+    onBusyChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -338,7 +500,7 @@ private fun EmptyStateSection(
     CardSurface {
         // BAT-1247 M4: shared in-card label instead of a hand-rolled
         // bold-white header.
-        InCardLabel("Set up burner")
+        InCardLabel(title)
         Spacer(Modifier.height(Spacing.sm))
         Text(
             text = "Paste a base58 private key or a Solana CLI JSON byte array. The key is encrypted on this device — Node never sees it.",
@@ -406,31 +568,37 @@ private fun EmptyStateSection(
 
         PrimaryButton(
             onClick = {
+                if (busy) return@PrimaryButton
                 val expanded = stagedExpanded ?: return@PrimaryButton
+                val pk = stagedPubkey ?: return@PrimaryButton
+                onBusyChange(true)
                 scope.launch {
+                    // BAT-1735: import = ledger `importing` (new generation) → verified key
+                    // store → `active`, under the vault lock, in an application-scoped job.
+                    // import() zeroes the copy it is given; the local copy is zeroed in
+                    // `finally`, so leaving the screen mid-import still clears it.
+                    val copy = expanded.copyOf()
                     try {
-                        withContext(Dispatchers.IO) {
-                            // KeyVault.store wipes the input array; pass
-                            // a copy so the caller-side reference can
-                            // also be zeroed.
-                            keyVault.store(BURNER_ID, expanded.copyOf())
+                        val result = BurnerWalletLifecycle.runDetached { lifecycle.import(copy, pk) }.await()
+                        if (result == BurnerWalletLifecycle.Result.Ok) {
+                            Toast.makeText(context, "Burner saved", Toast.LENGTH_SHORT).show()
+                            keyInput = ""
+                            testState = ActionResult.Idle
+                        } else {
+                            testState = ActionResult.Error(lifecycleMessage(result, ""))
                         }
-                        Toast.makeText(context, "Burner saved", Toast.LENGTH_SHORT).show()
-                        // Clear local copies aggressively post-save.
+                        onSaved()
+                    } finally {
                         java.util.Arrays.fill(expanded, 0.toByte())
                         stagedExpanded = null
                         stagedPubkey = null
-                        keyInput = ""
-                        testState = ActionResult.Idle
-                        onSaved()
-                    } catch (e: Exception) {
-                        testState = ActionResult.Error("Save failed: ${e.message ?: e.javaClass.simpleName}")
+                        onBusyChange(false)
                     }
                 }
             },
             label = "Save burner",
             modifier = Modifier.fillMaxWidth(),
-            enabled = stagedExpanded != null,
+            enabled = stagedExpanded != null && !busy,
         )
     }
 }
@@ -473,6 +641,7 @@ private fun ConfiguredStateSection(
     onRefreshBalances: () -> Unit,
     onCapsChanged: (BurnerCaps) -> Unit,
     onWipe: () -> Unit,
+    wipeEnabled: Boolean = true,
 ) {
     // Balances render as decimal strings when fetched, "balance unavailable"
     // when null (fetch never ran OR fetch failed). Loading state is hoisted
@@ -567,6 +736,7 @@ private fun ConfiguredStateSection(
         DangerZoneSection(
             burnerAddress = pubkey,
             onWipeClick = onWipe,
+            enabled = wipeEnabled,
         )
     }
 }
@@ -633,7 +803,17 @@ private suspend fun saveCaps(
             capDailyUsdc = dailyUsdcAtomic.toString(),
         )
     }
-    val msg = if (ok) "Caps saved" else "Caps could not be saved"
+    val msg = when (ok) {
+        CapEnforcer.CapsResult.Saved -> "Caps saved"
+        is CapEnforcer.CapsResult.Refused -> when (ok.reason) {
+            CapEnforcer.Reasons.LIFECYCLE_INCOMPLETE -> "Caps not saved: finish the wipe or import first"
+            CapEnforcer.Reasons.LEDGER_UNREADABLE -> "Caps not saved: the spending record is unreadable"
+            else -> "Caps not saved (${ok.reason})"
+        }
+        is CapEnforcer.CapsResult.Failed ->
+            if (ok.code == CapEnforcer.Reasons.LEDGER_BUSY) "Caps not saved: busy, try again" else "Caps could not be saved"
+        else -> "Caps could not be saved"
+    }
     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
 }
 
@@ -657,79 +837,173 @@ private fun parseOrToast(
     return atomic
 }
 
+/* -------------------------------------------------------------------- */
+/* BAT-1735: lifecycle modes and recovery                               */
+/* -------------------------------------------------------------------- */
+
+private enum class ScreenMode {
+    EMPTY, CONFIGURED, WIPE_INCOMPLETE, IMPORT_INCOMPLETE, RECORD_MISSING, UNREADABLE, RETIRED, UNAVAILABLE,
+}
+
 /**
- * Wipe the burner wallet. Per BAT-582 R1 (PR #364 review), this is a
- * FULL RESET — after wipe, the device state is indistinguishable from
- * "burner never configured":
- *   1. Encrypted key file at `filesDir/burner_keys/burner` is overwritten
- *      and deleted (KeyVault.wipe).
- *   2. Cap configuration is zeroed (defense-in-depth: setCaps to "0"
- *      so any in-process CapEnforcer references see a wiped state
- *      immediately, before the file delete in step 3 lands).
- *   3. `burner_caps.json` itself is deleted. This is the gate-correctness
- *      step: SeekerClawService's periodic sweep used to gate on
- *      `burner_caps.json.exists()` as a proxy for "configured" — that
- *      proxy was wrong because zeroed-caps left the file present. The
- *      service now gates on the burner KEY file (the real ground truth),
- *      but we delete the caps file too so a future re-import starts from
- *      true defaults (0.05 / 0.5 SOL, 5 / 50 USDC) instead of zeros.
- *
- * Persisting state intentionally NOT cleared by wipe:
- *   - Jupiter ownership map (`jupiter_owner_<orderId>`): orders the
- *     burner created on-chain still exist after wipe; the cancel-tool
- *     needs the ownership map to route those cancels to the right
- *     wallet authority. Wiping it would orphan those orders. (The keys
- *     to actually authorize a cancel are gone, so this is purely
- *     informational at that point — but the metadata helps the agent
- *     give the user an honest "you can't cancel that, the burner that
- *     created it has been wiped" instead of silently routing to main.)
+ * The screen mode from the spending record's state first, the key second. Today's v2.4.0 code
+ * chose on `pubkey` alone, which mid-wipe showed the empty "Set up burner" screen.
  */
-private suspend fun wipeBurner(
-    context: Context,
-    keyVault: EncryptedPrefsKeyVault,
-    capEnforcer: CapEnforcer,
+private fun screenMode(pubkey: String?, status: CapEnforcer.CapStatus?): ScreenMode {
+    val s = status ?: return ScreenMode.UNAVAILABLE
+    return when (s.ledger) {
+        CapEnforcer.LedgerStatus.UNREADABLE -> ScreenMode.UNREADABLE
+        CapEnforcer.LedgerStatus.RECORD_MISSING -> ScreenMode.RECORD_MISSING
+        CapEnforcer.LedgerStatus.RETIRED -> ScreenMode.RETIRED
+        CapEnforcer.LedgerStatus.UNAVAILABLE -> ScreenMode.UNAVAILABLE
+        CapEnforcer.LedgerStatus.LIFECYCLE_INCOMPLETE ->
+            if (s.lifecycle == BurnerCapsState.Lifecycle.WIPING) ScreenMode.WIPE_INCOMPLETE else ScreenMode.IMPORT_INCOMPLETE
+        else -> if (pubkey != null) ScreenMode.CONFIGURED else ScreenMode.EMPTY
+    }
+}
+
+/** User-facing text for a lifecycle outcome. */
+private fun lifecycleMessage(r: BurnerWalletLifecycle.Result, okMsg: String): String = when (r) {
+    BurnerWalletLifecycle.Result.Ok -> okMsg
+    BurnerWalletLifecycle.Result.Busy -> "Another burner operation is running. Try again."
+    is BurnerWalletLifecycle.Result.Refused -> when (r.reason) {
+        BurnerWalletLifecycle.Reasons.WIPE_INCOMPLETE -> "Finish the wipe before importing a key"
+        BurnerWalletLifecycle.Reasons.RETIRED_KEY -> "This key was retired and can't be imported again. Use a different key."
+        BurnerWalletLifecycle.Reasons.STALE -> "The burner changed since this screen loaded. Check it and try again."
+        BurnerWalletLifecycle.Reasons.KEY_UNREADABLE ->
+            "The burner key can't be read, so a new spending record can't be tied to it. Wipe the burner instead."
+        BurnerWalletLifecycle.Reasons.RETIRED_KEY_UNKNOWN ->
+            "The retired key couldn't be identified, so no key can be imported until it is removed. Tap Finish wipe."
+        BurnerWalletLifecycle.Reasons.RECORD_MISSING -> "The spending record is missing: start a new record or wipe first"
+        BurnerWalletLifecycle.Reasons.LEDGER_UNREADABLE -> "The spending record is unreadable: reset it or wipe first"
+        else -> "Not done (${r.reason}). Try again."
+    }
+    is BurnerWalletLifecycle.Result.Failed -> when {
+        r.code == "wipe_unconfirmed" ->
+            "Wipe incomplete: the key could not be confirmed removed. Nothing will sign. Tap Finish wipe."
+        r.stage == "key" -> "Saving the key failed. Nothing will sign until you import it again or wipe."
+        else -> "Not finished: the change could not be confirmed on storage. Try again."
+    }
+}
+
+@Composable
+private fun RecoveryCard(
+    title: String,
+    body: String,
+    enabled: Boolean,
+    actions: List<Pair<String, () -> Unit>>,
 ) {
-    withContext(Dispatchers.IO) {
-        try {
-            keyVault.wipe(BURNER_ID)
-        } catch (_: Exception) {
-            // Best-effort — even if wipe surface-fails, the file is
-            // overwritten by KeyVault.wipe().
-        }
-        // Zero cap configuration so any in-process CapEnforcer reference
-        // sees a wiped state immediately. The file delete below replaces
-        // this from a future re-import's perspective, but the in-memory
-        // CrossProcessStore still has the zeroed values until the next
-        // file change is observed.
-        try {
-            capEnforcer.setCaps(
-                capPerTxSol = "0",
-                capPerTxUsdc = "0",
-                capDailySol = "0",
-                capDailyUsdc = "0",
-            )
-        } catch (_: Exception) {
-            // Same — best-effort cleanup.
-        }
-        // Delete the caps file itself so post-wipe state is
-        // indistinguishable from "burner never configured". This is the
-        // cleanup step that lets a future re-import seed defaults from
-        // BurnerCapsState() instead of inheriting the zeroed values.
-        try {
-            val capsFile = java.io.File(
-                context.applicationContext.filesDir,
-                com.seekerclaw.app.data.caps.BurnerCapsState.FILE_NAME,
-            )
-            if (capsFile.exists()) capsFile.delete()
-            // Also wipe any leftover .tmp from an interrupted store —
-            // matches the defensive cleanup in EncryptedPrefsKeyVault.wipe.
-            val tmp = java.io.File(capsFile.parentFile, "${capsFile.name}.tmp")
-            if (tmp.exists()) tmp.delete()
-        } catch (_: Exception) {
-            // Best-effort. If the file delete fails (e.g., locked by
-            // another reader), the next setCaps call will rewrite it
-            // from the zeroed in-memory state — degraded but safe.
+    CardSurface {
+        InCardLabel(title)
+        Spacer(Modifier.height(Spacing.sm))
+        Text(
+            text = body,
+            fontFamily = RethinkSans,
+            fontSize = 12.sp,
+            color = SeekerClawColors.TextDim,
+            lineHeight = 17.sp,
+        )
+        actions.forEachIndexed { i, (label, onClick) ->
+            Spacer(Modifier.height(Spacing.md))
+            if (i == 0) {
+                PrimaryButton(onClick = onClick, label = label, modifier = Modifier.fillMaxWidth(), enabled = enabled)
+            } else {
+                SecondaryButton(onClick = onClick, label = label, modifier = Modifier.fillMaxWidth(), enabled = enabled)
+            }
         }
     }
-    Toast.makeText(context, "Burner wiped", Toast.LENGTH_SHORT).show()
+}
+
+/** The Wipe action in a recovery mode, behind the usual confirmation. */
+@Composable
+private fun RecoveryWipe(pubkey: String?, enabled: Boolean, onWipe: () -> Unit) {
+    CardSurface {
+        DangerZoneSection(
+            burnerAddress = pubkey ?: "(key unreadable)",
+            onWipeClick = onWipe,
+            enabled = enabled,
+        )
+    }
+}
+
+/** "Spending enabled at 00:00 UTC", shown after a spending-record reset (C3). */
+@Composable
+private fun RecoveryHoldBanner(untilMs: Long) {
+    val shape = RoundedCornerShape(SeekerClawColors.CornerRadius)
+    val time = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'")
+        .withZone(java.time.ZoneOffset.UTC)
+        .format(java.time.Instant.ofEpochMilli(untilMs))
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(SeekerClawColors.Warning.copy(alpha = 0.10f), shape)
+            .padding(Spacing.md),
+    ) {
+        Text(
+            text = "Burner spending is enabled at $time. Caps you save now apply from then.",
+            fontFamily = RethinkSans,
+            fontSize = 12.sp,
+            color = SeekerClawColors.TextPrimary,
+            lineHeight = 17.sp,
+        )
+    }
+}
+
+@Composable
+private fun RecordResetDialog(
+    title: String,
+    pubkey: String?,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = title,
+                fontFamily = RethinkSans,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+                color = SeekerClawColors.TextPrimary,
+            )
+        },
+        text = {
+            Column {
+                Text(
+                    text = "Caps go to 0 and burner spending stays off until 00:00 UTC, so a lost record " +
+                        "never hands out a second full day's budget. The key is kept. To remove the key " +
+                        "instead, cancel and use Wipe.",
+                    fontFamily = RethinkSans,
+                    fontSize = 13.sp,
+                    color = SeekerClawColors.TextSecondary,
+                    lineHeight = 20.sp,
+                )
+                Spacer(Modifier.height(Spacing.md))
+                Text(
+                    text = "Burner address",
+                    fontFamily = RethinkSans,
+                    fontSize = 11.sp,
+                    color = SeekerClawColors.TextDim,
+                )
+                Text(
+                    text = pubkey ?: "(key unreadable)",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    color = SeekerClawColors.TextPrimary,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text("Reset", fontFamily = RethinkSans, fontWeight = FontWeight.Bold, color = SeekerClawColors.Error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", fontFamily = RethinkSans, color = SeekerClawColors.TextSecondary)
+            }
+        },
+        containerColor = SeekerClawColors.Surface,
+        shape = RoundedCornerShape(SeekerClawColors.CornerRadius),
+    )
 }

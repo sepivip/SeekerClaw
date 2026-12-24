@@ -14,6 +14,7 @@ const { MainWallet } = require('./main-wallet');
 const { androidBridgeCall } = require('../bridge');
 const { routeFor } = require('../caps/preflight');
 const { V1_STATIC_CONFIRM, SOLANA_WRITE_TOOLS, JUPITER_CANCEL_TOOLS } = require('../confirmation/policy');
+const { classifyBurnerStatus } = require('./ledger-state');
 
 // BAT-582 R1: tools whose confirmation policy reads burner-status state.
 // For any tool NOT in this set the policy hook returns 'none' or a
@@ -104,16 +105,23 @@ function getWallet(role) {
  *
  * Shape — every field optional except burnerConfigured:
  *   {
- *     burnerConfigured: bool,
+ *     burnerConfigured: bool,      // effective: ledger ok AND key decrypts
+ *     ledger?: string,             // BAT-1735: ok | unreadable | lifecycle_incomplete |
+ *                                  //   record_missing | recovery_hold | retired | unavailable
+ *     ledgerBlockReason?: string|null, // BAT-1735: set → burner spends STOP (never main)
+ *     spendBlockedUntilMs?: number|null,
  *     routingDecision?: "burner" | "main",
  *     underCap?: bool,
+ *     routeReason?: string,        // routeFor's reason (no_capped_principal, over-cap, ledger…)
  *     creatorRole?: "burner" | "main" | "unknown",
  *     burnerCaps?: { capPerTxSol, capDailySol, capPerTxUsdc, capDailyUsdc },
  *     burnerSpentToday?: { spentTodaySol, spentTodayUsdc },
  *   }
  *
- * Defensive: every bridge call is guarded — failures degrade to
- * burnerConfigured=false (the v1.0 baseline). NEVER throws.
+ * Defensive: every bridge call is guarded. NEVER throws.
+ * BAT-1735: a failed status call is NOT burnerConfigured=false-and-proceed:
+ * it sets ledger='unavailable' + ledgerBlockReason='bridge_unreachable', and
+ * the gate stops burner spends on it (contract v2.2 §2, Codex G3).
  */
 async function getWalletState(toolName, args) {
     const state = { burnerConfigured: false };
@@ -165,8 +173,17 @@ async function getWalletState(toolName, args) {
         status = await androidBridgeCall('/burner/status', {}, 5000);
     } catch (_) { status = null; }
 
+    // BAT-1735: ledger FIRST. `configured` only says the key decrypts; it is
+    // false mid-Wipe / mid-Import, which pre-fix read as "no burner" → main.
+    const ls = classifyBurnerStatus(status);
+    state.ledger = ls.ledger;
+    state.ledgerBlockReason = ls.blockReason;
+    state.spendBlockedUntilMs = ls.spendBlockedUntilMs;
+    state.burnerConfigured = ls.configured;
+
+    // Caps are still surfaced whenever the key decrypts (even on a blocked
+    // ledger) so wallet_set_caps can see — and block — a visible raise.
     if (status && !status.error && status.configured) {
-        state.burnerConfigured = true;
         state.burnerCaps = {
             capPerTxSol:  String(status.capPerTxSol  || '0'),
             capDailySol:  String(status.capDailySol  || '0'),
@@ -194,18 +211,30 @@ async function getWalletState(toolName, args) {
         // mis-classified burner/over-cap and BLOCKED before the handler can force
         // main. Scoped to this tool — solana_send/solana_swap keep their existing
         // cap-based gate (their own handlers already force main for source='main').
+        //
+        // BAT-1735: this explicit selection is the one route to main that a
+        // blocked ledger leaves open (the gate confirms it naming "Main wallet").
         if (toolName === 'solana_send_token' && args && args.source === 'main') {
             state.routingDecision = 'main';
             state.underCap = true;
+            state.routeReason = 'explicit_main';
         } else {
             try {
                 const route = await routeFor(toolName, args || {}, status);
                 state.routingDecision = route.routingDecision;
                 state.underCap = route.underCap;
+                state.routeReason = route.reason;
             } catch (_) {
-                // Defensive: routing failure → conservative confirm path
-                state.routingDecision = 'main';
-                state.underCap = true;
+                // Defensive: routing failure → STOP (BAT-1735). Pre-fix this
+                // degraded to routing='main' + confirm; an unknown routing state
+                // must not become a main-wallet route for a burner spend.
+                state.routingDecision = 'burner';
+                state.underCap = false;
+                state.routeReason = 'routing_failed';
+                if (!state.ledgerBlockReason) {
+                    state.ledgerBlockReason = 'ledger_unavailable';
+                    state.ledger = 'unavailable';
+                }
             }
         }
     }

@@ -49,9 +49,19 @@ class CapEnforcerTest {
             serializer = BurnerCapsState.serializer(),
             initial = BurnerCapsState(),
         )
+        // BAT-1735: a burner's ledger exists from its first import; a missing ledger refuses
+        // every write. Start each test from an active, zero-cap record.
+        store.writeVerified(ACTIVE_EMPTY)
         val ledger = ReservationLedger(store)
         val enforcer = CapEnforcer(ledger = ledger, clock = clock)
         return Pair(enforcer, ledger)
+    }
+
+    private companion object {
+        val ACTIVE_EMPTY = BurnerCapsState(
+            generation = "gen-test",
+            lifecycle = BurnerCapsState.Lifecycle.ACTIVE,
+        )
     }
 
     private suspend fun seedCaps(
@@ -170,7 +180,7 @@ class CapEnforcerTest {
         // Advance clock past TTL
         now += 70_000
         val released = enforcer.sweepStale()
-        assertEquals(2, released)
+        assertEquals(CapEnforcer.SweepResult.Swept(2), released)
         assertTrue(ledger.snapshot().pending.isEmpty())
         // Spent unchanged — sweep doesn't promote to spend
         assertEquals("0", ledger.snapshot().spentSol)
@@ -184,7 +194,7 @@ class CapEnforcerTest {
         seedCaps(enforcer, perTxSol = "100000000", dailySol = "200000000")
         enforcer.reserve("burner.daily.sol", BigInteger("10000000"), ttlMs = 60_000)
         now += 30_000  // halfway through TTL
-        assertEquals(0, enforcer.sweepStale())
+        assertEquals(CapEnforcer.SweepResult.Swept(0), enforcer.sweepStale())
         assertEquals(1, ledger.snapshot().pending.size)
     }
 
@@ -230,9 +240,9 @@ class CapEnforcerTest {
     @Test
     fun `setCaps rejects malformed atomic strings`() = runBlocking {
         val (enforcer, _) = makeEnforcer()
-        assertFalse(enforcer.setCaps(capPerTxSol = "not-a-number"))
-        assertFalse(enforcer.setCaps(capPerTxSol = "-100"))
-        assertTrue(enforcer.setCaps(capPerTxSol = "1000"))
+        assertEquals(CapEnforcer.CapsResult.Invalid, enforcer.setCaps(capPerTxSol = "not-a-number"))
+        assertEquals(CapEnforcer.CapsResult.Invalid, enforcer.setCaps(capPerTxSol = "-100"))
+        assertEquals(CapEnforcer.CapsResult.Saved, enforcer.setCaps(capPerTxSol = "1000"))
     }
 
     // --- BAT-582 R2: lookupReservation ---
@@ -334,18 +344,25 @@ class CapEnforcerTest {
             serializer = BurnerCapsState.serializer(),
             initial = BurnerCapsState(),
         )
-        val ledger = ReservationLedger(store)
-        ledger.add(
-            ReservationLedger.Reservation(
-                id = "stale-1",
-                name = "burner.daily.sol",
-                atomicAmount = BigInteger("1000"),
-                createdAtMs = now,
-                expiresAtMs = now + 100,
-            )
+        store.writeVerified(
+            ACTIVE_EMPTY.copy(
+                pending = listOf(
+                    PendingReservation(
+                        id = "stale-1",
+                        name = "burner.daily.sol",
+                        atomicAmount = "1000",
+                        createdAtMs = now,
+                        expiresAtMs = now + 100,
+                        signed = false,
+                        generation = "gen-test",
+                    ),
+                ),
+            ),
         )
+        val ledger = ReservationLedger(store)
+        val enforcer = CapEnforcer(ledger = ledger, clock = { now })
         now += 200
-        assertEquals(1, ledger.sweepStale(now))
+        assertEquals(CapEnforcer.SweepResult.Swept(1), enforcer.sweepStale())
         assertTrue(ledger.snapshot().pending.isEmpty())
     }
 }

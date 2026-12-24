@@ -72,9 +72,11 @@ jobs:
             agent-pay-post \
             agent-pay-preflight-balance \
             burner-cancel-zero-amount \
+            burner-ledger-fail-closed \
             burner-signer \
             burner-signer-simulator \
             caps-preflight \
+            ledger-state \
             confirmation-policy \
             confirmation-policy-burner \
             confirmation-buttons-guard \

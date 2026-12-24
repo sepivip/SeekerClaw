@@ -52,7 +52,20 @@ const { getWallet } = require('./index');
 const { routeFor } = require('../caps/preflight');
 const { androidBridgeCall } = require('../bridge');
 const { CAP_RAISE_HINT } = require('./cap-hint');
+const { isBridgeLedgerError, isStatusBlockReason, ledgerMessage } = require('./ledger-state');
 const { log } = require('../config');
+
+// BAT-1735: a bridge mutation refused for a ledger reason (ledger_busy, storage_failure,
+// ledger_unreadable, lifecycle_incomplete, record_missing, recovery_hold, wallet_reset,
+// reservation_already_signed) keeps its code and gets the repair / try-again message. None of these
+// is ever turned into a main-wallet route, and none of the messages mentions the main wallet.
+function _bridgeError(res, fallbackError, fallbackReason) {
+    const error = res && res.error ? res.error : fallbackError;
+    if (isBridgeLedgerError(error)) {
+        return { error, reason: ledgerMessage(error, res && res.spendBlockedUntilMs) };
+    }
+    return { error, reason: res && res.reason ? res.reason : fallbackReason };
+}
 
 /**
  * Route + sign + broadcast a tool's unsigned transaction through the
@@ -126,21 +139,43 @@ async function routeAndSign({ toolName, toolArgs, unsignedTxBase64, broadcastVia
             underCap: forceRouting.underCap !== undefined ? forceRouting.underCap : true,
             principalAtomic: forceRouting.principalAtomic !== undefined ? forceRouting.principalAtomic : null,
             capName: forceRouting.capName !== undefined ? forceRouting.capName : null,
+            // BAT-1735: keep the ledger stop the caller observed.
+            reason: forceRouting.reason,
+            ledgerBlocked: forceRouting.ledgerBlocked === true,
+            spendBlockedUntilMs: forceRouting.spendBlockedUntilMs,
         };
     } else {
         try {
             route = await routeFor(toolName, toolArgs || {});
         } catch (e) {
             log(`[${flowName}] routeFor failed: ${e.message}`, 'WARN');
-            // Defensive: degrade to main path so the user sees an MWA popup
-            // rather than a silent failure.
-            route = { routingDecision: 'main', underCap: true, principalAtomic: null, capName: null };
+            // BAT-1735: fail CLOSED. Pre-fix this degraded to the main wallet;
+            // an unknown routing state must not become a main-wallet route for
+            // what may be a burner spend.
+            return {
+                ok: false,
+                wallet: 'burner',
+                error: 'ledger_unavailable',
+                reason: ledgerMessage('ledger_unavailable'),
+            };
         }
     }
 
     // 2. Burner over-cap defensive — gate should have blocked, but if we
     // got here, refuse to spend.
+    //
+    // BAT-1735: a ledger stop (failed status read, or a ledger that is not
+    // ok/retired) passes its own code and repair step through — it is not an
+    // over-cap, and its message carries no main-wallet or cap-raise hint.
     if (route.routingDecision === 'burner' && route.underCap === false) {
+        if (route.ledgerBlocked === true || isStatusBlockReason(route.reason)) {
+            return {
+                ok: false,
+                wallet: 'burner',
+                error: route.reason,
+                reason: ledgerMessage(route.reason, route.spendBlockedUntilMs),
+            };
+        }
         return {
             ok: false,
             wallet: 'burner',
@@ -186,11 +221,13 @@ async function routeAndSign({ toolName, toolArgs, unsignedTxBase64, broadcastVia
     };
     const reserveRes = await androidBridgeCall('/burner/reserve', reserveBody, 5000);
     if (!reserveRes || reserveRes.error) {
+        // BAT-1735: ledger_busy → "try again"; ledger_unreadable /
+        // lifecycle_incomplete / record_missing / recovery_hold → repair step;
+        // storage_failure → try again. No main hint on any of them.
         return {
             ok: false,
             wallet: 'burner',
-            error: reserveRes && reserveRes.error ? reserveRes.error : 'reserve_failed',
-            reason: reserveRes && reserveRes.reason ? reserveRes.reason : 'bridge_unreachable',
+            ..._bridgeError(reserveRes, 'reserve_failed', 'bridge_unreachable'),
         };
     }
     const reservationId = reserveRes.reservationId;
@@ -217,11 +254,13 @@ async function routeAndSign({ toolName, toolArgs, unsignedTxBase64, broadcastVia
         const signed = await burner.signer().signTransaction(unsignedTxBase64, signOpts);
         if (!signed || signed.error) {
             await _release(reservationId, signed && signed.error ? signed.error : 'sign_failed');
+            // BAT-1735: wallet_reset / reservation_already_signed / ledger_busy /
+            // storage_failure / ledger_unreadable keep their code with a repair
+            // or try-again message.
             return {
                 ok: false,
                 wallet: 'burner',
-                error: signed && signed.error ? signed.error : 'sign_failed',
-                reason: signed && signed.reason ? signed.reason : 'signing failed',
+                ..._bridgeError(signed, 'sign_failed', 'signing failed'),
                 policyClass: signed && signed.policyClass,
             };
         }
@@ -265,10 +304,16 @@ async function routeAndSign({ toolName, toolArgs, unsignedTxBase64, broadcastVia
             ? broadcastResult.signature
             : null;
     try {
-        await androidBridgeCall('/burner/commit', {
+        const commitRes = await androidBridgeCall('/burner/commit', {
             reservationId,
             signature: commitSignature,
         }, 5000);
+        // BAT-1735: androidBridgeCall returns (never throws) an error body —
+        // ledger_busy / storage_failure / ledger_unreadable included. The tx is
+        // already broadcast, so the result is unchanged; the refusal is logged.
+        if (commitRes && commitRes.error) {
+            log(`[${flowName}] commit after successful broadcast refused: ${commitRes.error}`, 'WARN');
+        }
     } catch (e) {
         // Commit failure is logged but doesn't unwind a successful broadcast.
         // The Android-side TTL sweep will release the reservation eventually,
@@ -317,8 +362,7 @@ async function signCancelViaBurner({ unsignedTxBase64, broadcast, flowName = 'ca
         return {
             ok: false,
             wallet: 'burner',
-            error: reserveRes && reserveRes.error ? reserveRes.error : 'reserve_failed',
-            reason: reserveRes && reserveRes.reason ? reserveRes.reason : 'cancel reservation failed',
+            ..._bridgeError(reserveRes, 'reserve_failed', 'cancel reservation failed'),
         };
     }
     const reservationId = reserveRes.reservationId;
@@ -349,8 +393,7 @@ async function signCancelViaBurner({ unsignedTxBase64, broadcast, flowName = 'ca
             return {
                 ok: false,
                 wallet: 'burner',
-                error: signed && signed.error ? signed.error : 'sign_failed',
-                reason: signed && signed.reason ? signed.reason : 'signing failed',
+                ..._bridgeError(signed, 'sign_failed', 'signing failed'),
                 policyClass: signed && signed.policyClass,
             };
         }
@@ -400,7 +443,12 @@ async function signCancelViaBurner({ unsignedTxBase64, broadcast, flowName = 'ca
 async function _release(reservationId, reason) {
     if (!reservationId) return;
     try {
-        await androidBridgeCall('/burner/release', { reservationId, reason: String(reason || 'released') }, 5000);
+        const res = await androidBridgeCall('/burner/release', { reservationId, reason: String(reason || 'released') }, 5000);
+        // BAT-1735: a refusal (ledger_busy / storage_failure / ledger_unreadable) comes back as a
+        // body, not a throw. Nothing more to do here (TTL sweep), but it is no longer silent.
+        if (res && res.error) {
+            log(`[wallet/dispatch] release(${reservationId}) refused: ${res.error}`, 'WARN');
+        }
     } catch (e) {
         // Best-effort. Android's TTL sweep will reclaim a stuck reservation
         // after 60s if the release call itself failed.
@@ -489,9 +537,8 @@ async function _zeroCapReserveAny() {
     }
     return {
         ok: false,
-        error: (lastErr && lastErr.error) || 'reserve_failed',
-        reason: (lastErr && lastErr.reason)
-            || `zero-cap reservation failed against all candidate caps (${_ZERO_CAP_CANDIDATES.join(', ')})`,
+        ..._bridgeError(lastErr, 'reserve_failed',
+            `zero-cap reservation failed against all candidate caps (${_ZERO_CAP_CANDIDATES.join(', ')})`),
     };
 }
 
@@ -525,8 +572,7 @@ async function signZeroCapTxViaBurner({ unsignedTxBase64, flowName = 'zero-cap-s
             await _release(reservationId, signed && signed.error ? signed.error : 'sign_failed');
             return {
                 ok: false,
-                error: signed && signed.error ? signed.error : 'sign_failed',
-                reason: signed && signed.reason ? signed.reason : 'signing failed',
+                ..._bridgeError(signed, 'sign_failed', 'signing failed'),
                 policyClass: signed && signed.policyClass,
             };
         }
