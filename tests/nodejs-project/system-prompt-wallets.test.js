@@ -205,11 +205,19 @@ check('burner configured: prompt lists both Burner and Main with caps + network'
     // failure (tools/solana.js `_feeUnknown`), not a transaction that may have landed.
     const slippage = stable.split('\n').find((l) => l.startsWith('**Swap slippage'));
     assert.ok(slippage, 'must include the swap slippage paragraph');
-    const mayHaveLanded = slippage.split('. ').filter((x) => x.includes('may have landed'));
-    assert.ok(mayHaveLanded.length > 0 && !mayHaveLanded.some((x) => x.includes('priced')),
-        'an unpriced network fee must not be described as "may have landed"');
-    assert.ok(slippage.includes('That swap did NOT go through'),
+    // The whole exception, from its first words to the next topic, so a contradicting sentence
+    // added anywhere inside it fails.
+    const from = slippage.indexOf('One proven failure is not retried either:');
+    const to = slippage.indexOf('Say the tool retried automatically ONLY');
+    assert.ok(from > 0 && to > from, 'must include the unpriced-fee exception before the retry-claims rule');
+    const unpriced = slippage.slice(from, to);
+    assert.ok(unpriced.includes('could not be priced'), 'the exception must be about the unpriced network fee');
+    assert.ok(unpriced.includes('That swap did NOT go through'),
         'must say that the swap with an unpriced network fee did not go through');
+    assert.ok(!/\b(may|might|could) have landed\b/i.test(unpriced),
+        'an unpriced network fee must not be described as "may have landed"');
+    assert.ok(slippage.slice(0, from).includes('may have landed'),
+        'must keep the "may have landed" warning for the uncertain attempts');
 
     // SAB-AUDIT-v27 / payment-safety phrases — locked here so a future prompt
     // edit can't silently drop them. These are high-risk: dropping them

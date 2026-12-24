@@ -1173,7 +1173,7 @@ Also on the Logs screen, and needs action:
 - Android Keystore initialization failure (rare on Solana Seeker, more common on heavily customized OEM ROMs).
 - Filesystem permissions / SELinux denial under `filesDir/burner_keys/` (also rare).
 **Fix:**
-1. Tell the user: "The burner key looked valid but couldn't be saved to encrypted storage." The key wasn't the problem, so they don't need a different one, but it was NOT saved: it has to be imported again (step 4).
+1. Tell the user: "The burner key looked valid but couldn't be saved to encrypted storage." The key wasn't the problem, so they don't need a different one, but the save was not confirmed: it has to be imported again (step 4). The failure can also come from the check after the write, so don't say that no copy of the key is on the phone; importing again replaces it, and Wipe removes it.
 2. Check device storage: `android_storage` tool or Settings → Storage. Free space if under ~100 MB.
 3. Restart the app — Keystore alias may re-initialize cleanly on next start.
 4. Settings → Burner Wallet → "Import again": paste the same key (only there, never in chat). Until then nothing signs and burner spends are refused with `lifecycle_incomplete` (see "Burner spending stopped"). Importing again keeps today's spending.
