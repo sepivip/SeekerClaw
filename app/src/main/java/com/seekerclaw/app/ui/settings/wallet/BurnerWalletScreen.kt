@@ -35,10 +35,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.seekerclaw.app.config.ConfigManager
-import com.seekerclaw.app.data.caps.BurnerCapsState
 import com.seekerclaw.app.data.caps.CapEnforcer
 import com.seekerclaw.app.data.wallet.BurnerWalletLifecycle
 import com.seekerclaw.app.data.wallet.EncryptedPrefsKeyVault
+import com.seekerclaw.app.data.wallet.KeyFileState
 import com.seekerclaw.app.data.wallet.KeyImporter
 import com.seekerclaw.app.data.wallet.SolanaBalanceFetcher
 import com.seekerclaw.app.ui.components.ActionResult
@@ -139,6 +139,7 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
     // or after an explicit save).
     var pubkey by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf<CapEnforcer.CapStatus?>(null) }
+    var keyFile by remember { mutableStateOf(KeyFileState.UNKNOWN) }
     var loaded by remember { mutableStateOf(false) }
     // Bumped on save/wipe so the LaunchedEffect re-runs and reloads state.
     var refreshKey by remember { mutableStateOf(0) }
@@ -155,33 +156,31 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
         // address shown and the record a wipe is bound to (SeenRecord) belong together; if a
         // lifecycle op changed the record in between, read again. A record that never holds
         // still shows "status unavailable", which offers no destructive action.
-        val (pk, s) = withContext(Dispatchers.IO) {
+        val (pk, key, s) = withContext(Dispatchers.IO) {
             fun readStatus() = try {
                 capEnforcer.status()
             } catch (_: Exception) {
                 null
             }
-            var snapshot: Pair<String?, CapEnforcer.CapStatus?>? = null
+            var snapshot: Triple<String?, KeyFileState, CapEnforcer.CapStatus?>? = null
             repeat(3) {
                 if (snapshot != null) return@repeat
                 val before = readStatus()
-                val key = try {
+                val shownKey = try {
                     keyVault.getPubkey(BURNER_ID)
                 } catch (_: Exception) {
                     null
                 }
+                val file = capEnforcer.keyFileStateNow()
                 val after = readStatus()
-                if (before != null && after != null &&
-                    before.generation == after.generation &&
-                    before.lifecycle == after.lifecycle &&
-                    before.recordPresent == after.recordPresent
-                ) {
-                    snapshot = key to after
+                if (before != null && after != null && before.sameRecordAs(after)) {
+                    snapshot = Triple(shownKey, file, after)
                 }
             }
-            snapshot ?: (null to null)
+            snapshot ?: Triple(null, KeyFileState.UNKNOWN, null)
         }
         pubkey = pk
+        keyFile = key
         status = s
         loaded = true
     }
@@ -256,7 +255,7 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                     fontSize = 13.sp,
                     color = SeekerClawColors.TextDim,
                 )
-            } else when (screenMode(pubkey, status)) {
+            } else when (screenMode(pubkey, keyFile, status)) {
                 ScreenMode.EMPTY -> EmptyStateSection(
                     lifecycle = lifecycle,
                     onSaved = { refreshKey += 1 },
@@ -379,7 +378,7 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                 ScreenMode.UNAVAILABLE -> {
                     RecoveryCard(
                         title = "Burner status unavailable",
-                        body = "The burner's key or spending record could not be checked, or they don't " +
+                        body = "The burner's key or spending record could not be read, or they don't " +
                             "match (a spending record with no key). Nothing signs until this is resolved. " +
                             "Try again; if it persists, wipe the burner.",
                         enabled = !busy,
@@ -841,27 +840,6 @@ private fun parseOrToast(
 /* -------------------------------------------------------------------- */
 /* BAT-1735: lifecycle modes and recovery                               */
 /* -------------------------------------------------------------------- */
-
-private enum class ScreenMode {
-    EMPTY, CONFIGURED, WIPE_INCOMPLETE, IMPORT_INCOMPLETE, RECORD_MISSING, UNREADABLE, RETIRED, UNAVAILABLE,
-}
-
-/**
- * The screen mode from the spending record's state first, the key second. Today's v2.4.0 code
- * chose on `pubkey` alone, which mid-wipe showed the empty "Set up burner" screen.
- */
-private fun screenMode(pubkey: String?, status: CapEnforcer.CapStatus?): ScreenMode {
-    val s = status ?: return ScreenMode.UNAVAILABLE
-    return when (s.ledger) {
-        CapEnforcer.LedgerStatus.UNREADABLE -> ScreenMode.UNREADABLE
-        CapEnforcer.LedgerStatus.RECORD_MISSING -> ScreenMode.RECORD_MISSING
-        CapEnforcer.LedgerStatus.RETIRED -> ScreenMode.RETIRED
-        CapEnforcer.LedgerStatus.UNAVAILABLE -> ScreenMode.UNAVAILABLE
-        CapEnforcer.LedgerStatus.LIFECYCLE_INCOMPLETE ->
-            if (s.lifecycle == BurnerCapsState.Lifecycle.WIPING) ScreenMode.WIPE_INCOMPLETE else ScreenMode.IMPORT_INCOMPLETE
-        else -> if (pubkey != null) ScreenMode.CONFIGURED else ScreenMode.EMPTY
-    }
-}
 
 /** User-facing text for a lifecycle outcome. */
 private fun lifecycleMessage(r: BurnerWalletLifecycle.Result, okMsg: String): String = when (r) {

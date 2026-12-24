@@ -55,6 +55,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
   burner payments stop and Settings → Burner Wallet shows the repair step.
   Resetting the record sets the caps to 0 and pauses burner spending until
   00:00 UTC. (BAT-1735)
+- **A burner key that can't be read is shown as a problem.** Settings → Burner
+  Wallet says that the burner is unavailable and lets you try again or wipe it.
+  Before, it offered to set up a new burner. (BAT-1790)
+- **Old caps don't carry over to a new burner.** If spending caps were saved
+  while no burner key was imported, importing a key now starts with all caps at
+  0. Set them in Settings → Burner Wallet. (BAT-1790)
 - **Swaps retry only when it is safe.** The agent retries a burner swap only
   when Jupiter confirms that the last attempt failed on slippage. If the result
   is unclear, it asks you to check the wallet first. (BAT-1735)

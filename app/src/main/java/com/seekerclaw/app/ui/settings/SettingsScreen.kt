@@ -158,6 +158,10 @@ fun SettingsScreen(
     // The pubkey probe matches what BurnerWalletScreen itself gates on,
     // so the two surfaces stay in agreement.
     //
+    // BAT-1790: BurnerWalletScreen no longer renders empty for a key that
+    // is there but can't be read (it says so and offers Wipe), so that case
+    // now reads "Manage" here too: `burnerKeyUnreadable` below.
+    //
     // R-pr374-r1-2: remember a single keyVault instance; reused for the
     // initial probe AND the ON_RESUME refresh below, no reallocation
     // on each lifecycle event.
@@ -169,10 +173,10 @@ fun SettingsScreen(
     // Probe result: pubkey when burner is configured AND decryptable;
     // null otherwise. Drives both the button state (`burnerConfigured`
     // derived below) AND the optional Address row that mirrors the
-    // Main Wallet's. Single source of truth for the burner-configured
-    // signal.
+    // Main Wallet's.
     var burnerPubkey by remember { mutableStateOf<String?>(null) }
-    val burnerConfigured: Boolean = burnerPubkey != null
+    var burnerKeyUnreadable by remember { mutableStateOf(false) }
+    val burnerConfigured: Boolean = burnerPubkey != null || burnerKeyUnreadable
     // Bumped from ON_RESUME below to re-probe after the user returns
     // from BurnerWalletScreen (import / wipe flow). R-pr374-r2-2:
     // primitive IntState matches `mcpServerCount` and other counters
@@ -198,6 +202,9 @@ fun SettingsScreen(
             }
         }
         burnerPubkey = pk
+        burnerKeyUnreadable = pk == null && withContext(Dispatchers.IO) {
+            burnerKeyVault.isConfigured(BurnerBridgeEndpoints.BURNER_ID)
+        }
     }
 
     var autoStartOnBoot by remember {

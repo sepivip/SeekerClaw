@@ -87,7 +87,7 @@ function ledgerMessage(code, spendBlockedUntilMs) {
             return `The burner wallet's spending record was reset, so nothing was sent: burner spending resumes at 00:00 UTC${at ? ` (${at})` : ''}, and the reset set the caps to 0, so they must be set again in Settings → Burner Wallet.`;
         }
         case 'ledger_unavailable':
-            return 'Burner wallet status is unavailable right now, so nothing was sent. Try again in a moment.';
+            return 'Burner wallet status is unavailable right now, so nothing was sent. Try again in a moment; if it keeps happening, open Settings → Burner Wallet.';
         case STATUS_CALL_FAILED:
             return 'Burner wallet status could not be read (the app did not answer), so nothing was sent. Try again in a moment.';
         case 'ledger_busy':

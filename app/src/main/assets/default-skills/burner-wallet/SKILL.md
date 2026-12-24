@@ -70,7 +70,8 @@ If the burner's spending record can't be trusted, every burner spend is refused 
 | `record_missing` | Start new spending record (or Wipe) |
 | `lifecycle_incomplete` | Finish the wipe, or import the key again |
 | `recovery_hold` | Wait: spending resumes at 00:00 UTC. The reset set every cap to 0, so they also set their caps again |
-| `ledger_unavailable`, `bridge_unreachable`, `ledger_busy` | Nothing: try again in a moment |
+| `ledger_unavailable` | Nothing at first: try again in a moment. If it keeps happening: Try again there, or Wipe |
+| `bridge_unreachable`, `ledger_busy` | Nothing: try again in a moment |
 
 Full details: DIAGNOSTICS.md → "Burner spending stopped".
 

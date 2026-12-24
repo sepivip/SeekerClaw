@@ -41,7 +41,8 @@ import java.util.Arrays
  *   ledger. A failure leaves `wiping`, in which nothing signs.
  * - **Import**: 1. ledger → `importing` with a NEW generation (a first import creates the record
  *   with caps 0; a replacement keeps today's spend and every hold, so swapping keys never grants
- *   a fresh budget); 2. verified key store; 3. if still `importing` under that generation →
+ *   a fresh budget; over a v2.4.0 record that has no readable key the caps go to 0 in this same
+ *   write, BAT-1790); 2. verified key store; 3. if still `importing` under that generation →
  *   `active`. Refused while `wiping`, and for the pubkey of a retired key.
  * - **Retire**: only from `wiping` (key removal could not be confirmed) → `retired`, a terminal
  *   fence that never signs; routing treats it as no burner by the user's choice.
@@ -100,6 +101,13 @@ class BurnerWalletLifecycle internal constructor(
 
     private fun importLocked(expanded64: ByteArray, pubkey: String): Result {
         val gen = ReservationLedger.newGeneration()
+        // BAT-1790: whether the burner has a key that decrypts now. The vault lock is held, so no
+        // other lifecycle step can change it before the record step below uses it.
+        val hasReadableKey = try {
+            runBlocking { keyVault.getPubkey(BURNER_ID) } != null
+        } catch (_: Exception) {
+            false
+        }
         val step1 = ledger.transaction(clock) { read, now ->
             when (read) {
                 is Read.Unreadable -> Step(Change.None, Result.Refused(Reasons.LEDGER_UNREADABLE))
@@ -134,7 +142,10 @@ class BurnerWalletLifecycle internal constructor(
                         s.lifecycle == Lifecycle.RETIRED && s.retiredPubkey == null ->
                             Step(Change.None, Result.Refused(Reasons.RETIRED_KEY_UNKNOWN))
                         // Replacement (or re-import after a crash): keep spent and every hold.
-                        else -> Step(Change.Write(s.copy(generation = gen, lifecycle = Lifecycle.IMPORTING)), Result.Ok)
+                        else -> when (val kept = keptOnImport(s, hasReadableKey)) {
+                            null -> Step(Change.None, Result.Refused(Reasons.KEY_STATE_UNKNOWN))
+                            else -> Step(Change.Write(kept.copy(generation = gen, lifecycle = Lifecycle.IMPORTING)), Result.Ok)
+                        }
                     }
                 }
             }
@@ -169,6 +180,25 @@ class BurnerWalletLifecycle internal constructor(
         var step3 = activate()
         if (step3 is TxResult.Unconfirmed) step3 = activate()
         return unlessOk(step3, "activate") ?: Result.Ok
+    }
+
+    /**
+     * What an import keeps of the record [s] it replaces: today's spend, every hold, and the caps.
+     *
+     * BAT-1790: a v2.4.0 record keeps its caps only when the burner's key is there and decrypts.
+     * v2.4.0 and older took caps from chat with no burner, so without that key they are not limits
+     * the user set for this burner, and they must not become live. They go to 0 in the import's
+     * first durable write, so an interrupted import can't bring them back either. Null when the key
+     * file can't be checked: the import is refused and nothing changes.
+     */
+    private fun keptOnImport(s: BurnerCapsState, hasReadableKey: Boolean): BurnerCapsState? {
+        if (!s.isLegacy) return s
+        val key = keyFileState()
+        return when {
+            key == KeyFileState.UNKNOWN -> null
+            key == KeyFileState.PRESENT && hasReadableKey -> s
+            else -> s.copy(capPerTxSol = "0", capPerTxUsdc = "0", capDailySol = "0", capDailyUsdc = "0")
+        }
     }
 
     /**
