@@ -493,7 +493,7 @@ const _defaultModel = PROVIDER === 'openai' ? 'gpt-6.2-sol'
     : PROVIDER === 'openrouter' ? 'anthropic/claude-sonnet-4-6'
     : PROVIDER === 'custom' ? ''
     : PROVIDER === 'xai' ? 'grok-4.6'
-    : 'claude-opus-5-5';
+    : 'claude-opus-5-6';
 // BAT-513: model resolves from runtime_state.json first, then
 // config.json, then the per-provider safe default. The agent_settings.json
 // overlay path (resolveActiveModel) still applies AFTER this for live

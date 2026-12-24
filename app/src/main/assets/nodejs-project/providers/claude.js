@@ -32,10 +32,13 @@ const MIN_THINKING_TURN = 2048;
 
 // BAT-1664 — preserved thinking. A thinking block's signature is bound to
 // the exact request prefix (system + tools + every earlier message) that
-// produced it, and to the model. Newer models (claude-fable-5-1 for accounts
-// created on/after 2026-08-31, and later) ENFORCE that binding: replaying a
-// block whose prefix changed is a 400 `Invalid \`signature\` in \`thinking\`
-// block`. Three defences live in this adapter:
+// produced it, and to the model. Newer models ENFORCE that binding (the 5.6
+// models and claude-fable-5-2 on every API-key account, though a setup_token
+// request without the control was still accepted on 2026-12-23;
+// claude-fable-5-1 and the 5.5 models for accounts created on/after
+// 2026-08-31): replaying a block whose prefix changed is a 400
+// `Invalid \`signature\` in \`thinking\` block`. Three defences live in this
+// adapter:
 //
 //   C1 — current-turn-only replay. Only assistant messages AFTER this turn's
 //        anchor (the user message that started the turn, passed by identity
@@ -454,8 +457,8 @@ function formatTools(tools) {
  * no `requestOptions` continue to emit no `thinking` — additive change.
  *
  * BAT-1664: what "off" means depends on the model. Omitting `thinking`
- * does NOT stop a model that thinks by default: Fable 5.x, Opus 5/5.5 and
- * Sonnet 5.5 run adaptive when the field is absent. So the off / heartbeat /
+ * does NOT stop a model that thinks by default: Fable 5.x, Opus 5/5.5/5.6,
+ * Sonnet 5/5.5/5.6 and Haiku 5.5 run adaptive when the field is absent. So the off / heartbeat /
  * toggle-off paths below are "app does not ASK for thinking", not "model
  * does not think". For registry-flagged models (`thinkingBinding: true`)
  * whose emitted messages carry thinking, ai.js sets `bindThinking` and this

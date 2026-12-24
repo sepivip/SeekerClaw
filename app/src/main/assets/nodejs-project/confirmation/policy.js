@@ -121,6 +121,10 @@ function _mainWalletConfirm() {
     return { policy: 'confirm', wallet: 'main' };
 }
 
+// BAT-1735: the shared input-error text (caps/amount.js is pure; caps/preflight.js can't be
+// required here, it already requires this module).
+const { INVALID_AMOUNT_MESSAGE } = require('../caps/amount');
+
 // Jupiter cancel tools route by creator-role (ownership-gated).
 const JUPITER_CANCEL_TOOLS = new Set([
     'jupiter_trigger_cancel',
@@ -541,6 +545,16 @@ function getConfirmationPolicy(toolName, args, walletState) {
             };
         }
 
+        // BAT-1735 (Codex decision 2): a SOL / USDC amount that can't be read exactly is an input
+        // error, not an over-cap and not a main route: refused before any confirmation, burner or
+        // not (routeFor reports it ahead of `burner_not_configured`), with no cap-raise or
+        // main-wallet hint. An explicit main selection keeps its confirmation (the handler then
+        // refuses the amount itself).
+        if (ws.routeReason === 'invalid_amount') {
+            if (_isExplicitMainSelection(toolName, a)) return _mainWalletConfirm();
+            return { policy: 'block', reason: 'invalid_amount', message: INVALID_AMOUNT_MESSAGE };
+        }
+
         // Burner not configured (ledger ok, no key) or retired → fall through
         // to v1.0 static behavior (always confirm).
         if (!burnerConfigured) {
@@ -567,6 +581,7 @@ function getConfirmationPolicy(toolName, args, walletState) {
         if (ws.underCap === true) {
             return 'none';
         }
+
         // Over cap — agent must EITHER raise the cap OR opt into main wallet
         // fallback by passing _allowMainFallback: true (then this branch
         // re-enters with routing='main' and returns confirm).

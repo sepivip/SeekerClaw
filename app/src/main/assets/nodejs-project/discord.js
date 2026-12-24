@@ -32,7 +32,20 @@ let onMessageCallback = null;
 let reconnectAttempts = 0;
 let stopped = false; // True after stop() — prevents reconnect
 let reconnectTimer = null; // Track reconnect timer for cleanup (S-NEW-4)
-let ownerDmChannelId = null; // Cached DM channel ID for proactive messaging
+// The owner's DM channel, for proactive messages (heartbeat, scheduled tasks, back-online).
+// BAT-1784: it has exactly two writers — a successful open for DISCORD_OWNER_ID (openOwnerDm)
+// and noteOwnerChat(), which handleMessage() calls only after the owner gate. A DM from anyone
+// else never sets it, and while it is unknown proactive senders skip rather than guess.
+let ownerDmChannelId = null;
+let ownerDmOpenInFlight = false; // one open request at a time
+let ownerDmOpenStartedAt = 0;    // when that request was sent
+let ownerDmFollowUp = false;     // a READY/RESUMED arrived while that request was in flight
+let ownerDmGeneration = 0;       // bumped by start()/stop(): a completion from before is stale
+const SNOWFLAKE = /^\d{1,25}$/;
+// The open request times out after 10 s, but a connection that drops mid-response can leave its
+// promise unsettled (http.js has no response 'aborted' handler). A request still in flight after
+// this long is treated as lost the next time a READY/RESUMED asks for an open.
+const OWNER_DM_OPEN_STALE_MS = 15000;
 const MAX_RECONNECT_DELAY = 30000;
 
 // ── Gateway Connection ──────────────────────────────────────────────────────
@@ -148,10 +161,13 @@ function handleDispatch(event, data) {
             sessionId = data.session_id;
             resumeGatewayUrl = data.resume_gateway_url;
             log(`[Discord] Ready — session ${sessionId}, user ${data.user?.username}`, 'INFO');
+            // The gateway is reachable again: retry the owner's DM if a startup open failed.
+            openOwnerDm('ready');
             break;
 
         case 'RESUMED':
             log('[Discord] Session resumed successfully', 'INFO');
+            openOwnerDm('resumed');
             break;
 
         case 'MESSAGE_CREATE':
@@ -172,10 +188,9 @@ function handleMessageCreate(msg) {
     const senderId = msg.author?.id;
     if (!senderId) return;
 
-    // Cache DM channel ID for proactive messaging (heartbeat, cron)
-    if (!ownerDmChannelId) ownerDmChannelId = msg.channel_id;
-
-    // Owner gating is handled in message-handler.js (I-NEW-2: removed duplicate gate)
+    // Owner gating is handled in message-handler.js (I-NEW-2: removed duplicate gate). The owner's
+    // DM channel is learned there too, after the gate (noteOwnerChat), never from an inbound DM
+    // here: this runs for anyone who can DM the bot (BAT-1784).
 
     // Normalize to channel-agnostic shape (PR 1 contract)
     const attachment = msg.attachments?.[0];
@@ -381,33 +396,95 @@ function start(onMessage, onReaction) {
         throw new Error('Discord channel requires the ws package but it is not installed');
     }
     stopped = false;
+    resetOwnerDmOpen();
     onMessageCallback = onMessage;
     connect();
 
     // Proactive DM channel open — needed for heartbeat/cron to send before first user message
-    if (DISCORD_OWNER_ID) {
-        const body = JSON.stringify({ recipient_id: DISCORD_OWNER_ID });
-        httpRequest({
-            hostname: DISCORD_API_HOST,
-            path: `${API_BASE}/users/@me/channels`,
-            method: 'POST',
-            headers: restHeaders('application/json'),
-            timeout: 10000,
-        }, body).then(res => {
-            if (res.data?.id) {
-                ownerDmChannelId = res.data.id;
-                log(`[Discord] DM channel opened: ${ownerDmChannelId}`, 'DEBUG');
-            }
-        }).catch(e => {
-            log(`[Discord] DM channel open failed: ${e.message}`, 'WARN');
-        });
-    }
+    openOwnerDm('start');
 
     log('[Discord] Channel started', 'INFO');
 }
 
+/** Forgets any open request in flight; its completion is then stale and ignored. */
+function resetOwnerDmOpen() {
+    ownerDmGeneration++;
+    ownerDmOpenInFlight = false;
+    ownerDmFollowUp = false;
+}
+
+/**
+ * Opens (or fetches) the DM channel with DISCORD_OWNER_ID. Runs at start() and again on each
+ * gateway READY / RESUMED while the channel is still unknown. One request at a time: a
+ * READY/RESUMED that arrives meanwhile is coalesced into ONE follow-up, sent only if the request
+ * fails and the channel is still unknown (not after success, an owner-DM repair, or stop()).
+ * No timers. A late or stale completion never replaces a channel already known.
+ */
+function openOwnerDm(trigger) {
+    if (stopped || !DISCORD_OWNER_ID || ownerDmChannelId) return;
+    if (ownerDmOpenInFlight) {
+        if (Date.now() - ownerDmOpenStartedAt < OWNER_DM_OPEN_STALE_MS) {
+            ownerDmFollowUp = true;
+            return;
+        }
+        // That request never settled: forget it (its completion is now stale) and send a new one.
+        log(`[Discord] DM channel open never finished; sending a new one (${trigger})`, 'DEBUG');
+        resetOwnerDmOpen();
+    }
+    ownerDmOpenInFlight = true;
+    ownerDmOpenStartedAt = Date.now();
+    ownerDmFollowUp = false;
+    const generation = ownerDmGeneration;
+    const body = JSON.stringify({ recipient_id: DISCORD_OWNER_ID });
+    httpRequest({
+        hostname: DISCORD_API_HOST,
+        path: `${API_BASE}/users/@me/channels`,
+        method: 'POST',
+        headers: restHeaders('application/json'),
+        timeout: 10000,
+    }, body).then((res) => {
+        if (generation !== ownerDmGeneration) return;
+        const status = res && res.status;
+        const id = res && res.data && res.data.id;
+        if (status >= 200 && status < 300 && typeof id === 'string' && SNOWFLAKE.test(id)) {
+            if (!ownerDmChannelId) {
+                ownerDmChannelId = id;
+                log(`[Discord] DM channel opened: ${ownerDmChannelId}`, 'DEBUG');
+            }
+            return;
+        }
+        if (ownerDmChannelId) return; // the owner's DM was learned meanwhile: nothing failed
+        const detail = status >= 200 && status < 300 ? `HTTP ${status} without a channel id` : `HTTP ${status}`;
+        log(`[Discord] DM channel open failed: ${detail} (${trigger})`, 'WARN');
+    }, (e) => {
+        if (generation !== ownerDmGeneration || ownerDmChannelId) return;
+        log(`[Discord] DM channel open failed: ${e && e.message} (${trigger})`, 'WARN');
+    }).catch(() => {
+        // Reached only if a handler above threw (e.g. log itself); nothing to add, but the
+        // in-flight state must still be released below or later opens would be blocked.
+    }).then(() => {
+        if (generation !== ownerDmGeneration) return;
+        ownerDmOpenInFlight = false;
+        const again = ownerDmFollowUp;
+        ownerDmFollowUp = false;
+        if (again) openOwnerDm(`${trigger}, then a reconnect`);
+    });
+}
+
+/**
+ * Records the owner's DM channel. handleMessage() calls this (through channel.js) only after a
+ * message has passed the owner gate, so the channel is the owner's, including right after a
+ * fresh owner claim. Ignores anything that is not a channel id.
+ */
+function noteOwnerChat(chatId) {
+    if (typeof chatId !== 'string' || !SNOWFLAKE.test(chatId)) return;
+    ownerDmChannelId = chatId;
+    ownerDmFollowUp = false;
+}
+
 function stop() {
     stopped = true;
+    resetOwnerDmOpen();
     stopHeartbeat();
     // Clear reconnect timer to prevent ghost reconnects (S-NEW-4)
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
@@ -549,7 +626,8 @@ async function deleteMsg(chatId, messageId) {
 
 /**
  * Get the DM channel ID for proactive messaging (heartbeat, cron).
- * Returns the cached DM channel ID opened at start() or from first message.
+ * Returns the owner's DM channel: opened for DISCORD_OWNER_ID, or learned from a message that
+ * passed the owner gate. null while unknown — callers skip the send.
  */
 function getOwnerChatId() {
     return ownerDmChannelId;
@@ -580,5 +658,6 @@ module.exports = {
     editMessage,
     deleteMessage: deleteMsg,
     getOwnerChatId,
+    noteOwnerChat,
     createStatusReactionController,
 };

@@ -35,8 +35,9 @@ import java.math.BigInteger
  * @property spentUsdc committed USDC spend (atomic) inside [windowStartMs].
  * @property pending in-flight reservations (not yet committed). Each
  *           reservation is also counted toward cap math while it's
- *           pending, then promoted to spent on commit, dropped on
- *           release or expiry.
+ *           pending, then promoted to spent on commit. On release or
+ *           expiry (BAT-1735) a SIGNED one is promoted to spent too, and
+ *           only an unsigned (or zero-amount) one is dropped.
  * @property generation BAT-1735: a random id, fresh for every key import or replacement and
  *           every spending-record reset. Null only in a v2.4.0 ledger, which the first write
  *           adopts. A reservation can only be marked signed under the generation it was
@@ -136,7 +137,7 @@ data class BurnerCapsState(
  *           "burner.daily.sol", "burner.pertx.usdc").
  * @property atomicAmount atomic-unit amount as a decimal string.
  * @property createdAtMs epoch-ms at reservation time.
- * @property expiresAtMs epoch-ms after which the sweep removes this.
+ * @property expiresAtMs epoch-ms after which the sweep removes this (counting it when signed).
  * @property signed BAT-1735: false = Kotlin has produced no signed bytes for it; true = it was
  *           durably marked before the KeyVault signed. Null = written by v2.4.0, treated as
  *           signed (it can never be marked again).

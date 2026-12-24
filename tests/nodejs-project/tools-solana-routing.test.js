@@ -123,6 +123,23 @@ function _defaultUltraOrderTx() {
     }).txBuffer.toString('base64');
     return _defaultUltraOrderTxCache;
 }
+// BAT-1735 (Codex efe9eccc): every burner execute response is bound to the submitted
+// transaction's canonical ID (its first signature). So burner-signed fixtures are real,
+// strictly-parseable transactions whose first signature is derived from a label, and
+// SUBMITTED in an execute fixture resolves to the ID of the bytes actually executed.
+const _txParser = require(path.join(BUNDLE, 'wallet', 'tx-parser'));
+const _crypto = require('crypto');
+function burnerSignedTx(label, { firstSigZero = false } = {}) {
+    const h = (x) => _crypto.createHash('sha256').update(label + x).digest();
+    const sig = firstSigZero ? Buffer.alloc(64) : _crypto.createHash('sha512').update(label).digest();
+    // legacy tx: 1 signature, header (1 required, 0 ro-signed, 1 ro-unsigned), 2 keys, blockhash, 0 instructions
+    return Buffer.concat([Buffer.from([1]), sig, Buffer.from([1, 0, 1, 2]), h('k1'), h('k2'), h('bh'), Buffer.from([0])]).toString('base64');
+}
+const SUBMITTED = '@submitted-tx-id';
+function _resolveSubmitted(ex, submittedTx) {
+    if (!ex || ex.signature !== SUBMITTED) return ex;
+    return { ...ex, signature: _txParser.transactionId(submittedTx) || 'ULTRA-SIG-FIXTURE' };
+}
 require.cache[solanaPath] = {
     id: solanaPath,
     filename: solanaPath,
@@ -176,7 +193,8 @@ require.cache[solanaPath] = {
         },
         jupiterUltraExecute: async (signedTx, requestId) => {
             jupiterUltraExecuteCalls.push({ signedTx, requestId });
-            return mockUltraExecuteFn ? mockUltraExecuteFn(jupiterUltraExecuteCalls.length) : { signature: 'ULTRA-SIG-FIXTURE', status: 'Success' };
+            const ex = mockUltraExecuteFn ? await mockUltraExecuteFn(jupiterUltraExecuteCalls.length) : { signature: SUBMITTED, status: 'Success' };
+            return _resolveSubmitted(ex, signedTx);
         },
         jupiterTriggerExecute: async (signedTx, requestId) => {
             jupiterTriggerExecuteCalls.push({ signedTx, requestId });
@@ -234,7 +252,18 @@ require.cache[solanaPath] = {
 // validateBurnerTx so the B1 wsolAtaExemption test can assert on its shape
 // without needing a real policy gate.
 let lastValidateBurnerTxArgs = null;
+// BAT-1735: a test may plug policy behaviour in (e.g. the REAL whole-swap fee
+// ceiling) to see how the swap loop reacts to a refusal before signing.
+let mockValidateBurnerTxFn = null;
+// BAT-1735: reservation lifecycle violations seen by the per-ID ledger mock (solOutSetup).
+let _ledgerViolations = [];
 const burnerPolicyPath = require.resolve(path.join(BUNDLE, 'wallet', 'burner-policy.js'));
+// BAT-1735: tools/solana.js prices each submitted burner attempt with the REAL
+// strict fee decoder (whole-swap fee ceiling). Load the real module first and
+// expose its pure decoder through the stub; a missing decoder would silently
+// turn every SOL-output slippage retry into "fee unknown, no retry".
+const _realBurnerPolicy = require(burnerPolicyPath);
+delete require.cache[burnerPolicyPath];
 require.cache[burnerPolicyPath] = {
     id: burnerPolicyPath,
     filename: burnerPolicyPath,
@@ -246,8 +275,11 @@ require.cache[burnerPolicyPath] = {
         SIGNER_MODES: [],
         validateBurnerTx: async (txBase64, expectedDelta, opts) => {
             lastValidateBurnerTxArgs = { txBase64, expectedDelta, opts };
+            if (mockValidateBurnerTxFn) return mockValidateBurnerTxFn(txBase64, expectedDelta, opts);
             return { ok: true, simulated: false };
         },
+        decodeComputeBudgetFee: _realBurnerPolicy.decodeComputeBudgetFee,
+        SWAP_FEE_MAX_LAMPORTS: _realBurnerPolicy.SWAP_FEE_MAX_LAMPORTS,
         _validateSignerMode: () => ({ ok: true }),
         _validateDrainerOpcodes: () => ({ ok: true }),
         _validateExpectedDeltaShape: () => ({ ok: true }),
@@ -297,8 +329,6 @@ const { _resetForTests } = require(walletIndexPath);
 _resetForTests();
 
 const tools = require(path.join(BUNDLE, 'tools', 'solana.js'));
-// Provide numberToDecimalString (normally injected from tools/index.js)
-tools._setNumberToDecimalString((n) => String(n));
 
 // ── Test harness ────────────────────────────────────────────────────────────
 let failures = 0;
@@ -313,6 +343,8 @@ async function check(label, fn) {
     mockJupiterRequestFn = null;
     mockJupiterPriceFn = null;
     lastValidateBurnerTxArgs = null;
+    mockValidateBurnerTxFn = null;
+    _ledgerViolations = [];
     jupiterTriggerExecuteCalls = [];
     jupiterRecurringExecuteCalls = [];
     jupiterUltraExecuteCalls = [];
@@ -320,7 +352,11 @@ async function check(label, fn) {
     mockUltraExecuteFn = null;
     mockUltraOrderFn = null;
     bridgeResponses = {};
-    try { await fn(); passes++; console.log(`  ✓ ${label}`); }
+    try {
+        await fn();
+        assert.deepStrictEqual(_ledgerViolations, [], 'reservation lifecycle violations');
+        passes++; console.log(`  ✓ ${label}`);
+    }
     catch (e) { failures++; console.error(`  ✗ ${label}\n    ${e.stack || e.message}`); }
 }
 
@@ -368,7 +404,7 @@ function _burnerOff() {
     await check('solana_send: burner ON, under cap → reserves + signs via burner + RPC broadcasts', async () => {
         _burnerOn(); // 0.05 SOL per-tx cap
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-1' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-BURNER-TX' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-BURNER-TX') };
         bridgeResponses['/burner/commit'] = { ok: true };
         const result = await tools.handlers.solana_send({ to: 'TO-ADDR', amount: 0.001 });
         assert.ok(result.success, `expected success, got ${JSON.stringify(result)}`);
@@ -410,14 +446,14 @@ function _burnerOff() {
     await check('solana_swap: burner ON, under cap → burner signs, Jupiter Ultra executes', async () => {
         _burnerOn(); // 0.05 SOL per-tx
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-swap-1' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-BURNER-SWAP' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-BURNER-SWAP') };
         bridgeResponses['/burner/commit'] = { ok: true };
         const result = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         if (result.error) throw new Error(`unexpected error: ${JSON.stringify(result)}`);
         assert.strictEqual(result.wallet, 'burner');
         // Confirm Ultra execute was called with the burner-signed tx
         assert.strictEqual(jupiterUltraExecuteCalls.length, 1);
-        assert.strictEqual(jupiterUltraExecuteCalls[0].signedTx, 'SIGNED-BURNER-SWAP');
+        assert.strictEqual(jupiterUltraExecuteCalls[0].signedTx, burnerSignedTx('SIGNED-BURNER-SWAP'));
         // Confirm /solana/sign-only (MWA) was NOT called
         assert.ok(!bridgeCalls.find(c => c.endpoint === '/solana/sign-only'));
     });
@@ -426,12 +462,12 @@ function _burnerOff() {
     await check('BAT-1061: slippage execute failure → re-quote a FRESH order + retry to success', async () => {
         _burnerOn();
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-retry' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-RETRY' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-RETRY') };
         bridgeResponses['/burner/release'] = { ok: true };
         bridgeResponses['/burner/commit'] = { ok: true };
         mockUltraExecuteFn = (n) => n === 1
-            ? { status: 'Failed', error: '0x1771 slippage tolerance exceeded' }
-            : { status: 'Success', signature: 'ULTRA-SIG-RETRY' };
+            ? { status: 'Failed', signature: SUBMITTED, slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' }
+            : { status: 'Success', signature: SUBMITTED };
         const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         if (r.error) throw new Error(`unexpected error: ${JSON.stringify(r)}`);
         assert.strictEqual(r.wallet, 'burner');
@@ -445,7 +481,7 @@ function _burnerOff() {
     await check('BAT-1061: NON-slippage execute failure → NO retry (terminal, not retryable)', async () => {
         _burnerOn();
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-noretry' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-NORETRY' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-NORETRY') };
         bridgeResponses['/burner/release'] = { ok: true };
         mockUltraExecuteFn = () => ({ status: 'Failed', error: 'InsufficientFunds (code 1)' });
         const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
@@ -458,9 +494,9 @@ function _burnerOff() {
     await check('BAT-1061: persistent slippage → bounded (3 attempts) then retryable:true, NEVER defers to main wallet', async () => {
         _burnerOn();
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-exhaust' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-EXHAUST' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-EXHAUST') };
         bridgeResponses['/burner/release'] = { ok: true };
-        mockUltraExecuteFn = () => ({ status: 'Failed', error: 'SlippageToleranceExceeded (0x1771)' });
+        mockUltraExecuteFn = () => ({ status: 'Failed', signature: SUBMITTED, slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' });
         const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         assert.strictEqual(r.error, 'execute_failed');
         assert.strictEqual(r.retryable, true, 'exhausted slippage → retryable:true');
@@ -474,13 +510,271 @@ function _burnerOff() {
     await check('BAT-1061: ambiguous execute (throws) → NO retry (double-execute risk)', async () => {
         _burnerOn();
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-ambig' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-AMBIG' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-AMBIG') };
         bridgeResponses['/burner/release'] = { ok: true };
         mockUltraExecuteFn = () => { throw new Error('network timeout — connection reset'); };
         const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
         assert.ok(r.error, 'ambiguous failure surfaces an error');
         assert.ok(!r.retryable, 'ambiguous/transport failure must NOT be retryable');
         assert.strictEqual(jupiterUltraOrderCalls, 1, 'must NOT re-quote on an ambiguous/transport failure');
+    });
+
+    // ── BAT-1735 Part 2 (Codex 6437e5c8 #3): retries + accounting notes key on a TYPED outcome ──
+    const _attemptOutcomes = (r) => (r.capAccountingAttempts || []).map(a => `${a.attempt}:${a.outcome}:${a.accounting}`);
+    await check('BAT-1735: slippage then success → each attempt carries its typed outcome and accounting', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-ACCT') };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        bridgeResponses['/burner/commit'] = { ok: true, counted: true };
+        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', signature: SUBMITTED, slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' } : { status: 'Success', signature: SUBMITTED };
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.success, true, JSON.stringify(r));
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted', '2:succeeded:counted']);
+        assert.strictEqual(r.capAccounting, 'counted');
+        assert.strictEqual(r.capAccountingAttempts[0].capName, 'burner.pertx.sol');
+        assert.match(r.capAccountingNote, /^One attempt was signed before it failed/);
+    });
+    await check('BAT-1735: success whose earlier slippage attempt is unconfirmed → "went through", attempt 1 named as failed on-chain', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct2' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-ACCT2') };
+        bridgeResponses['/burner/release'] = { ok: true };   // no counted flag → unconfirmed
+        bridgeResponses['/burner/commit'] = { ok: true, counted: true };
+        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', signature: SUBMITTED, slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' } : { status: 'Success', signature: SUBMITTED };
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.capAccounting, 'unconfirmed');
+        assert.match(r.capAccountingNote, /^The swap went through\. Attempt 1 failed on-chain/);
+    });
+    await check('BAT-1735: a successful swap whose commit is unconfirmed is never described as failed', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct3' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-ACCT3') };
+        bridgeResponses['/burner/commit'] = { error: 'ledger_busy', accounting: 'unconfirmed' };
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.success, true);
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:succeeded:unconfirmed']);
+        assert.match(r.capAccountingNote, /^The swap went through, but the burner did not confirm/);
+        assert.doesNotMatch(r.capAccountingNote, /failed on-chain|not submitted/);
+    });
+    await check('BAT-1735: exhausted slippage with unconfirmed releases → retry advice stands, no "do not send" contradiction', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct4' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-ACCT4') };
+        bridgeResponses['/burner/release'] = { ok: true };
+        mockUltraExecuteFn = () => ({ status: 'Failed', signature: SUBMITTED, slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.retryable, true);
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:unconfirmed', '2:slippage_failed:unconfirmed', '3:slippage_failed:unconfirmed']);
+        assert.match(r.capAccountingNote, /^Attempt 1 failed on-chain .*; attempt 3 failed on-chain .*; only how they were recorded/);
+        assert.doesNotMatch(r.capAccountingNote, /Do not send it again/);
+    });
+    await check('BAT-1735: an ambiguous execution error (throw) → no retry, outcome unknown, the no-resend caution stays', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct5' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-ACCT5') };
+        bridgeResponses['/burner/release'] = { ok: true };
+        mockUltraExecuteFn = () => { throw new Error('network timeout — 0x1771 in the log'); };
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.ok(!r.retryable);
+        assert.strictEqual(jupiterUltraOrderCalls, 1, 'no new transaction after an ambiguous execution');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:unconfirmed']);
+        assert.match(r.capAccountingNote, /Do not send it again/);
+    });
+    await check('BAT-1735: Jupiter status Failed WITHOUT a slippage code (e.g. a timeout code) → unknown, no retry', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct6' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-ACCT6') };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        // Jupiter's documented timeout result: code -1006, slot "0", with a diagnostic that mentions slippage.
+        mockUltraExecuteFn = () => ({ status: 'Failed', signature: 'TIMEOUT-SIG', slot: '0', code: -1006, error: 'Slippage tolerance exceeded: the submitted transaction has been attempted but has timed out' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.ok(!r.retryable);
+        assert.strictEqual(jupiterUltraOrderCalls, 1);
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:counted']);
+        assert.match(r.capAccountingNote, /may or may not have landed|signed before it failed/);
+    });
+    await check('BAT-1735 (Codex 8d294b14): slippage TEXT without the structured code never drives a retry', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-txt' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-TXT') };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        mockUltraExecuteFn = () => ({ status: 'Failed', error: 'SlippageToleranceExceeded (0x1771) custom program error: 6001' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.ok(!r.retryable);
+        assert.strictEqual(jupiterUltraOrderCalls, 1, 'no new transaction on text alone');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:counted']);
+    });
+    await check('BAT-1735 (Codex 8d294b14): code 6001 without landing evidence (slot "0" / no signature) stays unknown', async () => {
+        for (const ex of [
+            { status: 'Failed', signature: SUBMITTED, slot: '0', code: 6001, error: 'Slippage tolerance exceeded' },
+            { status: 'Failed', slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' },
+            { status: 'Failed', signature: SUBMITTED, slot: '368661931', code: 6002, error: 'Slippage tolerance exceeded' },
+        ]) {
+            _burnerOn();
+            jupiterUltraOrderCalls = 0;
+            bridgeResponses['/burner/reserve'] = { reservationId: 'res-ev' };
+            bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-EV') };
+            bridgeResponses['/burner/release'] = { ok: true, counted: true };
+            mockUltraExecuteFn = () => ex;
+            const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+            assert.ok(!r.retryable, JSON.stringify(ex));
+            assert.strictEqual(jupiterUltraOrderCalls, 1, JSON.stringify(ex));
+            assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:counted'], JSON.stringify(ex));
+        }
+    });
+    await check('BAT-1735 (Codex 8d294b14): a signature WITHOUT status "Success" is not a success — unknown, caution, no retry', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-nosucc' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-NOSUCC') };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        mockUltraExecuteFn = () => ({ signature: SUBMITTED, code: -1001, error: 'Unknown error' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.error, 'execute_unconfirmed', JSON.stringify(r));
+        assert.notStrictEqual(r.success, true);
+        assert.ok(!r.retryable);
+        assert.strictEqual(jupiterUltraOrderCalls, 1);
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:counted']);
+        assert.match(r.reason, /may or may not have gone through/);
+        assert.ok(!bridgeCalls.some(c => c.endpoint === '/burner/commit'), 'never committed as a success');
+    });
+    await check('BAT-1735: _isConfirmedSlippageFailure reads only structured fields', async () => {
+        const f = tools._isConfirmedSlippageFailure;
+        assert.strictEqual(f({ status: 'Failed', signature: 'S', slot: '368661931', code: 6001 }, 'S'), true);
+        assert.strictEqual(f({ status: 'Failed', signature: 'S', slot: 368661931, code: '6017' }, 'S'), true);
+        assert.strictEqual(f({ status: 'Failed', signature: 'S', slot: '368661931', code: -1006, error: 'Slippage tolerance exceeded' }, 'S'), false);
+        assert.strictEqual(f({ status: 'Success', signature: 'S', slot: '1', code: 6001 }, 'S'), false);
+        assert.strictEqual(f(null, 'S'), false);
+        // Codex efe9eccc: evidence for a different transaction, or no trustworthy expected ID, never counts.
+        assert.strictEqual(f({ status: 'Failed', signature: 'OTHER', slot: '368661931', code: 6001 }, 'S'), false);
+        assert.strictEqual(f({ status: 'Failed', signature: 'S', slot: '368661931', code: 6001 }, null), false);
+        assert.strictEqual(f({ status: 'Failed', signature: 'S', slot: '368661931', code: 6001 }), false);
+    });
+    await check('BAT-1735 (Codex efe9eccc): transactionId = first signature of the submitted bytes; null when untrustworthy', () => {
+        const tx = burnerSignedTx('TXID-UNIT');
+        const firstSig = Buffer.from(tx, 'base64').subarray(1, 65);
+        assert.strictEqual(_txParser.transactionId(tx), _txParser.base58Encode(firstSig));
+        assert.strictEqual(_txParser.isWellFormedSignature(_txParser.transactionId(tx)), true);
+        assert.strictEqual(_txParser.transactionId(burnerSignedTx('TXID-ZERO', { firstSigZero: true })), null, 'unsigned first slot');
+        assert.strictEqual(_txParser.transactionId('SIGNED-NOT-A-TX'), null, 'unparseable bytes');
+        assert.strictEqual(_txParser.transactionId(null), null);
+        assert.strictEqual(_txParser.isWellFormedSignature('ULTRA-SIG-FIXTURE'), false);
+        assert.strictEqual(_txParser.isWellFormedSignature(_txParser.base58Encode(Buffer.alloc(32, 7))), false, '32 bytes is not a signature');
+    });
+    await check('BAT-1735 (Codex efe9eccc): a valid-looking program failure for a DIFFERENT transaction → one execute, no new order, caution kept', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-other' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-BIND') };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        const otherId = _txParser.transactionId(burnerSignedTx('SOME-OTHER-ATTEMPT'));
+        mockUltraExecuteFn = () => ({ status: 'Failed', signature: otherId, slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.error, 'execute_failed', JSON.stringify(r));
+        assert.ok(!r.retryable);
+        assert.strictEqual(jupiterUltraExecuteCalls.length, 1, 'one execute');
+        assert.strictEqual(jupiterUltraOrderCalls, 1, 'no new order');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:counted']);
+        assert.match(r.capAccountingNote, /may or may not have landed|signed before it failed/);
+        assert.doesNotMatch(JSON.stringify(r), /only (a few lamports of )?fees/i, 'never says only fees moved');
+    });
+    await check('BAT-1735 (Codex efe9eccc): the SAME failure bound to the submitted transaction → re-quote (positive control)', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-bound' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-BIND') };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        bridgeResponses['/burner/commit'] = { ok: true, counted: true };
+        mockUltraExecuteFn = (n) => n === 1
+            ? { status: 'Failed', signature: SUBMITTED, slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' }
+            : { status: 'Success', signature: SUBMITTED };
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        if (r.error) throw new Error(`unexpected error: ${JSON.stringify(r)}`);
+        assert.strictEqual(jupiterUltraOrderCalls, 2, 'bound evidence → fresh order');
+        assert.strictEqual(jupiterUltraExecuteCalls.length, 2);
+    });
+    await check('BAT-1735 (Codex efe9eccc): a Success response for a DIFFERENT transaction is unconfirmed, never a success', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-succ-other' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-SUCC-OTHER') };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        mockUltraExecuteFn = () => ({ status: 'Success', signature: _txParser.transactionId(burnerSignedTx('ANOTHER-TX')) });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.error, 'execute_unconfirmed', JSON.stringify(r));
+        assert.match(r.reason, /different transaction/);
+        assert.ok(!r.retryable);
+        assert.strictEqual(jupiterUltraOrderCalls, 1);
+        assert.ok(!bridgeCalls.some(c => c.endpoint === '/burner/commit'), 'never committed as a success');
+    });
+    await check('BAT-1735 (Codex efe9eccc): a Success response with a MALFORMED signature is unconfirmed', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-succ-bad' };
+        // No trustworthy submitted ID here, so only the well-formedness check can catch it.
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-SUCC-BAD', { firstSigZero: true }) };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        mockUltraExecuteFn = () => ({ status: 'Success', signature: 'not-a-signature' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.error, 'execute_unconfirmed', JSON.stringify(r));
+        assert.match(r.reason, /no valid signature/);
+        assert.ok(!bridgeCalls.some(c => c.endpoint === '/burner/commit'));
+    });
+    await check('BAT-1735 (Codex efe9eccc, defensive): a signed tx whose ID cannot be read → no auto re-quote, and a Success is unconfirmed', async () => {
+        // SYNTHETIC bridge response. The real signing path can't emit it: this route refuses any
+        // order whose fee payer isn't the burner (fee_payer_mismatch), so the burner signs first and
+        // the submitted ID is always readable. This pins only the consumer's fail-closed handling of
+        // a null ID (an unsigned first slot), for both a slippage failure and a Success.
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-noid' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-NOID', { firstSigZero: true }) };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        const someId = _txParser.transactionId(burnerSignedTx('LANDED-ELSEWHERE'));
+        mockUltraExecuteFn = () => ({ status: 'Failed', signature: someId, slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.ok(!r.retryable, JSON.stringify(r));
+        assert.strictEqual(jupiterUltraOrderCalls, 1, 'no auto re-quote without a binding');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:unknown:counted']);
+
+        _burnerOn();
+        jupiterUltraOrderCalls = 0;
+        jupiterUltraExecuteCalls = [];
+        bridgeCalls.length = 0;
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-noid-ok' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-NOID-OK', { firstSigZero: true }) };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        mockUltraExecuteFn = () => ({ status: 'Success', signature: someId });
+        const un = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(un.error, 'execute_unconfirmed', JSON.stringify(un));
+        assert.match(un.reason, /could not be tied to the transaction submitted/);
+        assert.ok(!un.retryable);
+        assert.strictEqual(jupiterUltraExecuteCalls.length, 1, 'one execute');
+        assert.strictEqual(jupiterUltraOrderCalls, 1, 'no fresh order');
+        assert.ok(!bridgeCalls.some(c => c.endpoint === '/burner/commit'), 'never committed as a success');
+        // Signed-hold accounting: the attempt is released and the release counts it.
+        assert.ok(bridgeCalls.some(c => c.endpoint === '/burner/release'), 'the signed hold is released');
+        assert.deepStrictEqual(_attemptOutcomes(un), ['1:unknown:counted']);
+        assert.strictEqual(un.capAccounting, 'counted');
+    });
+    await check('BAT-1735: a slippage-looking reason from a NON-execution failure (the sign step) never drives a retry', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct7' };
+        bridgeResponses['/burner/sign-transaction'] = { error: 'sign_failed', reason: 'SlippageToleranceExceeded 0x1771' };
+        bridgeResponses['/burner/release'] = { ok: true, counted: false };
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.ok(r.error, JSON.stringify(r));
+        assert.ok(!r.retryable, 'free text is not a typed outcome');
+        assert.strictEqual(jupiterUltraOrderCalls, 1, 'no re-quote');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:not_submitted:not_counted']);
+    });
+    await check('BAT-1735: a quote failure AFTER a counted slippage attempt still reports that attempt', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-acct8' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-ACCT8') };
+        bridgeResponses['/burner/release'] = { ok: true, counted: true };
+        mockUltraOrderFn = (n) => { if (n === 2) throw new Error('Jupiter order unavailable'); return { transaction: _defaultUltraOrderTx(), requestId: 'q-' + n }; };
+        mockUltraExecuteFn = () => ({ status: 'Failed', signature: SUBMITTED, slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.ok(r.error, JSON.stringify(r));
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted']);
+        assert.strictEqual(r.capAccounting, 'counted');
+        assert.match(r.capAccountingNote, /^One attempt was signed before it failed/);
     });
 
     await check('BAT-1061/1062: ai.js carries the swap-slippage + conversion-quote retry doors (drift guard)', () => {
@@ -512,7 +806,7 @@ function _burnerOff() {
     await check('BAT-1038: SOL→PYUSD (Token-2022 output) → credit ATA derived with Token-2022 program, NOT the phantom classic', async () => {
         _burnerOn(); // 5 USDC cap; under-cap USDC input → burner
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-t22' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-T22-SWAP' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-T22-SWAP') };
         bridgeResponses['/burner/commit'] = { ok: true };
         // PYUSD mint is Token-2022; USDC mint is classic.
         mockAccountInfoFn = (pk) => pk === _PYUSD_MINT ? _mintAccountInfo(_TKN_2022_PROGRAM, 6) : _mintAccountInfo(_TKN_PROGRAM, 6);
@@ -631,7 +925,7 @@ function _burnerOff() {
     await check('jupiter_trigger_create: burner ON → records ownership=burner', async () => {
         _burnerOn();
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-trig' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-BURNER-TRIG' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-BURNER-TRIG') };
         bridgeResponses['/burner/commit'] = { ok: true };
         bridgeResponses['/jupiter/order-owner/set'] = { ok: true };
         const result = await tools.handlers.jupiter_trigger_create({
@@ -750,7 +1044,7 @@ function _burnerOff() {
             assert.strictEqual(body.atomicAmount, '0', `cancel must reserve 0, got ${body.atomicAmount}`);
             return { reservationId: 'res-cancel-1' };
         };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-CANCEL' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-CANCEL') };
         bridgeResponses['/burner/release'] = { ok: true };
         const result = await tools.handlers.jupiter_trigger_cancel({ orderId: 'order-trigger-123' });
         if (result.error) throw new Error(`unexpected error: ${JSON.stringify(result)}`);
@@ -796,7 +1090,7 @@ function _burnerOff() {
             assert.strictEqual(body.atomicAmount, '0', 'DCA cancel must reserve 0');
             return { reservationId: 'res-dca-cancel' };
         };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-DCA-CANCEL' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-DCA-CANCEL') };
         bridgeResponses['/burner/release'] = { ok: true };
         const result = await tools.handlers.jupiter_dca_cancel({ orderId: 'order-dca-456' });
         if (result.error) throw new Error(`unexpected error: ${JSON.stringify(result)}`);
@@ -857,7 +1151,7 @@ function _burnerOff() {
     await check('B1: solana_swap native-SOL (burner) → expectedDelta carries wsolAtaExemption {ata, destination=burner}', async () => {
         _burnerOn();
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-swap-b1' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-BURNER-SWAP-B1' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-BURNER-SWAP-B1') };
         bridgeResponses['/burner/commit'] = { ok: true };
         lastValidateBurnerTxArgs = null;
         const result = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
@@ -878,7 +1172,7 @@ function _burnerOff() {
     await check('B1: solana_swap USDC→USDT (no native SOL) → expectedDelta has NO wsolAtaExemption', async () => {
         _burnerOn({ capPerTxUsdc: '50000000', capDailyUsdc: '100000000' });
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-swap-b1b' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-BURNER-SWAP-B1B' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-BURNER-SWAP-B1B') };
         bridgeResponses['/burner/commit'] = { ok: true };
         lastValidateBurnerTxArgs = null;
         // resolveToken mock only knows SOL + USDC; USDT will return null.
@@ -986,7 +1280,7 @@ function _burnerOff() {
     await check('foundation: source="auto" (default) routes by cap as before', async () => {
         _burnerOn();
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-source-auto' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-BURNER-AUTO' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-BURNER-AUTO') };
         bridgeResponses['/burner/commit'] = { ok: true };
         const result = await tools.handlers.solana_send({ to: 'RECIPIENT-DIFFERENT', amount: 0.001, source: 'auto' });
         assert.ok(result.success || result.signature, `expected burner success, got ${JSON.stringify(result)}`);
@@ -1113,7 +1407,7 @@ function _burnerOff() {
     await check('solana_send_token: burner USDC under cap → expectedDelta declares ATAs (security invariant) + USDC cap reserve', async () => {
         _burnerOn({ pubkey: _BURNER_PK }); // 5 USDC per-tx cap
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-tok-1' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-TOK-TX' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-TOK-TX') };
         bridgeResponses['/burner/commit'] = { ok: true };
         const { deriveAtaBase58 } = require(path.join(BUNDLE, 'wallet', 'ata'));
         const srcAta = deriveAtaBase58(_BURNER_PK, _USDC);
@@ -1139,7 +1433,7 @@ function _burnerOff() {
     await check('solana_send_token: whitespace-padded to/mint are trimmed (CodeRabbit #408) → not rejected, reaches mint pin', async () => {
         _burnerOn({ pubkey: _BURNER_PK });
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-pad-1' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-PAD-TX' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-PAD-TX') };
         bridgeResponses['/burner/commit'] = { ok: true };
         // mock keys are the TRIMMED values — proves the handler uses trimmed inputs downstream
         mockAccountInfoFn = (pk) => pk === _USDC ? _mintAccountInfo(_TKN_PROGRAM, 6) : _tokenAccountInfo();
@@ -1164,7 +1458,7 @@ function _burnerOff() {
         mockAccountInfoFn = _convMints;
         mockTokenAccountsFn = () => _heldTokenAccts('1.0', 6); // burner holds 1 PYUSD
         bridgeResponses['/burner/reserve'] = { reservationId: 'res-conv' };
-        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: 'SIGNED-CONV' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-CONV') };
         bridgeResponses['/burner/commit'] = { ok: true };
         jupiterUltraOrderResponse = _convOrder(orderOver);
     }
@@ -1297,7 +1591,7 @@ function _burnerOff() {
         const readable = jupiterUltraOrderResponse;
         mockUltraOrderFn = (n) => n === 1 ? { ...readable, priceImpact: undefined, priceImpactPct: undefined } : readable;
         bridgeResponses['/burner/release'] = { ok: true };
-        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', error: '0x1771 slippage' } : { status: 'Success', signature: 'MIXED-SIG' };
+        mockUltraExecuteFn = (n) => n === 1 ? { status: 'Failed', signature: SUBMITTED, slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' } : { status: 'Success', signature: SUBMITTED };
         const r = await tools.handlers.solana_swap({ inputToken: 'PYUSD', outputToken: 'USDC', amount: 0.5 });
         if (r.error) throw new Error(`unexpected error: ${JSON.stringify(r)}`);
         assert.strictEqual(r.wallet, 'burner');
@@ -1483,6 +1777,258 @@ function _burnerOff() {
         mockJupiterRequestFn = () => _holdingsResp({ [_HOLD_USDC]: [_holdEntry({ amount: '-5', account: 'A' }), _holdEntry({ amount: '1000000', account: 'B' })] });
         const r = await tools.handlers.jupiter_wallet_holdings({ address: 'Wa11et1111111111111111111111111111111111111' });
         assert.strictEqual(_row(r, _HOLD_USDC).amountRaw, '1000000', 'negative -5 dropped, only valid 1000000 summed');
+    });
+
+    // ── BAT-1735 fee amendment v3 (Codex 58cb3073): burner swaps that pay out SOL ──
+    //
+    // (1) the guaranteed minimum is `otherAmountThreshold` only — never the
+    //     `outAmount` estimate; (2) the owner's 10% / 0.01 SOL fee ceiling covers
+    //     the WHOLE swap: each submitted attempt's fee (decoded from its signed
+    //     bytes) is passed to the next attempt's policy check; (3) a fee that
+    //     can't be priced stops automatic retries.
+    const _B_KEY = _txParser.base58Decode('11111111111111111111111111111112');      // burner = fee payer
+    const _CB_KEY = _txParser.base58Decode('ComputeBudget111111111111111111111111111111');
+    // A real, strictly parseable burner-paid transaction carrying ComputeBudget
+    // instructions. `price === null` → no price; `limit === null` → no limit.
+    function burnerFeeTx(label, limit, price) {
+        const ixs = [];
+        if (limit !== null) { const d = Buffer.alloc(5); d[0] = 2; d.writeUInt32LE(limit, 1); ixs.push(d); }
+        if (price !== null) { const d = Buffer.alloc(9); d[0] = 3; d.writeBigUInt64LE(BigInt(price), 1); ixs.push(d); }
+        const sig = _crypto.createHash('sha512').update(label).digest();
+        const bh = _crypto.createHash('sha256').update(label + 'bh').digest();
+        const parts = [Buffer.from([1]), sig, Buffer.from([1, 0, 1, 2]), _B_KEY, _CB_KEY, bh, Buffer.from([ixs.length])];
+        for (const d of ixs) parts.push(Buffer.from([1, 0, d.length]), d);
+        return Buffer.concat(parts).toString('base64');
+    }
+    // Fee = 5000 + ceil(price × limit / 1e6). With limit 1 000 000 the price IS the priority fee.
+    const feeTxFor = (label, totalFee) => burnerFeeTx(label, 1000000, totalFee - 5000);
+    const _realPolicy = _realBurnerPolicy;
+    // The REAL whole-swap ceiling, applied the way the policy applies it (last check):
+    // fee from the bytes being signed + the declared earlier attempts' fees vs the minimum.
+    const realCeiling = (txB64, ed) => {
+        const dec = _realPolicy.decodeComputeBudgetFee(_txParser.parseTransaction(txB64));
+        if (!dec.ok) return dec;
+        const prior = BigInt(ed.priorAttemptFeeLamports || '0');
+        return _realPolicy._checkSwapFeeCeiling(dec.feeLamports, prior, BigInt(ed.burnerCreditMin.atomicAmount)) || { ok: true, simulated: true };
+    };
+    const SLIP = { status: 'Failed', signature: SUBMITTED, slot: '368661931', code: 6001, error: 'Slippage tolerance exceeded' };
+    // USDC → SOL from the burner (5 USDC per-tx cap; 0.1 USDC is under it).
+    function solOutSetup({ fees = [40000], mins = ['1000000'], outAmount = '1500000', releaseCounted = true, refusedReleaseCounted = false } = {}) {
+        _burnerOn();
+        mockTokenAccountsFn = () => _heldTokenAccts('10', 6);
+        // CodeRabbit (review 6412386472): every reservation has its own ID and its own
+        // lifecycle, so a handler that signs, commits or releases the WRONG reservation
+        // (e.g. attempt 1's again after attempt 2 is refused) is caught, not hidden.
+        // Closing an unknown or already-closed ID is answered like the bridge would
+        // (an error, no `counted`) and recorded in _ledgerViolations.
+        const ledger = new Map();   // id → 'held' | 'signed' | 'closed'
+        let nextId = 0;
+        bridgeResponses['/burner/reserve'] = () => { const id = `res-solout-${++nextId}`; ledger.set(id, 'held'); return { reservationId: id }; };
+        // The burner signs the exact order bytes (a fee-bearing transaction per attempt).
+        bridgeResponses['/burner/sign-transaction'] = (body) => {
+            if (ledger.get(body.reservationId) !== 'held') { _ledgerViolations.push(`sign ${body.reservationId} (${ledger.get(body.reservationId) || 'unknown'})`); return { error: 'reservation_not_found' }; }
+            ledger.set(body.reservationId, 'signed');
+            return { signedTxBase64: body.txBase64 };
+        };
+        const close = (op, body, ok) => {
+            const st = ledger.get(body.reservationId);
+            if (st !== 'held' && st !== 'signed') { _ledgerViolations.push(`${op} ${body.reservationId} (${st || 'unknown'})`); return { error: 'reservation_not_found' }; }
+            ledger.set(body.reservationId, 'closed');
+            return ok(st === 'signed');
+        };
+        bridgeResponses['/burner/commit'] = (body) => close('commit', body, () => ({ ok: true, counted: true }));
+        // A signed attempt's hold counts; a refused (never signed) attempt's does not.
+        bridgeResponses['/burner/release'] = (body) => close('release', body, (signed) => (signed
+            ? { ok: true, counted: releaseCounted }
+            : { ok: true, ...(refusedReleaseCounted === null ? {} : { counted: refusedReleaseCounted }) }));
+        mockUltraOrderFn = (n) => ({
+            transaction: feeTxFor(`SOLOUT-${n}`, fees[Math.min(n - 1, fees.length - 1)]),
+            requestId: `ultra-solout-${n}`,
+            otherAmountThreshold: mins[Math.min(n - 1, mins.length - 1)],
+            outAmount,
+            slippageBps: 31,
+        });
+        mockValidateBurnerTxFn = realCeiling;
+    }
+    const _signs = () => bridgeCalls.filter(c => c.endpoint === '/burner/sign-transaction').length;
+    const _reserves = () => bridgeCalls.filter(c => c.endpoint === '/burner/reserve');
+
+    // ── (1) guaranteed minimum only ──
+    for (const [label, thr] of [['missing', undefined], ['malformed "1.5"', '1.5'], ['a number, not a string', 1000000], ['negative', '-1000'], ['zero', '0']]) {
+        await check(`BAT-1735 USDC→SOL burner swap, otherAmountThreshold ${label} (larger outAmount present) → swap_min_output_unavailable, nothing reserved or signed`, async () => {
+            solOutSetup();
+            mockUltraOrderFn = (n) => ({ transaction: feeTxFor(`NOMIN-${n}`, 10000), requestId: 'r', ...(thr === undefined ? {} : { otherAmountThreshold: thr }), outAmount: '1500000', slippageBps: 31 });
+            const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
+            assert.strictEqual(r.error, 'swap_min_output_unavailable', JSON.stringify(r));
+            assert.strictEqual(r.retryable, true);
+            assert.match(r.reason, /Nothing was sent\./);
+            assert.ok(!/main wallet/i.test(r.reason) && /main wallet/i.test(r.next_step) && /not offer/i.test(r.next_step), 'never suggests the main wallet');
+            assert.strictEqual(_reserves().length, 0, 'no reservation');
+            assert.strictEqual(_signs(), 0, 'no sign');
+            assert.strictEqual(jupiterUltraExecuteCalls.length, 0);
+        });
+    }
+    await check('BAT-1735 USDC→SOL: a valid threshold with a LARGER outAmount → the threshold (not the estimate) reaches the policy; the USDC input is reserved', async () => {
+        solOutSetup({ fees: [10000], mins: ['1234567'], outAmount: '9999999' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
+        assert.strictEqual(r.success, true, JSON.stringify(r));
+        const ed = lastValidateBurnerTxArgs.expectedDelta;
+        assert.strictEqual(ed.burnerCreditMin.mint, 'native_sol');
+        assert.strictEqual(ed.burnerCreditMin.atomicAmount, '1234567');
+        assert.strictEqual(ed.priorAttemptFeeLamports, '0');
+        const res = _reserves();
+        assert.strictEqual(res.length, 1);
+        assert.strictEqual(res[0].body.atomicAmount, '100000', 'a plain swap reserves its USDC input, not the SOL minimum');
+        assert.match(res[0].body.name, /usdc/);
+        assert.strictEqual(r.gasless, false, 'a burner swap pays its own network fee');
+        assert.strictEqual(r.failedAttemptFeesLamports, undefined, 'no earlier paid attempt');
+    });
+    await check('BAT-1735 SOL-input swap is out of scope: no priorAttemptFeeLamports, minimum handling unchanged', async () => {
+        _burnerOn();
+        bridgeResponses['/burner/reserve'] = { reservationId: 'res-solin' };
+        bridgeResponses['/burner/sign-transaction'] = { signedTxBase64: burnerSignedTx('SIGNED-SOLIN') };
+        bridgeResponses['/burner/commit'] = { ok: true };
+        mockUltraOrderFn = () => ({ transaction: _defaultUltraOrderTx(), requestId: 'r', outAmount: '777' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.001 });
+        assert.strictEqual(r.success, true, JSON.stringify(r));
+        const ed = lastValidateBurnerTxArgs.expectedDelta;
+        assert.strictEqual(ed.priorAttemptFeeLamports, undefined);
+        assert.strictEqual(ed.burnerCreditMin.atomicAmount, '777', 'non-SOL output keeps its existing fallback');
+    });
+    await check('BAT-1735 PYUSD→SOL conversion: threshold missing (outAmount present) → bounded re-quote, then conversion_quote_unverifiable; never reserved', async () => {
+        _convSetup({ otherAmountThreshold: undefined, outAmount: '9000000' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'PYUSD', outputToken: 'SOL', amount: 0.5 });
+        assert.strictEqual(r.error, 'conversion_quote_unverifiable', JSON.stringify(r));
+        assert.strictEqual(jupiterUltraOrderCalls, 3, 'bounded re-quote');
+        assert.strictEqual(_reserves().length, 0);
+        assert.strictEqual(_signs(), 0);
+    });
+    await check('BAT-1735 PYUSD→SOL conversion: reserves the SOL threshold, not the larger outAmount', async () => {
+        _convSetup({ otherAmountThreshold: '3000000', outAmount: '9000000' });
+        const r = await tools.handlers.solana_swap({ inputToken: 'PYUSD', outputToken: 'SOL', amount: 0.5 });
+        if (r.error) throw new Error(JSON.stringify(r));
+        const res = _reserves();
+        assert.strictEqual(res[0].body.atomicAmount, '3000000');
+        assert.strictEqual(res[0].body.name, 'burner.pertx.sol', 'unit: lamports on the SOL cap');
+        assert.strictEqual(lastValidateBurnerTxArgs.expectedDelta.burnerCreditMin.atomicAmount, '3000000');
+    });
+
+    // ── (2) whole-swap fee ceiling across automatic retries ──
+    await check('BAT-1735 (Codex pinned sequence): attempt 1 at 6% fails on slippage; attempt 2 at 6% (12% total) refused BEFORE signing', async () => {
+        solOutSetup({ fees: [60000] });
+        mockUltraExecuteFn = () => SLIP;
+        const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
+        assert.strictEqual(r.error, 'network_fee_too_high', JSON.stringify(r));
+        assert.strictEqual(r.policyClass, 'availability');
+        assert.match(r.reason, /This attempt wasn't sent\./);
+        assert.match(r.reason, /0\.00006 SOL already paid in network fees earlier in this swap/);
+        assert.strictEqual(jupiterUltraExecuteCalls.length, 1, 'exactly one execute');
+        assert.strictEqual(_signs(), 1, 'no second sign');
+        assert.ok(!bridgeCalls.find(c => c.endpoint === '/solana/sign-only'), 'no main-wallet fallback');
+        assert.strictEqual(lastValidateBurnerTxArgs.expectedDelta.priorAttemptFeeLamports, '60000');
+        assert.strictEqual(r.failedAttemptFeesLamports, '60000', 'the first attempt\'s fee is kept in the result');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted', '2:not_submitted:not_counted']);
+    });
+    await check('BAT-1735 (Codex attempt three): 4% + 4% fail on slippage; a proposed 4% (12% total) stops before the THIRD sign', async () => {
+        solOutSetup({ fees: [40000] });
+        mockUltraExecuteFn = () => SLIP;
+        const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
+        assert.strictEqual(r.error, 'network_fee_too_high', JSON.stringify(r));
+        assert.strictEqual(jupiterUltraExecuteCalls.length, 2);
+        assert.strictEqual(_signs(), 2, 'stopped before the third bridge sign');
+        assert.strictEqual(lastValidateBurnerTxArgs.expectedDelta.priorAttemptFeeLamports, '80000', 'BOTH earlier fees, not only the last');
+        const ids = (ep) => bridgeCalls.filter(c => c.endpoint === ep).map(c => c.body.reservationId);
+        assert.deepStrictEqual(ids('/burner/sign-transaction'), ['res-solout-1', 'res-solout-2']);
+        assert.deepStrictEqual(ids('/burner/release'), ['res-solout-1', 'res-solout-2', 'res-solout-3'], 'each attempt releases its OWN reservation');
+        assert.strictEqual(r.failedAttemptFeesLamports, '80000');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted', '2:slippage_failed:counted', '3:not_submitted:not_counted']);
+    });
+    await check('BAT-1735 positive control: three attempts at 2% each (6% total) still retry to success', async () => {
+        solOutSetup({ fees: [20000] });
+        mockUltraExecuteFn = (n) => n < 3 ? SLIP : { status: 'Success', signature: SUBMITTED };
+        const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
+        assert.strictEqual(r.success, true, JSON.stringify(r));
+        assert.strictEqual(jupiterUltraExecuteCalls.length, 3);
+        assert.strictEqual(r.failedAttemptFeesLamports, '40000', 'a success still reports what the failed attempts paid');
+        assert.strictEqual(r.gasless, false);
+    });
+    await check('BAT-1735 a changed minimum on the retry: 4% then 4% of a SMALLER fresh minimum → refused', async () => {
+        // Attempt 2's own fee (40 000) is 5.7% of 700 000; with attempt 1's 40 000 it is 11.4%.
+        solOutSetup({ fees: [40000], mins: ['1000000', '700000'] });
+        mockUltraExecuteFn = () => SLIP;
+        const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
+        assert.strictEqual(r.error, 'network_fee_too_high', JSON.stringify(r));
+        assert.strictEqual(_signs(), 1);
+        assert.strictEqual(lastValidateBurnerTxArgs.expectedDelta.burnerCreditMin.atomicAmount, '700000', 'the FRESH minimum');
+    });
+    await check('BAT-1735 an absolute-only cumulative breach: 0.004 SOL fees on a 1 SOL minimum stop the third attempt', async () => {
+        solOutSetup({ fees: [4000000], mins: ['1000000000'] });
+        mockUltraExecuteFn = () => SLIP;
+        const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
+        assert.strictEqual(r.error, 'network_fee_too_high', JSON.stringify(r));
+        assert.match(r.reason, /above the 0\.01 SOL fee limit/);
+        assert.strictEqual(_signs(), 2);
+        assert.strictEqual(r.failedAttemptFeesLamports, '8000000');
+    });
+    await check('BAT-1735 a refused attempt whose release is NOT acknowledged stays unconfirmed (not_counted needs evidence)', async () => {
+        solOutSetup({ fees: [60000], refusedReleaseCounted: null });
+        mockUltraExecuteFn = () => SLIP;
+        const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
+        assert.strictEqual(r.error, 'network_fee_too_high', JSON.stringify(r));
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted', '2:not_submitted:unconfirmed']);
+        assert.strictEqual(r.capAccounting, 'unconfirmed');
+    });
+    await check('BAT-1735 first-attempt refusal: order A-sized fee → network_fee_too_high, "Nothing was sent", released not_counted, no fallback', async () => {
+        solOutSetup({ fees: [1112453], mins: ['1800717'] });
+        const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
+        assert.strictEqual(r.error, 'network_fee_too_high', JSON.stringify(r));
+        assert.match(r.reason, /Nothing was sent\./);
+        assert.ok(!/tamper|audit/i.test(JSON.stringify(r)), 'never framed as tampering');
+        assert.strictEqual(_signs(), 0);
+        assert.strictEqual(jupiterUltraExecuteCalls.length, 0);
+        assert.ok(!bridgeCalls.find(c => c.endpoint === '/burner/commit'), 'no commit');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:not_submitted:not_counted']);
+        assert.strictEqual(r.capAccounting, 'not_counted');
+        assert.strictEqual(r.failedAttemptFeesLamports, undefined);
+    });
+
+    await check('BAT-1735 swap_min_output_unavailable AFTER a signed slippage attempt → "This attempt wasn\'t sent", the earlier attempt and its fee kept', async () => {
+        solOutSetup({ fees: [20000] });
+        // Attempt 1's order is fine and fails on-chain (slippage); the fresh order for
+        // attempt 2 has no guaranteed minimum.
+        mockUltraOrderFn = (n) => ({
+            transaction: feeTxFor(`MINLATER-${n}`, 20000), requestId: `r-${n}`,
+            ...(n === 1 ? { otherAmountThreshold: '1000000' } : {}), outAmount: '1500000', slippageBps: 31,
+        });
+        mockUltraExecuteFn = () => SLIP;
+        const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
+        assert.strictEqual(r.error, 'swap_min_output_unavailable', JSON.stringify(r));
+        assert.match(r.reason, /This attempt wasn't sent\./);
+        assert.ok(!/Nothing was sent/.test(r.reason), 'never claims nothing was sent after a signed attempt');
+        assert.strictEqual(_signs(), 1, 'only attempt 1 was signed');
+        assert.strictEqual(_reserves().length, 1, 'attempt 2 never reserved');
+        assert.strictEqual(r.failedAttemptFeesLamports, '20000');
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted']);
+    });
+
+    // ── (3) an unpriceable fee stops automatic retries ──
+    await check('BAT-1735 a submitted attempt whose fee can\'t be priced from its signed bytes → no automatic retry; still a confirmed slippage failure', async () => {
+        solOutSetup({ fees: [10000] });
+        // The bridge hands back bytes the strict decoder can't price (a price without a limit).
+        const _ledgerSign = bridgeResponses['/burner/sign-transaction'];
+        bridgeResponses['/burner/sign-transaction'] = (body) => {
+            const r = _ledgerSign(body);
+            return r.error ? r : { signedTxBase64: burnerFeeTx('UNPRICED', null, 5000) };
+        };
+        mockUltraExecuteFn = () => SLIP;
+        const r = await tools.handlers.solana_swap({ inputToken: 'USDC', outputToken: 'SOL', amount: 0.1 });
+        assert.strictEqual(r.error, 'execute_failed', JSON.stringify(r));
+        assert.strictEqual(r.retryable, true);
+        assert.match(r.next_step, /could not be priced/);
+        assert.strictEqual(jupiterUltraOrderCalls, 1, 'no re-quote');
+        assert.strictEqual(jupiterUltraExecuteCalls.length, 1);
+        assert.deepStrictEqual(_attemptOutcomes(r), ['1:slippage_failed:counted'], 'outcome not relabelled');
+        assert.strictEqual(r.failedAttemptFeesLamports, undefined, 'an unknown fee is never reported as zero or a number');
     });
 
     if (failures > 0) {

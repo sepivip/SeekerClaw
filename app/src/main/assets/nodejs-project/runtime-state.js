@@ -64,7 +64,7 @@ const DEFAULTS = Object.freeze({
     // BAT-1315: must match RuntimeState.kt's `model` default and the registry's
     // claude defaultModel — this is the Node mirror of the same value.
     // Pinned by ModelDefaultCopiesDriftTest and model-list-v2-11.test.js.
-    model: 'claude-opus-5-5',
+    model: 'claude-opus-5-6',
     reasoningEnabled: false,
     reasoningDisplayInChat: false,
     customEchoReasoning: false,

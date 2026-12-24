@@ -180,7 +180,7 @@ The JSON is a versioned envelope. Keys are camelCase; the importer also reads th
   "config": {
     "auth": { "type": "api_key", "credential": "sk-ant-api03-..." },
     "telegram": { "botToken": "123456789:ABCdefGHI...", "ownerId": "987654321" },
-    "agent": { "model": "claude-opus-5", "name": "MyAgent" },
+    "agent": { "model": "claude-opus-5-6", "name": "MyAgent" },
     "integrations": { "braveApiKey": "" },
     "extensions": {}
   }

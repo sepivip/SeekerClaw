@@ -87,6 +87,9 @@ const LOAD_TARGETS = [
     // BAT-1735: burner ledger-state classifier + repair messages (no deps, no IO at load).
     'wallet/ledger-state.js',
     'caps/capped-assets.js',
+    // BAT-1735 Part 2: pure (no deps, no IO at load).
+    'caps/amount.js',
+    'wallet/cap-accounting.js',
     'telegram-commands.js',
     // BAT-514: both modules are pure (functions only, no top-level
     // side effects). internal-control-server.js's HTTP listener is
@@ -135,6 +138,8 @@ const LOAD_TARGETS = [
     'payment/index.js',
     'confirmation/policy.js',
     'confirmation/index.js',
+    'confirmation/reply.js',   // BAT-1784: pure owner-only confirmation-answer decision (no config dep)
+    'chat-ingress.js',   // BAT-1784: pre-queue confirmation step + per-chat queue, deps injected (no config dep)
     'tools/solana-send-guard.js',   // BAT-1037: pure native-SOL-only denomination guard (no config dep)
     'security-reject-block.js',   // BAT-1039: pure deterministic security-reject renderer (no config dep)
     'bridge-token.js',   // BAT-1071: pure require-safe bridge-token UUID validator (no config dep)

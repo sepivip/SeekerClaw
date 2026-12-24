@@ -113,7 +113,7 @@ class LedgerTransactionTest {
     // ------------------------------------------------------------------ disposal ring
 
     @Test
-    fun `commit after the sweep removed the hold is Expired, not the idempotent AlreadyDisposed`() {
+    fun `commit after the sweep dropped an UNSIGNED hold is Expired, not the idempotent AlreadyDisposed`() {
         rig.activeBurner()
         val id = rig.reserve(ttlMs = 1_000)
         rig.clock.addAndGet(5_000)
@@ -123,10 +123,10 @@ class LedgerTransactionTest {
     }
 
     @Test
-    fun `commit of a released id is NotFound, not the idempotent AlreadyDisposed`() {
+    fun `commit of a released UNSIGNED id is NotFound, not the idempotent AlreadyDisposed`() {
         rig.activeBurner()
         val id = rig.reserve(amount = 9)
-        assertEquals(CapEnforcer.ReleaseResult.Released, runBlocking { rig.enforcer.release(id, "test") })
+        assertEquals(CapEnforcer.ReleaseResult.Released(counted = false), runBlocking { rig.enforcer.release(id, "test") })
         assertEquals(CommitResult.NotFound, runBlocking { rig.enforcer.commit(id) })
         assertEquals("never debited", "0", rig.enforcer.status().spentTodaySol)
     }

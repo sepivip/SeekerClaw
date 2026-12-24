@@ -68,10 +68,12 @@ jobs:
         run: |
           set -e
           for t in \
+            agent-pay-cap-accounting \
             agent-pay-no-burner \
             agent-pay-post \
             agent-pay-preflight-balance \
             burner-cancel-zero-amount \
+            burner-cap-accounting \
             burner-ledger-fail-closed \
             burner-signer \
             burner-signer-simulator \
@@ -95,6 +97,7 @@ jobs:
             verify-swap-transaction \
             burner-policy \
             burner-policy-carveout \
+            burner-policy-ultra-sol-fee-replay \
             tools-solana-routing \
             solana-send-guard \
             solana-dca-routing \
@@ -128,11 +131,13 @@ jobs:
             model-list-v2-11 \
             model-dispatch-parity \
             reasoning-request-enablement \
+            think-command \
             xai \
             openai-oauth-store \
             openai-oauth-dispatch \
             quiesce \
             shutdown-flush-durability-only \
+            shutdown-flush \
             logging-substrate \
             history-anchor-trim \
             log-safe \
@@ -154,8 +159,12 @@ jobs:
             owner-claim-refused \
             cap-raise-hints \
             draft-outcomes \
+            vision-budget \
             boot-module-graph \
             js-eval-snippets \
+            confirmation-reply-owner \
+            discord-owner-dm-channel \
+            session-expiry-owner-chat \
             ci-coverage-manifest
           do
             echo "── $t ──"

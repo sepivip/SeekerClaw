@@ -132,14 +132,28 @@ class ReservationLedger(
     ): TxResult<R> {
         if (isMainThread()) return TxResult.MainThread
         var notify = false
+        val startedNs = System.nanoTime()
+        var lockedNs = 0L
+        var releasedNs = 0L
+        var changeKind = "none"
         val outcome = lock.withLock(budgetMs) {
+            lockedNs = System.nanoTime()
+            try {
             val read = readValidated()
             val step = block(read, nowMs())
             val current = (read as? Read.Present)?.state
+            changeKind = when (val c = step.change) {
+                Change.None -> "none"
+                is Change.Write -> if (c.confirm || c.state != current) "write" else "none"
+                Change.Delete -> if (read !is Read.Absent) "delete" else "none"
+            }
             try {
                 when (val c = step.change) {
                     Change.None -> Unit
                     is Change.Write -> if (c.confirm || c.state != current) {
+                        // Never persist a record the next read would call Unreadable (that would stop
+                        // every spend until a reset): refuse it as a write that did not apply.
+                        BurnerCapsState.invalidReason(c.state)?.let { throw InvalidWrite(it) }
                         beforeWriteForTest?.invoke(c.state)
                         try {
                             store.writeVerifiedQuiet(c.state)
@@ -169,13 +183,44 @@ class ReservationLedger(
                 notify = false
                 TxResult.NotApplied(step.value)
             }
+            } finally {
+                // The lock-held time ends here: the release and the broadcast below are not under it.
+                releasedNs = System.nanoTime()
+            }
         }
         if (notify) store.notifyChanged()
-        return when (outcome) {
+        val result = when (outcome) {
             is SidecarFileLock.Outcome.Ran -> outcome.value
             is SidecarFileLock.Outcome.NotAcquired -> TxResult.NotAcquired(outcome.reason)
         }
+        logTiming(startedNs, lockedNs, releasedNs, changeKind, result)
+        return result
     }
+
+    /**
+     * BAT-1735 §5 (Codex D5): lock diagnostics for the device lock-budget gate. Logcat only (`adb
+     * logcat -s BurnerLedger`), never the app's Logs screen: `wait` is the time to take [lock], `hold`
+     * the true lock-held time (the validated read, the transition, a verified write; not the change
+     * broadcast after release). The bridge budgets themselves are proved by the CLIENT-observed
+     * times Node logs (`[burner-timing]` in node_debug.log), not by these lines. A slow transaction
+     * (≥ [SLOW_TX_LOG_MS]) or a lock not taken logs at INFO; every other one at DEBUG.
+     */
+    private fun logTiming(startedNs: Long, lockedNs: Long, releasedNs: Long, changeKind: String, result: TxResult<*>) {
+        try {
+            val endNs = System.nanoTime()
+            val waitMs = ((if (lockedNs > 0) lockedNs else endNs) - startedNs) / 1_000_000
+            // True lock-held time: from taking the lock to leaving the locked block.
+            val holdMs = if (lockedNs > 0) ((if (releasedNs > 0) releasedNs else endNs) - lockedNs) / 1_000_000 else 0
+            val line = "tx wait=${waitMs}ms hold=${holdMs}ms change=$changeKind result=${result.javaClass.simpleName}"
+            if (lockedNs == 0L || waitMs + holdMs >= SLOW_TX_LOG_MS) android.util.Log.i(TIMING_TAG, line)
+            else android.util.Log.d(TIMING_TAG, line)
+        } catch (_: Throwable) {
+            // Timing is diagnostic only; it never changes a transaction's outcome.
+        }
+    }
+
+    /** A transition produced a state that fails [BurnerCapsState.invalidReason]; nothing written. */
+    private class InvalidWrite(reason: String) : IllegalStateException(reason)
 
     // ------------------------------------------------------------------------- pure transitions
 
@@ -248,6 +293,12 @@ class ReservationLedger(
 
     companion object {
         const val LOCK_NAME = "burner_caps.lock"
+
+        /** Logcat tag for the ledger lock timings (BAT-1735 device lock-budget gate). */
+        const val TIMING_TAG = "BurnerLedger"
+
+        /** A transaction this slow (lock wait + work) is logged at INFO. */
+        const val SLOW_TX_LOG_MS = 250L
 
         /**
          * How long a ledger transaction waits for the lock. Below the 5 s Node bridge timeout

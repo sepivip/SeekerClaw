@@ -30,6 +30,20 @@ from public on-chain data + the wallet identity recorded in its filename.
   Linear BAT-1031. Contains only public on-chain data + policy schema;
   no secrets.
 
+- `ultra-usdc-sol-burner-fee-2026-12-18.json` — **CANONICAL** for BAT-1735
+  (burner network-fee allowance and 10% whole-swap fee ceiling). A read-only
+  capture of a Jupiter Ultra USDC→SOL order for the burner
+  (`221Y7STwi4XC8yzT39p8vuKMa8K5XemoXLeDQcsjP1dd`, public key only): the
+  unsigned transaction, the fee decoded from its compute-budget instructions,
+  every `getMultipleAccounts` + `simulateTransaction` answer the policy
+  received (one entry per simulator call, replayed by address list), and an
+  evidence simulation with a pre-snapshot and post-state for every writable
+  account. Its 117 108-lamport fee puts the burner's net SOL change below the
+  pre-fix floor, so it reproduces the 2026-12-15 Saga dry-run false alarm on
+  real data. Loaded at runtime by
+  `tests/nodejs-project/burner-policy-ultra-sol-fee-replay.test.js`.
+  Nothing was signed or sent; Jupiter's `requestId` is redacted.
+
 Audit-trail timestamped captures (`sim-deposit-<unix-ms>.json`,
 `v2-flow-<unix-ms>.json`) are ignored by `.gitignore`. They accumulate locally
 when the capture scripts are re-run; their value is the audit trail, not
@@ -48,6 +62,18 @@ bytes) plus Jupiter session references which are redacted when the fixture
 is committed.
 
 ## Regenerating fixtures
+
+### `ultra-usdc-sol-burner-fee-<date>.json` (BAT-1735)
+
+From `tests/jupiter-ultra` (Node >= 20, dependencies installed):
+
+    op run --env-file=.env.op -- node live-capture-ultra-sol-fee.js [takerPubkey] [usdcAtomic]
+
+It needs only `JUPITER_API_KEY` (no private key) and never signs or sends.
+Fees vary from order to order; keep a capture whose burner net SOL change
+is below the pre-fix floor (`otherAmountThreshold × (1 − toleranceBps/10000)`),
+or the replay test's reproduction check fails. Update the fixture path in the
+replay test if the date changes.
 
 ### `sim-deposit-pinned.json` (archival only — do not regenerate)
 

@@ -405,7 +405,7 @@ object ConfigManager {
      */
     internal fun projectPrefsTuple(provider: String?, authType: String?, model: String?): ModelTuple {
         val p = provider ?: "claude"
-        val m = (model ?: "claude-opus-5-5").trim().ifBlank { "claude-opus-5-5" }
+        val m = (model ?: "claude-opus-5-6").trim().ifBlank { "claude-opus-5-6" }
         return ModelTuple(p, normalizeAuthTypeRaw(p, authType ?: "api_key"), m)
     }
 
@@ -1677,8 +1677,8 @@ object ConfigManager {
             // path uses config.model verbatim — a padded ID breaks provider
             // requests. Blank-after-trim falls back to the default.
             // BAT-1315: default tracks model-registry.json providers[claude].defaultModel.
-            model = (p.getString(KEY_MODEL, "claude-opus-5-5") ?: "claude-opus-5-5")
-                .trim().ifBlank { "claude-opus-5-5" },
+            model = (p.getString(KEY_MODEL, "claude-opus-5-6") ?: "claude-opus-5-6")
+                .trim().ifBlank { "claude-opus-5-6" },
             agentName = livePrefs?.agentName ?: (p.getString(KEY_AGENT_NAME, "MyAgent") ?: "MyAgent"),
             braveApiKey = braveApiKey,
             searchProvider = livePrefs?.searchProvider ?: (p.getString(KEY_SEARCH_PROVIDER, "brave") ?: "brave"),
@@ -3889,7 +3889,7 @@ object ConfigManager {
             else -> "Anthropic"
         }
         val authLabel = platformAuthLabel(config)
-        val aiModel = config?.model ?: "claude-opus-5-5" // BAT-1315; pinned by ModelDefaultCopiesDriftTest
+        val aiModel = config?.model ?: "claude-opus-5-6" // BAT-1315; pinned by ModelDefaultCopiesDriftTest
 
         // Timestamp
         val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US)

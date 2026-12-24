@@ -1351,7 +1351,7 @@ This is the complete list of SeekerClaw tools. Use this for:
 | Tool | Description |
 |------|-------------|
 | `android_camera_capture` | Capture a photo from the device camera |
-| `android_camera_check` | Capture a photo and analyze it with Claude vision |
+| `android_camera_check` | Capture a photo and describe it with the current AI model |
 
 ### Device — Apps
 

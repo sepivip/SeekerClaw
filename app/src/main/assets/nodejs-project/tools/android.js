@@ -189,13 +189,13 @@ const tools = [
     },
     {
         name: 'android_camera_check',
-        description: 'Capture a photo and analyze it with Claude vision. Use only when the user explicitly asks what the camera sees (e.g. "check my dog"). Opens a screen on the phone, so it works only while SeekerClaw is open on the phone\'s screen; otherwise it returns `needs_foreground` — ask the user to open SeekerClaw, then try again.',
+        description: 'Capture a photo and describe it with your current AI model. If `analysis` is "(No vision response)", the model sent no text: see DIAGNOSTICS.md → "Camera check came back empty". Use only when the user explicitly asks what the camera sees (e.g. "check my dog"). Opens a screen on the phone, so it works only while SeekerClaw is open on the phone\'s screen; otherwise it returns `needs_foreground` — ask the user to open SeekerClaw, then try again.',
         input_schema: {
             type: 'object',
             properties: {
                 prompt: { type: 'string', description: 'What to check in the image. Example: "What is my dog doing?"' },
                 lens: { type: 'string', description: 'Camera lens: "back" (default) or "front"' },
-                max_tokens: { type: 'number', description: 'Optional output token cap for vision response (default 400)' }
+                max_tokens: { type: 'number', description: 'Optional output token cap for vision response (default 400, max 1024). On Claude models, 1024 tokens are added for the model\'s own thinking.' }
             }
         }
     },

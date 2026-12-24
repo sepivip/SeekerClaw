@@ -5,6 +5,38 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Anthropic models updated.** The picker now offers Fable 5.2, Fable 5.1,
+  Opus 5.6, Opus 5.5, Sonnet 5.6, Sonnet 5.5, Haiku 5.5 and Haiku 4.5. Opus
+  5.6 is the default for new Anthropic setups. Fable 5, Opus 5 and Sonnet 5
+  are removed from the picker. (BAT-1786)
+- **GPT-6.3 Astra added.** It is available with an OpenAI API key and with a
+  ChatGPT sign-in, and replaces GPT-6 Astra in the picker. GPT-6.2 Sol stays
+  the OpenAI default. (BAT-1786)
+- **Your saved model is kept.** Updating does not change it. If you selected
+  a model that is no longer in the picker, it keeps working, without Extended
+  Thinking, until you switch provider or sign-in method, which moves you to
+  the provider's default. `/provider` in chat always selects the provider's
+  default, as before. (BAT-1786)
+- **Sonnet 5.6 uses medium effort by default,** where Sonnet 5.5 used high.
+  Both are Anthropic's own defaults. (BAT-1786)
+
+### Fixed
+
+- **Photo descriptions get more room on Claude.** When the agent looked at a
+  photo, the model's own thinking could use up the length limit, so the
+  description came back empty or cut off. (BAT-1786)
+- **The agent describes its thinking correctly.** Most Claude models still think
+  when Extended Thinking is off. The agent now says so instead of reporting that
+  thinking is off. (BAT-1786)
+
+### Notes
+
+- Anthropic requires 30-day data retention for Opus 5.6 and the Fable models.
+  If your Anthropic organization uses zero data retention and messages fail
+  with "data retention enabled", select Opus 5.5 or Sonnet 5.6. (BAT-1786)
+
 ## [2.4.0] - 2026-11-27
 
 > **A security release.** The agent now works inside clearer limits: texts and

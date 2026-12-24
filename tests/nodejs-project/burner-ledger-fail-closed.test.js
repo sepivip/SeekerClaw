@@ -158,7 +158,6 @@ const { getConfirmationPolicy, normalizePolicy } = require(path.join(BUNDLE, 'co
 const { routeAndSign } = require(path.join(BUNDLE, 'wallet', 'dispatch'));
 const { ledgerMessage } = require(path.join(BUNDLE, 'wallet', 'ledger-state'));
 const solanaTools = require(path.join(BUNDLE, 'tools', 'solana.js'));
-solanaTools._setNumberToDecimalString((n) => String(n));
 const H = solanaTools.handlers;
 const agentPay = require(path.join(BUNDLE, 'tools', 'agent_pay'));
 let dnsOverrideCalls = 0;

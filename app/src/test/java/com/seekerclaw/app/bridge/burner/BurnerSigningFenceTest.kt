@@ -269,7 +269,7 @@ class BurnerSigningFenceTest {
     // ------------------------------------------------------------------ commit after a sweep / release (bridge)
 
     @Test
-    fun `commit over the bridge - after the sweep is expired, after a release is not found, a replay is ok`() {
+    fun `commit over the bridge - after an UNSIGNED sweep is expired, after an unsigned release is not found, a replay is counted once`() {
         rig.activeBurner()
         val swept = rig.reserve(ttlMs = 1_000)
         rig.clock.addAndGet(2_000)
@@ -277,16 +277,18 @@ class BurnerSigningFenceTest {
         val r1 = ep.handleCommitInternal(swept)
         assertEquals(400, r1.httpStatus)
         assertEquals(ErrorCodes.RESERVATION_EXPIRED, r1.body["error"])
+        assertEquals("never a guessed counted:false", "unconfirmed", ep.scrubResponse(r1.body)["accounting"])
 
         val released = rig.reserve()
-        assertEquals(200, ep.handleReleaseInternal(released).httpStatus)
+        assertEquals(mapOf("ok" to true, "counted" to false), ep.scrubResponse(ep.handleReleaseInternal(released).body))
         val r2 = ep.handleCommitInternal(released)
         assertEquals(400, r2.httpStatus)
         assertEquals(ErrorCodes.RESERVATION_NOT_FOUND, r2.body["error"])
+        assertEquals("unconfirmed", ep.scrubResponse(r2.body)["accounting"])
 
         val committed = rig.reserve(amount = 7)
-        assertEquals(200, ep.handleCommitInternal(committed).httpStatus)
-        assertEquals(mapOf("ok" to true), ep.handleCommitInternal(committed).body)
+        assertEquals(mapOf("ok" to true, "counted" to true), ep.scrubResponse(ep.handleCommitInternal(committed).body))
+        assertEquals(mapOf("ok" to true, "counted" to true), ep.scrubResponse(ep.handleCommitInternal(committed).body))
         assertEquals("debited once", "7", rig.enforcer.status().spentTodaySol)
     }
 
