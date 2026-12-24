@@ -300,7 +300,8 @@ fun BurnerWalletScreen(onBack: () -> Unit) {
                     RecoveryCard(
                         title = "Import not finished",
                         body = "The last key import was interrupted. Nothing signs until you import the key " +
-                            "again or wipe the burner. Today's spending is kept either way.",
+                            "again or wipe the burner. Importing again keeps today's spending. A wipe " +
+                            "deletes the spending record.",
                         enabled = !busy,
                         actions = emptyList(),
                     )
