@@ -67,6 +67,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - **The agent describes its thinking correctly.** Most Claude models still think
   when Extended Thinking is off. The agent now says so instead of reporting that
   thinking is off. (BAT-1786)
+- **The agent knows its own app better.** It no longer tells you that the
+  burner balance can't be read, says that a location can be old and when it was
+  recorded, and gives the right steps when a burner key couldn't be saved. On
+  Discord it no longer mentions buttons, which only Telegram has.
 
 ### Notes
 

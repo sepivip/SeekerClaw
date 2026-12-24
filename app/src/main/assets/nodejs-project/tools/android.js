@@ -158,7 +158,7 @@ const tools = [
     },
     {
         name: 'android_location',
-        description: 'Get current GPS location. Requires ACCESS_FINE_LOCATION permission.',
+        description: 'Get the phone\'s last known location (GPS or network). It does not take a new fix, so the position can be old: `time` (epoch ms) says when it was recorded. Compare it with the current time and tell the user how old it is; never present an old position as where the phone is now. Returns latitude, longitude, accuracy (meters), altitude, provider, time. Requires ACCESS_FINE_LOCATION permission.',
         input_schema: {
             type: 'object',
             properties: {}

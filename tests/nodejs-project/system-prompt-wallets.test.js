@@ -195,6 +195,30 @@ check('burner configured: prompt lists both Burner and Main with caps + network'
     assert.ok(stable.includes('never paraphrase as "your wallet"') || stable.includes('Always name them by role'),
         'must instruct agent to name wallets by role');
 
+    // SAB-AUDIT-v61: /burner/status has returned a live burner balance since BAT-1001, but the
+    // prompt kept calling it "currently null", so the agent told users it couldn't read it.
+    assert.ok(stable.includes('live SOL + USDC balance of both wallets'),
+        'must say wallet_status returns a live balance for both wallets');
+    assert.ok(!/burner BALANCE field is currently/i.test(stable),
+        'must NOT say the burner balance is never available');
+    // SAB-AUDIT-v61 (BAT-1735): a failed attempt whose fee could not be priced is a confirmed
+    // failure (tools/solana.js `_feeUnknown`), not a transaction that may have landed.
+    const slippage = stable.split('\n').find((l) => l.startsWith('**Swap slippage'));
+    assert.ok(slippage, 'must include the swap slippage paragraph');
+    // The whole exception, from its first words to the next topic, so a contradicting sentence
+    // added anywhere inside it fails.
+    const from = slippage.indexOf('One proven failure is not retried either:');
+    const to = slippage.indexOf('Say the tool retried automatically ONLY');
+    assert.ok(from > 0 && to > from, 'must include the unpriced-fee exception before the retry-claims rule');
+    const unpriced = slippage.slice(from, to);
+    assert.ok(unpriced.includes('could not be priced'), 'the exception must be about the unpriced network fee');
+    assert.ok(unpriced.includes('That swap did NOT go through'),
+        'must say that the swap with an unpriced network fee did not go through');
+    assert.ok(!/\b(may|might|could) have landed\b/i.test(unpriced),
+        'an unpriced network fee must not be described as "may have landed"');
+    assert.ok(slippage.slice(0, from).includes('may have landed'),
+        'must keep the "may have landed" warning for the uncertain attempts');
+
     // SAB-AUDIT-v27 / payment-safety phrases — locked here so a future prompt
     // edit can't silently drop them. These are high-risk: dropping them
     // re-opens the "agent paid $0.02 but reported $0.01" UX (multi-call
@@ -244,6 +268,9 @@ check('burner not configured: prompt shows single wallet + Settings hint', () =>
     assert.ok(stable.includes('Settings'), 'must hint at Settings');
     assert.ok(stable.includes('Burner'), 'must mention burner as configurable option');
     assert.ok(stable.includes('mainnet'), 'must mention mainnet');
+    // SAB-AUDIT-v61: DCA orders are always signed by the main wallet (jupiter_dca_create).
+    assert.ok(stable.includes('Recurring DCA orders are always approved in the main wallet'),
+        'must not advertise popup-free DCA as a reason to add a burner');
     // Anti-claim rule: must not assert burner exists when unconfigured.
     assert.ok(!stable.includes('You have two wallets'), 'must NOT claim two wallets when burner unconfigured');
 
@@ -360,9 +387,30 @@ async function flushMicrotasks() {
             'after bridge error: must NOT regress to single-wallet copy');
     });
 
+    // SAB-AUDIT-v61: tools/index.js loads tools/telegram.js on Telegram only and discord.js
+    // ignores buttons, so the Discord prompt must not offer either. ai.js reads CHANNEL once
+    // at load, hence the reload with a Discord config. Runs last: it replaces the config stub.
+    check('Discord prompt: no telegram_* tools, no inline keyboard; Telegram keeps both', () => {
+        const telegram = buildSystemBlocks([], 'test-chat-channel', 'claude-opus-4-7').stable;
+        assert.ok(telegram.includes('telegram_send supports an optional `buttons` parameter'),
+            'Telegram prompt must describe inline keyboard buttons');
+        assert.ok(telegram.includes('The /quick command shows an inline keyboard'),
+            'Telegram prompt must describe the /quick keyboard');
+
+        const aiPath = require.resolve(path.join(BUNDLE, 'ai.js'));
+        const configPath = require.resolve(path.join(BUNDLE, 'config.js'));
+        _stub(configPath, { ...require.cache[configPath].exports, CHANNEL: 'discord' });
+        delete require.cache[aiPath];
+        const discord = require(aiPath).buildSystemBlocks([], 'test-chat-discord', 'claude-opus-4-7').stable;
+        assert.ok(!/telegram_[a-z]+/.test(discord), 'Discord prompt must not name telegram_* tools');
+        assert.ok(!discord.includes('inline keyboard'), 'Discord prompt must not promise an inline keyboard');
+        assert.ok(discord.includes('The /quick command replies with a text list'),
+            'Discord prompt must describe the /quick text list');
+    });
+
     if (failures > 0) {
         console.error(`\n${failures} failure(s).`);
         process.exit(1);
     }
-    console.log('\nPASS: system-prompt-wallets.test.js (4 wallet-section scenarios verified).');
+    console.log('\nPASS: system-prompt-wallets.test.js (4 wallet-section scenarios + Discord prompt verified).');
 })();
