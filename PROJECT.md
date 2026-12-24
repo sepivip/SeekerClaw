@@ -271,6 +271,7 @@ User (Telegram/Discord) <--HTTPS/WSS--> Channel API <--polling/WS--> Node.js Gat
 - **SMS and calls are drafts** — in both editions the agent puts a draft in the notifications; the user taps it and presses Send or Dial. Agent actions that open a screen (camera, app launch, main-wallet signing, adding a contact) need SeekerClaw in front, and otherwise ask the user to open it first (BAT-1409)
 - **js_eval is a guardrail, not an isolation boundary** — it runs in Node's `vm` module, which is not a security boundary. The workspace, module, socket and port guards hold for code that stays inside it; full isolation of `js_eval` is planned (BAT-1409 Phase 2)
 - **Burner orders after a spending-record reset** — a limit or DCA order the burner placed can't be cancelled until 00:00 UTC, and only once the SOL per-transaction cap is set again; for a Trigger V2 order the USDC one works too (BAT-1775)
+- **Recurring DCA with a burner wallet** — while a burner is set up, a new DCA order paid in USDC or SOL can't complete: it is built for the burner's address but signed by the main wallet (BAT-1585)
 - **No light theme** — Dark only (DarkOps single theme)
 - **A declined request stays in the conversation** — after a refusal the request is kept in history, so the next turn may be declined again; `/new` starts fresh (BAT-1705). There is no automatic switch to another model on a refusal
 

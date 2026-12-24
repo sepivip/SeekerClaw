@@ -1,7 +1,7 @@
 ---
 name: burner-wallet
 description: "Operate the burner wallet — a small, app-managed Solana wallet that signs autonomously within caps. Use when: user asks about the burner, autonomous payments, x402, raising/lowering caps, funding the burner, or wiping/swapping the key (paste-only — the app never generates keys). Don't use when: user wants a regular MWA-popup transfer (just call solana_send / solana_swap and let routing decide)."
-version: "1.2.0"
+version: "1.3.0"
 metadata:
   openclaw:
     emoji: "🔥"
@@ -20,7 +20,7 @@ The burner wallet is a small, app-managed Solana wallet that lives inside Seeker
 |-----------|--------|
 | Small autonomous spend (<= per-tx cap) | **Burner** — silent, no popup |
 | x402 payment for a paid API | **Burner** — autonomous by design |
-| Recurring DCA inside daily cap | **Burner** |
+| Recurring DCA order | **Main** — always signed in the wallet app. While a burner is configured, a DCA order paid in USDC or SOL can't complete (known bug): tell the user instead of trying |
 | Price-triggered limit order inside cap | **Burner** |
 | Large transfer (> per-tx cap) | **Main** — requires user popup |
 | User says "send from my wallet" / "approve in Phantom" | **Main** |
@@ -41,10 +41,12 @@ The burner has four caps, all stored as atomic units (lamports for SOL, microuni
 
 - **per_tx_sol**: max SOL per single transaction
 - **per_tx_usdc**: max USDC per single transaction
-- **daily_sol**: max SOL spent in a 24-hour window (UTC midnight rollover)
-- **daily_usdc**: max USDC spent in a 24-hour window (UTC midnight rollover)
+- **daily_sol**: max SOL spent per UTC day
+- **daily_usdc**: max USDC spent per UTC day
 
-A transaction must pass BOTH per-tx AND daily checks to route through the burner. Above either cap, the agent gets a "block" decision and must propose either a cap raise (in the SeekerClaw app: Settings → Burner Wallet) or a main-wallet fallback.
+A transaction must pass BOTH per-tx AND daily checks to route through the burner. Above either cap the action is refused (`burner_cap_exceeded`); nothing moves to the main wallet by itself. Relay the block message: it names the retry that works for that tool. Sends (`solana_send`, `solana_send_token`) and V2 limit orders can be retried on the Main wallet if the user agrees. Swaps, DCA and V1 limit orders have no main-wallet retry while a burner is configured: lower the amount, or the user raises the cap in the SeekerClaw app (Settings → Burner Wallet).
+
+**What counts toward the daily cap:** a spend counts from the moment the burner signs it, even if it then fails or times out, because it may still have landed. The tool result says so in `capAccounting` (`counted`, `not_counted`, `unconfirmed`). Never resend a payment just because it failed after signing. Network fees don't count.
 
 Daily windows reset at **00:00 UTC**. If the user is in a different timezone, mention this — "daily caps reset at midnight UTC, which is X your local time."
 
@@ -58,6 +60,20 @@ Good pattern when a transaction is blocked by a cap:
 
 Never try to work around a cap refusal — the user controls caps, period.
 
+## When burner spending is stopped
+
+If the burner's spending record can't be trusted, every burner spend is refused with one of these codes. This is NOT "over cap": don't suggest the Main wallet, relay the tool's `reason`. `wallet_status` shows the state in `burnerSpending`.
+
+| Code | What the user does in Settings → Burner Wallet |
+|------|------|
+| `ledger_unreadable` | Reset spending record (or Wipe) |
+| `record_missing` | Start new spending record (or Wipe) |
+| `lifecycle_incomplete` | Finish the wipe, or import the key again |
+| `recovery_hold` | Wait: spending resumes at 00:00 UTC. The reset set every cap to 0, so they also set their caps again |
+| `ledger_unavailable`, `bridge_unreachable`, `ledger_busy` | Nothing: try again in a moment |
+
+Full details: DIAGNOSTICS.md → "Burner spending stopped".
+
 ## Funding the burner
 
 The burner has its own pubkey separate from the main wallet. To fund it, the user sends SOL or USDC from any source (their main wallet, an exchange, another wallet) to the burner's address.
@@ -70,8 +86,8 @@ Recommend small amounts — the burner is **disposable**. Don't suggest funding 
 
 **SeekerClaw does not generate keys.** Every burner key was pasted by the user from an external source that can produce an importable private key — Phantom export, Solflare export, or `solana-keygen new`. (Hardware wallets like Ledger / Trezor deliberately do NOT expose private keys for export, so they are not a usable source for the burner.) There is no in-app "rotate" or "generate" path.
 
-- **Wipe**: deletes the burner private key. After wipe, the burner is unconfigured; tools fall back to MWA. The wipe dialog shows the burner address explicitly so the user can drain it first if they forgot.
-- **Swapping to a different burner key**: wipe the current one, then paste a fresh key (sourced from one of the externally-generated options above) in the setup form that re-appears. Old key is unrecoverable — recommend draining the old burner BEFORE wiping.
+- **Wipe**: deletes the burner private key. It also deletes the spending record. After wipe, the burner is unconfigured; tools fall back to MWA. The wipe dialog shows the burner address explicitly so the user can drain it first if they forgot.
+- **Swapping to a different burner key**: wipe the current one, then paste a fresh key (sourced from one of the externally-generated options above) in the setup form that re-appears. SeekerClaw can't recover the old key: funds left on the old address can only be moved with the user's own copy of that key, so recommend draining the old burner BEFORE wiping.
 
 Wipe lives in Settings → Burner Wallet → Danger Zone. The agent can REMIND the user to drain the burner before wiping, but cannot trigger wipe from chat (it's a Settings UI gesture, intentional friction).
 
@@ -79,7 +95,7 @@ If a user asks the agent to "generate a wallet" or "create a burner key" in any 
 
 ## Network
 
-V1 supports **Solana mainnet only**. Devnet is deferred to V2. Caps + the design (~$5 max at risk in any 24h window with conservative defaults) make mainnet device testing safe.
+V1 supports **Solana mainnet only**. Devnet is deferred to V2. Every cap starts at 0, so the burner can't spend until the user sets caps. The daily caps bound what it can spend in one UTC day.
 
 ## Common patterns
 
@@ -87,13 +103,13 @@ V1 supports **Solana mainnet only**. Devnet is deferred to V2. Caps + the design
 → Routing decision: burner (under cap) → silent send → reply with signature + "from your Burner wallet."
 
 **User: "Buy 1 SOL of USDC"**
-→ `solana_quote` first (always), confirm with user, `solana_swap`. Routing decides; the agent narrates which wallet signed.
+→ `solana_quote` first (always) and show it, then `solana_swap`. Don't run your own yes/no: the system asks for a YES when the action needs one (spending USDC or SOL under the caps is silent, spending any other token asks once). Routing decides; the agent narrates which wallet signed.
 
 **User: "Pay this x402 endpoint"**
 → `agent_pay(url, max_usdc)` reads the cap the user provided, fetches the 402 challenge, builds a USDC transfer, routes through burner. See **## agent_pay** below.
 
 **User: "What's my burner balance?"**
-→ `wallet_status` returns caps + today's spend + remaining daily for the burner. The burner's BALANCE field is currently `null` / "unavailable" (RPC balance fetch is a known follow-up). Tell the user "burner balance is temporarily unavailable" rather than reporting "0". Main-wallet balance is fetched live and is real.
+→ `wallet_status` returns the live SOL + USDC balance of both wallets, plus caps, today's spend and remaining daily for the burner. If `balanceAvailable` is false or a display field reads "unavailable", the read failed: say "burner balance is temporarily unavailable", never "0".
 
 **User: "Raise my daily SOL cap to 0.5"** (a raise: Settings → Burner Wallet only)
 → Explain that raising caps is only possible in the SeekerClaw app: Settings → Burner Wallet. Do not call `wallet_set_caps` for a raise.
@@ -106,7 +122,7 @@ V1 supports **Solana mainnet only**. Devnet is deferred to V2. Caps + the design
 
 ## agent_pay
 
-**What it does:** `agent_pay(url, max_usdc)` fetches an x402-protected HTTP endpoint and pays the demanded USDC fee from the burner wallet. The flow is: GET → 402 with payment requirements → build USDC transfer → burner signs → retry GET with proof header → return resource. The whole thing is one tool call.
+**What it does:** `agent_pay(url, max_usdc)` fetches an x402-protected HTTP endpoint and pays the demanded USDC fee from the burner wallet. The flow is: request → 402 with payment requirements → build USDC transfer → burner signs → same request again with the proof header → return resource. The whole thing is one tool call.
 
 **When to use it:**
 - Paid APIs (pay.sh catalog services, x402-enabled endpoints)
@@ -114,13 +130,13 @@ V1 supports **Solana mainnet only**. Devnet is deferred to V2. Caps + the design
 - Any endpoint that returns 402 Payment Required with x402 v1 OR v2 payment requirements
 
 **x402 protocol version support:**
-- **v1** — fully supported: detect, build, AND settle. Production-pinned against `tests/payment/fixtures/paysh-sandbox-success.json`.
-- **v2** — detect + build supported (handles CAIP-2 `solana:<genesis>` network, `amount` field, `payment-required` header delivery, multi-chain pick-Solana). **Settle on v2 currently rejects with `v2_settle_not_implemented`** — the agent recognizes v2 challenges and can build the USDC transfer, but cannot complete payment until the v2 success-response fixture is captured from a real endpoint (Phase 5 of BAT-582 v1.6). If the user wants to pay a v2 endpoint right now, surface this honestly: "I can detect this is x402 v2 and prepare the payment, but settlement on v2 isn't yet wired — try again after the v2 capture lands."
+- **v1 and v2** — fully supported: detect, build and settle.
 - **v3+** — rejected as `unsupported_version` (forward-compat fail-closed).
 
 **Hard limits (V1 envelope):**
 - HTTPS only (debug builds also accept http://localhost for sandbox testing)
-- GET only — no POST, PUT, DELETE (POST support is planned in a follow-up phase)
+- GET (default) or POST — no PUT, PATCH, DELETE. POST needs a JSON `body` (≤ 8 KB)
+- GET runs silently under the caps. POST always asks the user for confirmation, because it can send an SMS, post content or trigger other actions
 - Solana mainnet only — multi-chain offers (Base + Solana) pick Solana; EVM-only is rejected as `no_solana_offer`
 - USDC only (asset must be the canonical USDC mint `EPjFWdd5...`; EVM USDC contracts rejected as `non_usdc_asset`)
 - Single payment per call (no retry chains)
@@ -131,7 +147,7 @@ V1 supports **Solana mainnet only**. Devnet is deferred to V2. Caps + the design
 
 **What NOT to use it for:**
 - Regular HTTP fetches — use `web_fetch` for unauthenticated content
-- POST / PUT / DELETE — agent_pay is GET-only (POST support is a future BAT)
+- PUT / PATCH / DELETE — only GET and POST are supported
 - Authenticated APIs that use Bearer tokens, API keys, or OAuth — agent_pay only handles x402
 - Endpoints that don't speak x402 — if the response isn't 402 with x402 v1/v2 requirements, the tool either returns the resource directly (200) or fails with `no_protocol_match`
 
