@@ -47,8 +47,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
   the network times out or the result is unclear. Before, a payment that went
   through could be missed, so the burner could spend past its daily cap. An
   amount can now count even when the transaction didn't go through. The total
-  resets at 00:00 UTC, and setting the phone's clock back no longer resets it.
-  Wiping the burner or resetting its spending record still clears it. (BAT-1735)
+  resets at 00:00 UTC; a payment still in progress then counts in the new day.
+  Setting the phone's clock back no longer resets it. Wiping the burner or
+  resetting its spending record still clears it. (BAT-1735)
 - **A burner problem stops the payment instead of switching wallets.** If the
   burner's spending record can't be read, or a wipe or import didn't finish,
   burner payments stop and Settings → Burner Wallet shows the repair step.
@@ -73,8 +74,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
   If your Anthropic organization uses zero data retention and messages fail
   with "data retention enabled", select Opus 5.5 or Sonnet 5.6. (BAT-1786)
 - After you reset the burner's spending record, an order the burner placed can't
-  be cancelled until 00:00 UTC, and only once you have set a per-transaction cap
-  again. (BAT-1735)
+  be cancelled until 00:00 UTC, and only once you have set the SOL
+  per-transaction cap again. (BAT-1735)
 
 ## [2.4.0] - 2026-11-27
 
