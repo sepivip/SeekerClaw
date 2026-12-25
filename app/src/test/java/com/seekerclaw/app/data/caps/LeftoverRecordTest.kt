@@ -17,6 +17,9 @@ import com.seekerclaw.app.testing.BurnerRig.Companion.HOUR
 import com.seekerclaw.app.testing.BurnerRig.Companion.key
 import com.seekerclaw.app.testing.BurnerRig.Companion.pub
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -186,10 +189,10 @@ class LeftoverRecordTest {
             "unrelated" to """{"provider":"anthropic","model":"some-model"}""",
             "only new fields" to """{"generation":null,"lifecycle":null,"spendBlockedUntilMs":0,"retiredPubkey":null}""",
         )
-        val fields = JSONObject(ALL_ZERO).keys().asSequence().toList()
+        val fields = Json.parseToJsonElement(ALL_ZERO).jsonObject.keys
         assertEquals(8, fields.size)
         for (record in listOf(ALL_ZERO, oldRecord(spentSol = "10", pending = holds("a" to 1_000)))) {
-            for (f in fields) incomplete["${incomplete.size}: no $f"] = JSONObject(record).apply { remove(f) }.toString()
+            for (f in fields) incomplete["${incomplete.size}: no $f"] = without(f, record)
         }
         for (withKey in listOf(false, true)) {
             if (withKey) putKey()
@@ -219,7 +222,7 @@ class LeftoverRecordTest {
     fun `a current record without its spent total stops`() {
         rig.activeBurner()
         val whole = rig.capsFile.readText()
-        rig.capsFile.writeText(JSONObject(whole).apply { remove("spentSol") }.toString())
+        rig.capsFile.writeText(without("spentSol", whole))
         assertEquals("unreadable", bridgeStatus()["ledger"])
         assertEquals(ReserveResult.Rejected(Reasons.LEDGER_UNREADABLE), rig.reserveResult(1))
         rig.capsFile.writeText(whole)
@@ -442,6 +445,10 @@ class LeftoverRecordTest {
         assertEquals(Result.Ok, rig.lifecycle.import(key(3), pub(3)))
         assertZeroCaps("unreadable key", rig.record()!!)
     }
+
+    /** [record] with one field taken out. (Android's own JSON class is only a stub in unit tests.) */
+    private fun without(field: String, record: String): String =
+        JsonObject(Json.parseToJsonElement(record).jsonObject - field).toString()
 
     private fun holds(vararg h: Pair<String, Long>): String = h.joinToString(",") { (id, amount) ->
         """{"id":"$id","name":"burner.daily.sol","atomicAmount":"${BigInteger.valueOf(amount)}","createdAtMs":${NOW - 60_000},"expiresAtMs":$NOW}"""
