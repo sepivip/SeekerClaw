@@ -5,6 +5,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-25
+
+> **New models and tighter controls.** Claude Opus 5.6, Sonnet 5.6 and Fable
+> 5.2 and GPT-6.3 Astra join the picker, only the owner can answer a
+> confirmation, and every burner payment counts toward its daily cap. Agent
+> memory, skills, settings, wallets and your selected model carry over.
+
 ### Changed
 
 - **Anthropic models updated.** The picker now offers Fable 5.2, Fable 5.1,

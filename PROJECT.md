@@ -279,8 +279,8 @@ User (Telegram/Discord) <--HTTPS/WSS--> Channel API <--polling/WS--> Node.js Gat
 
 | Metric | Count |
 |--------|-------|
-| Total commits | 836 |
-| PRs merged | 376 (of 419 opened) |
+| Total commits | 888 |
+| PRs merged | 392 (of 436 opened) |
 | AI Providers | 5 (Claude, OpenAI, OpenRouter, xAI/Grok, Custom) |
 | Tools | 64 built-in on Telegram, 60 on Discord (18 Solana/Jupiter, 13 Android bridge, 6 memory, 6 file, 5 cron, 4 telegram [Telegram channel only], 3 system, 2 web, 2 skill, 2 wallet [wallet_status, wallet_set_caps], 1 session, 1 env, 1 agent_pay [x402]) + MCP dynamic |
 | Skills | 22 bundled (incl. paysh-catalog + burner-wallet); user-installed skills live on the device and are not counted |
@@ -288,8 +288,8 @@ User (Telegram/Discord) <--HTTPS/WSS--> Channel API <--polling/WS--> Node.js Gat
 | Android Bridge endpoints | 43 (34 core routes in `AndroidBridge.kt` incl. `/ping`, plus 9 burner-wallet and Jupiter order-ownership routes in `BurnerBridgeEndpoints.kt`) |
 | Telegram commands | 17 (`/start` + 16 `/`-menu commands; aliases `/commands` → `/help` and `/skills` → `/skill` not counted) |
 | Channels | 2 (Telegram + Discord) |
-| Lines of JS | ~45,600 (93 agent source files: 47 top-level modules incl. main.js / message-handler.js / ai.js, tools/ [13 tool modules + index + 4 shell/send helpers], providers/ [5 adapters + index], wallet/, payment/, confirmation/, jupiter/, caps/; excludes node_modules, vendored sql-wasm.js + markdown-it, and tests) |
-| Lines of Kotlin | ~47,100 (122 files in app/src/main/java; excludes ~25,200 lines of unit tests) |
+| Lines of JS | ~47,400 (99 agent source files: 48 top-level modules incl. main.js / message-handler.js / ai.js, tools/ [13 tool modules + index + 4 shell/send helpers], providers/ [5 adapters + index], wallet/, payment/, confirmation/, jupiter/, caps/; excludes node_modules, vendored sql-wasm.js + markdown-it, and tests) |
+| Lines of Kotlin | ~48,600 (124 files in app/src/main/java; excludes ~27,600 lines of unit tests) |
 | SQL.js tables | 5 (api_request_log, chunks, files, meta, sessions) |
 | Themes | 1 (DarkOps only) |
 
@@ -323,6 +323,7 @@ User (Telegram/Discord) <--HTTPS/WSS--> Channel API <--polling/WS--> Node.js Gat
 
 | Date | Feature | PR |
 |------|---------|-----|
+| 2026-12-25 | **Release: v2.5.0** — new models and tighter controls: Opus 5.6 (new Anthropic default), Sonnet 5.6, Fable 5.2 and GPT-6.3 Astra join the picker, and a saved model is never moved by an update (BAT-1786); only the owner's own reply answers a confirmation, and Discord alerts go only to the owner's DM (BAT-1784); every payment the burner signs counts toward its daily cap, and a burner problem stops the payment instead of switching wallets (BAT-1735); burner caps saved by an older version on a phone with no burner key no longer count as a damaged burner (BAT-1790); the agent's self-knowledge matches the app (SAB-AUDIT-v61, full). | #476–#492 |
 | 2026-12-24 | Fix: **an old burner record without a key no longer stops payments** (BAT-1790) — version 2.4.0 and older could save burner caps on a phone with no burner key. The new spending record check read that as a damaged burner and refused every swap, send, limit order and DCA. Such a record now counts as no burner, so these go to the main wallet with its usual confirmation. This applies only to a record in the exact old format whose key is confirmed absent; anything else still stops. Importing a key over it starts with all caps at 0 and keeps the day's total and open holds. A burner key that is there but can't be read shows "Burner status unavailable" instead of the setup screen. SAB-AUDIT-v62 (delta). | #492 |
 | 2026-12-24 | Fix: **every signed burner spend counts toward the daily cap** (BAT-1735) — the amount counts from the moment the burner signs, so a lost confirmation, a timeout or an app restart can no longer hide a spend; an expired signed hold is counted once. The spending record is one locked transaction across the app's two processes, and an unreadable record or an unfinished wipe or import stops burner spending with a repair step instead of moving the spend to the main wallet. The UTC day only rolls forward, so setting the clock back no longer clears the total. A burner swap is retried only on Jupiter's confirmed slippage failure, and a burner swap to SOL is refused when its network fees pass 10% of the guaranteed output or 0.01 SOL. Confirmations for main-wallet sends, limit orders and DCA orders name the main wallet; a swap from a token other than SOL or USDC stays unlabeled, because either wallet may sign it. SAB-AUDIT-v57 and v58 (deltas). | #477, #479, #487 |
 | 2026-12-23 | Feat: **Opus 5.6, Sonnet 5.6, Fable 5.2 and GPT-6.3 Astra in the model picker** (BAT-1786) — Opus 5.6 is the default for new Claude setups; GPT-6.2 Sol stays the OpenAI default. Fable 5, Opus 5, Sonnet 5 and GPT-6 Astra leave the picker (latest plus one previous per line). A saved model is never moved by an update, and one that left the picker keeps working, without Extended Thinking, until the provider or sign-in method changes. Opus 5.6 and the Fable models need 30-day data retention at Anthropic. Without it the user sees Anthropic's 400 error, and the agent's troubleshooting guide names Opus 5.5 and Sonnet 5.6 as the way out. Photo descriptions on Claude get 1,024 more output tokens, because the model's thinking could use up the limit and leave them empty or cut off. SAB-AUDIT-v60 (delta). | #483 |

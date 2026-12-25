@@ -159,6 +159,18 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           fi
 
+      # An RC has no CHANGELOG heading, so its notes are only GitHub's PR list.
+      # Say at the top of the public pre-release that it is a test build.
+      - name: Label a release candidate
+        id: label
+        run: |
+          case "$GITHUB_REF_NAME" in
+            v2.5.0-rc*) TEXT="**Testing only, burner verification pending.** This is a release candidate, not the final version." ;;
+            *-rc*) TEXT="**Testing only.** This is a release candidate, not the final version." ;;
+            *) TEXT="" ;;
+          esac
+          echo "text=$TEXT" >> "$GITHUB_OUTPUT"
+
       - name: Create GitHub Release (with changelog)
         if: steps.changelog.outputs.found == 'true'
         uses: softprops/action-gh-release@v2
@@ -175,6 +187,7 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: SeekerClaw ${{ steps.version.outputs.tag }}
+          body: ${{ steps.label.outputs.text }}
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-rc') }}
           files: artifacts/*

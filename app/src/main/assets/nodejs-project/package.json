@@ -1,6 +1,6 @@
 {
   "name": "seekerclaw-agent",
-  "version": "2.3.1",
+  "version": "2.5.0",
   "description": "SeekerClaw AI Agent — OpenClaw-compatible gateway for Solana Seeker",
   "main": "main.js",
   "private": true
