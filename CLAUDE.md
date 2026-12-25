@@ -59,7 +59,7 @@
 
 | Version | Current | Location |
 |---------|---------|----------|
-| **App** | `2.4.0` (code 26) | `app/build.gradle.kts` → `appVersionName` / `appVersionCode` vals |
+| **App** | `2.5.0` (code 27) | `app/build.gradle.kts` → `appVersionName` / `appVersionCode` vals |
 | **OpenClaw** | `2026.4.10` | `app/build.gradle.kts` → `openclawVersion` val |
 | **Node.js** | `18 LTS` | `app/build.gradle.kts` → `nodejsVersion` val |
 

@@ -276,7 +276,7 @@ Full Jupiter DEX integration via MWA (Mobile Wallet Adapter). Tested on Solana S
 **`.github/workflows/release.yml`** — triggered by `v*` tags; two build jobs run in parallel, then `release` waits for both:
 1. `build-dappstore` — signed APK (`assembleDappStoreRelease`), renamed to `SeekerClaw-{tag}.apk`
 2. `build-googleplay` — signed AAB (`bundleGooglePlayRelease`), renamed to `SeekerClaw-{tag}.aab`
-3. `release` — downloads both artifacts, extracts changelog, creates GitHub Release
+3. `release` — downloads both artifacts, extracts changelog, creates GitHub Release. An `-rc` tag becomes a pre-release whose notes start with "Testing only"
 
 **GitHub Secrets:**
 
