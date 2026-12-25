@@ -32,6 +32,15 @@ class BurnerScreenModeTest {
         }
     }
 
+    /** Codex on PR #492: the outer Settings row must not offer a setup the screen itself withholds. */
+    @Test
+    fun `the Settings row says Set Up exactly when the screen would`() {
+        for (key in KeyFileState.values()) for (pubkey in listOf(null, "Pub")) {
+            assertEquals("$pubkey $key", pubkey == null && key == KeyFileState.ABSENT, offersBurnerSetUp(pubkey, key))
+            assertEquals("$pubkey $key", screenMode(pubkey, key, status(LedgerStatus.OK)) == ScreenMode.EMPTY, offersBurnerSetUp(pubkey, key))
+        }
+    }
+
     @Test
     fun `a stopped record decides the screen before the key does`() {
         for ((pubkey, key) in listOf(null to KeyFileState.ABSENT, "Pub" to KeyFileState.PRESENT)) {

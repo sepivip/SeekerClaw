@@ -10,6 +10,13 @@ internal enum class ScreenMode {
 }
 
 /**
+ * BAT-1790: whether the Settings row says "Set Up". Like [ScreenMode.EMPTY], only when the key file
+ * is confirmed absent: until that is known, the row says "Manage", and the screen behind it explains.
+ */
+internal fun offersBurnerSetUp(pubkey: String?, keyFile: KeyFileState): Boolean =
+    pubkey == null && keyFile == KeyFileState.ABSENT
+
+/**
  * The screen mode from the spending record's state first, the key second. The v2.4.0 code chose on
  * `pubkey` alone, which mid-wipe showed the empty "Set up burner" screen.
  *

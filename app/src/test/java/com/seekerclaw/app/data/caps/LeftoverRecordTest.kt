@@ -34,7 +34,8 @@ import java.math.BigInteger
  *
  * Those versions could write `burner_caps.json` on a phone with no burner (caps set from chat).
  * With no key it must read as "no burner", or every spend is refused for good. That reading is
- * narrow: the exact old format AND a key file confirmed absent. Anything else stops.
+ * narrow: the exact old format, with every field it had, AND a key file confirmed absent. Anything
+ * else stops.
  *
  * [CAPS_ONLY] and [oldRecord] are the bytes the v2.4.0 code writes (captured by running the
  * v2.4.0 `CapEnforcer.setCaps` and `reserve`), not a re-encoding by today's class.
@@ -174,6 +175,57 @@ class LeftoverRecordTest {
         assertEquals("a generation alone is not a valid record", "unreadable", bridgeStatus()["ledger"])
     }
 
+    /**
+     * Codex M1 on PR #492: the original fields must really be in the file. Filled in from defaults,
+     * `{}` would read as an empty old record: "no burner" without a key, and nothing spent with one.
+     */
+    @Test
+    fun `an empty, unrelated or incomplete record stops, with and without a key`() {
+        val incomplete = linkedMapOf(
+            "empty" to "{}",
+            "unrelated" to """{"provider":"anthropic","model":"some-model"}""",
+            "only new fields" to """{"generation":null,"lifecycle":null,"spendBlockedUntilMs":0,"retiredPubkey":null}""",
+        )
+        val fields = JSONObject(ALL_ZERO).keys().asSequence().toList()
+        assertEquals(8, fields.size)
+        for (record in listOf(ALL_ZERO, oldRecord(spentSol = "10", pending = holds("a" to 1_000)))) {
+            for (f in fields) incomplete["${incomplete.size}: no $f"] = JSONObject(record).apply { remove(f) }.toString()
+        }
+        for (withKey in listOf(false, true)) {
+            if (withKey) putKey()
+            for ((what, record) in incomplete) {
+                leave(record)
+                val s = bridgeStatus()
+                assertEquals("$what, key=$withKey", "unreadable", s["ledger"])
+                assertNothingWrites(Reasons.LEDGER_UNREADABLE)
+                assertEquals(CommitResult.Failed(Reasons.LEDGER_UNREADABLE), runBlocking { rig.enforcer.commit("a") })
+                assertEquals(Result.Refused(BurnerWalletLifecycle.Reasons.LEDGER_UNREADABLE), rig.lifecycle.import(key(2), pub(2)))
+                assertEquals("$what, key=$withKey", record, rig.capsFile.readText())
+            }
+        }
+    }
+
+    @Test
+    fun `control - a complete old record of zeroes is no burner`() {
+        leave(ALL_ZERO)
+        val s = bridgeStatus()
+        assertEquals("ok", s["ledger"])
+        assertEquals(false, s["configured"])
+        assertNothingWrites(Reasons.BURNER_NOT_CONFIGURED)
+    }
+
+    /** A current record is held to the same rule: a missing total must not read as nothing spent. */
+    @Test
+    fun `a current record without its spent total stops`() {
+        rig.activeBurner()
+        val whole = rig.capsFile.readText()
+        rig.capsFile.writeText(JSONObject(whole).apply { remove("spentSol") }.toString())
+        assertEquals("unreadable", bridgeStatus()["ledger"])
+        assertEquals(ReserveResult.Rejected(Reasons.LEDGER_UNREADABLE), rig.reserveResult(1))
+        rig.capsFile.writeText(whole)
+        assertEquals("control", "ok", bridgeStatus()["ledger"])
+    }
+
     // ------------------------------------------------------------------ status races
 
     @Test
@@ -263,6 +315,11 @@ class LeftoverRecordTest {
             assertNotAdopted()
             assertEquals("1210", rig.record()!!.spentSol)
             assertEquals(emptyList<PendingReservation>(), rig.record()!!.pending)
+            // The rewrite spells the newer fields out as null / 0. It is still an old record.
+            assertTrue(rig.capsFile.readText().contains("\"lifecycle\":null"))
+            val s = bridgeStatus(BurnerRig(dir))
+            assertEquals(if (unknown) "unavailable" else "ok", s["ledger"])
+            assertEquals(false, s["configured"])
             rig = BurnerRig(dir) // a new process: no ids remembered
         }
     }
@@ -397,6 +454,10 @@ class LeftoverRecordTest {
         /** What v2.4.0 leaves after a caps save on a phone with no burner. */
         const val CAPS_ONLY =
             """{"capPerTxSol":"50000000","capPerTxUsdc":"5000000","capDailySol":"200000000","capDailyUsdc":"20000000","windowStartMs":0,"spentSol":"0","spentUsdc":"0","pending":[]}"""
+
+        /** The same record with nothing in it. */
+        const val ALL_ZERO =
+            """{"capPerTxSol":"0","capPerTxUsdc":"0","capDailySol":"0","capDailyUsdc":"0","windowStartMs":0,"spentSol":"0","spentUsdc":"0","pending":[]}"""
 
         /** What v2.4.0 leaves once something was reserved or spent on day 0. */
         fun oldRecord(spentSol: String = "0", pending: String = ""): String =

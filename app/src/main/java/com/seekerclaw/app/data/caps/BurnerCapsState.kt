@@ -1,5 +1,6 @@
 package com.seekerclaw.app.data.caps
 
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 import java.math.BigInteger
 
@@ -23,6 +24,11 @@ import java.math.BigInteger
  * The four cap fields hold the user's configured limits. The `spentSol` /
  * `spentUsdc` fields are running totals for the current UTC day. The window only moves
  * FORWARD (BAT-1735 §D): a clock set back keeps today's totals.
+ *
+ * The eight fields every version has written are [Required] (BAT-1790): a file without one of them
+ * does not decode, so it is an unreadable record. Without that, `{}` or an unrelated object would
+ * fill up with the defaults below and pass as an empty v2.4.0 record, which is "no burner" on a
+ * phone with no key. The defaults are only for records this code creates.
  *
  * @property capPerTxSol per-transaction SOL cap, atomic lamports as
  *           decimal string. "0" means burner disabled for SOL.
@@ -55,14 +61,14 @@ import java.math.BigInteger
  */
 @Serializable
 data class BurnerCapsState(
-    val capPerTxSol: String = "0",
-    val capPerTxUsdc: String = "0",
-    val capDailySol: String = "0",
-    val capDailyUsdc: String = "0",
-    val windowStartMs: Long = 0L,
-    val spentSol: String = "0",
-    val spentUsdc: String = "0",
-    val pending: List<PendingReservation> = emptyList(),
+    @Required val capPerTxSol: String = "0",
+    @Required val capPerTxUsdc: String = "0",
+    @Required val capDailySol: String = "0",
+    @Required val capDailyUsdc: String = "0",
+    @Required val windowStartMs: Long = 0L,
+    @Required val spentSol: String = "0",
+    @Required val spentUsdc: String = "0",
+    @Required val pending: List<PendingReservation> = emptyList(),
     val generation: String? = null,
     val lifecycle: String? = null,
     val spendBlockedUntilMs: Long = 0L,
@@ -84,7 +90,8 @@ data class BurnerCapsState(
      * BAT-1790: exactly the shape v2.4.0 and older could write: no lifecycle AND none of the fields
      * BAT-1735 added, in the record or in any hold. Only such a record can be the leftover of a
      * phone with no burner (those versions could write one without a key). A null lifecycle beside
-     * any newer field is an inconsistent record and never gets that reading.
+     * any newer field is an inconsistent record and never gets that reading. The original eight
+     * fields need no check here: a record without one of them does not decode.
      */
     val isOldFormat: Boolean
         get() = lifecycle == null && generation == null && spendBlockedUntilMs == 0L && retiredPubkey == null &&

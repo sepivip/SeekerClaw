@@ -70,7 +70,7 @@ N/A: no description changed. `wallet_set_caps` says "Refuses cleanly if no burne
 
 ## Code Issues Found
 
-None beyond BAT-1790 itself.
+One, found in Codex's review of PR #492 and fixed in the same PR: a record missing one of its eight original fields was filled in with defaults and passed as "no burner". It now reports `ledger_unreadable`. DIAGNOSTICS and the `burner-wallet` skill already describe that code and its repair (Reset spending record, or Wipe), so no text and no score changed.
 
 ## Remaining Gaps
 

@@ -73,6 +73,7 @@ const BONK_MINT = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
 const JUP_MINT = 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN';
 let mainWalletTouches = [];   // ensureWalletAuthorized / execute calls = main-wallet signing path
 let jupiterNetworkCalls = [];
+let ultraTakers = [];         // the wallet each swap order is made for
 const solanaPath = require.resolve(path.join(BUNDLE, 'solana.js'));
 require.cache[solanaPath] = {
     id: solanaPath, filename: solanaPath, loaded: true,
@@ -110,7 +111,7 @@ require.cache[solanaPath] = {
             jupiterNetworkCalls.push('price');
             return Object.fromEntries((Array.isArray(ids) ? ids : []).map(id => [id, { usdPrice: 10 }]));
         },
-        jupiterUltraOrder: async () => { jupiterNetworkCalls.push('ultraOrder'); return { error: 'stubbed' }; },
+        jupiterUltraOrder: async (_in, _out, _amount, taker) => { jupiterNetworkCalls.push('ultraOrder'); ultraTakers.push(taker); return { error: 'stubbed' }; },
         jupiterUltraExecute: async () => { mainWalletTouches.push('ultraExecute'); return { error: 'stubbed' }; },
         jupiterTriggerExecute: async () => { mainWalletTouches.push('triggerExecute'); return { error: 'stubbed' }; },
         jupiterRecurringExecute: async () => { mainWalletTouches.push('recurringExecute'); return { error: 'stubbed' }; },
@@ -173,6 +174,7 @@ function reset() {
     bridgeResponses = {};
     mainWalletTouches = [];
     jupiterNetworkCalls = [];
+    ultraTakers = [];
     coreNet = [];
     dnsOverrideCalls = 0;
     fetchOverrideCalls = 0;
@@ -710,11 +712,14 @@ async function gate(tool, args, triggerV2 = false) {
             assert.strictEqual(control.policy.reason, 'ledger_unavailable');
         });
     }
+    // The main route, checked apart from the confirmation: sends reach the main signer, and a swap
+    // order is made for the main wallet's address.
+    const swapForMain = () => ultraTakers.length === 1 && ultraTakers[0] === MAIN_PUBKEY;
     for (const [name, run, reached] of [
         ['solana_send SOL', () => H.solana_send({ to: RECIPIENT, amount: 0.01 }), () => endpoints().includes('/solana/sign')],
         ['solana_send_token USDC', () => H.solana_send_token({ to: RECIPIENT, mint: USDC_MINT, amount: '1' }), () => endpoints().includes('/solana/sign')],
-        ['solana_swap SOL→USDC (capped input)', () => H.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.01 }), () => jupiterProgress().length > 0],
-        ['solana_swap BONK→JUP (uncapped input)', () => H.solana_swap({ inputToken: 'BONK', outputToken: 'JUP', amount: 5 }), () => jupiterProgress().length > 0],
+        ['solana_swap SOL→USDC (capped input)', () => H.solana_swap({ inputToken: 'SOL', outputToken: 'USDC', amount: 0.01 }), swapForMain],
+        ['solana_swap BONK→JUP (uncapped input)', () => H.solana_swap({ inputToken: 'BONK', outputToken: 'JUP', amount: 5 }), swapForMain],
     ]) {
         await check(`H handler ${name} → goes to the main wallet, never the burner; control: ledger unavailable stops`, async () => {
             bridgeResponses['/solana/sign'] = { signature: Buffer.from('SIG').toString('base64') };
@@ -727,6 +732,7 @@ async function gate(tool, args, triggerV2 = false) {
             const control = await run();
             assert.strictEqual(control && control.error, 'ledger_unavailable', JSON.stringify(control));
             assert.ok(!reached(), 'the control must stop');
+            assert.deepStrictEqual(jupiterProgress(), [], 'the control must not order a swap');
             assertNoMainWallet(name);
         });
     }
