@@ -387,4 +387,14 @@ class EncryptedPrefsKeyVault(
 }
 
 /** BAT-1735: the burner key file as seen by lstat. See [EncryptedPrefsKeyVault.keyFileStateAt]. */
-enum class KeyFileState { PRESENT, ABSENT, UNKNOWN }
+enum class KeyFileState {
+    PRESENT, ABSENT, UNKNOWN;
+
+    /**
+     * BAT-1790: whether a key read that returned [pubkey] fits this file state. No pubkey means "no
+     * key" only when the file is confirmed [ABSENT]: a file that is there but does not decrypt, or
+     * that can't be checked, is a burner with a problem. A pubkey with no file behind it is a read
+     * that spanned a change. Neither may be taken for "no burner".
+     */
+    fun agreesWith(pubkey: String?): Boolean = this == (if (pubkey != null) PRESENT else ABSENT)
+}

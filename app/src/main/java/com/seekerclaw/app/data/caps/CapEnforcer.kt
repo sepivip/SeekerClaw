@@ -217,7 +217,11 @@ class CapEnforcer internal constructor(
         else -> Reasons.STORAGE_FAILURE
     }
 
-    /** Why a ledger read that is not an active record refuses a spend. */
+    /**
+     * Why this ledger refuses a spend or a caps save, or null when it is a usable burner record.
+     * Runs under the ledger lock: every import and wipe changes the record there before it touches
+     * the key, so the key file can't come or go through the app while a v2.4.0 record is read.
+     */
     private fun refusalFor(read: Read): String? = when (read) {
         is Read.Unreadable -> Reasons.LEDGER_UNREADABLE
         Read.Absent -> when (keyFileState()) {
@@ -226,11 +230,31 @@ class CapEnforcer internal constructor(
             KeyFileState.UNKNOWN -> Reasons.LEDGER_UNAVAILABLE
         }
         is Read.Present -> when (read.state.lifecycle) {
-            null, Lifecycle.ACTIVE -> null
+            // BAT-1790: v2.4.0 and older could leave a record on a phone with no burner. A write
+            // would adopt it as `active` with no key, which stops every spend for good.
+            null -> when (keyFileState()) {
+                KeyFileState.PRESENT -> null
+                KeyFileState.ABSENT ->
+                    if (read.state.isOldFormat) Reasons.BURNER_NOT_CONFIGURED else Reasons.LEDGER_UNAVAILABLE
+                KeyFileState.UNKNOWN -> Reasons.LEDGER_UNAVAILABLE
+            }
+            Lifecycle.ACTIVE -> null
             Lifecycle.RETIRED -> Reasons.BURNER_NOT_CONFIGURED
             else -> Reasons.LIFECYCLE_INCOMPLETE
         }
     }
+
+    /** BAT-1790: a v2.4.0 record whose burner key file is not confirmed present. */
+    private fun isKeylessLegacy(s: BurnerCapsState): Boolean =
+        s.isLegacy && keyFileState() != KeyFileState.PRESENT
+
+    /**
+     * BAT-1790: the state a commit or release writes. A v2.4.0 record without its key keeps its old
+     * shape: the hold is still accounted for exactly once, and no `active` record without a key is
+     * ever created.
+     */
+    private fun adoptIfKeyPresent(s: BurnerCapsState): BurnerCapsState =
+        if (isKeylessLegacy(s)) s else ledger.adopt(s)
 
     // ------------------------------------------------------------------ reserve
 
@@ -424,7 +448,7 @@ class CapEnforcer internal constructor(
                     when {
                         entry == null -> Step(Change.None, notPendingOr(reservationId, CommitResult.NotFound))
                         else -> Step(
-                            Change.Write(ledger.applyCommit(ledger.adopt(read.state), entry, now)),
+                            Change.Write(ledger.applyCommit(adoptIfKeyPresent(read.state), entry, now)),
                             CommitResult.Committed,
                         )
                     }
@@ -480,11 +504,11 @@ class CapEnforcer internal constructor(
                     when {
                         entry == null -> Step(Change.None, goneFor(reservationId))
                         mustCount(entry) -> Step(
-                            Change.Write(ledger.applyCommit(ledger.adopt(s), entry, now)),
+                            Change.Write(ledger.applyCommit(adoptIfKeyPresent(s), entry, now)),
                             ReleaseResult.Released(counted = true),
                         )
                         else -> Step(
-                            Change.Write(ledger.adopt(s).copy(pending = s.pending.filterNot { it.id == reservationId })),
+                            Change.Write(adoptIfKeyPresent(s).copy(pending = s.pending.filterNot { it.id == reservationId })),
                             ReleaseResult.Released(counted = false),
                         )
                     }
@@ -511,6 +535,8 @@ class CapEnforcer internal constructor(
      * landed. An unsigned or zero-amount hold is dropped: it never yielded a signature. A sweep
      * with nothing to remove writes nothing. It stays out of a ledger in a lifecycle state (wipe
      * or import in progress, retired): recovery is Settings-only, and those holds keep counting.
+     * It also stays out of a v2.4.0 record whose key is not confirmed present (BAT-1790): the
+     * record and its holds are kept as they are, for a later import to carry over.
      */
     suspend fun sweepStale(): SweepResult {
         var countedIds: List<String> = emptyList()
@@ -530,6 +556,8 @@ class CapEnforcer internal constructor(
                     val s = read.state
                     if (!s.isActiveOrLegacy) {
                         Step(Change.None, SweepResult.Skipped("lifecycle ${s.lifecycle}"))
+                    } else if (isKeylessLegacy(s)) {
+                        Step(Change.None, SweepResult.Skipped("old record without a key"))
                     } else {
                         val stale = s.pending.filter { it.expiresAtMs <= now }
                         val (toCount, toDrop) = stale.partition { mustCount(it) }
@@ -558,7 +586,8 @@ class CapEnforcer internal constructor(
     /**
      * Settings caps save. Takes effect for the next reserve. Null leaves a field unchanged.
      * Refused unless the ledger is a valid active record: a first import creates the record,
-     * so a missing ledger here means it was lost (record_missing) or there is no burner.
+     * so a missing ledger here means it was lost (record_missing) or there is no burner. A v2.4.0
+     * record with no key is no burner either (BAT-1790).
      * A recovery hold ([BurnerCapsState.spendBlockedUntilMs]) survives a caps save.
      */
     suspend fun setCaps(
@@ -660,16 +689,37 @@ class CapEnforcer internal constructor(
         val recordPresent: Boolean = false,
         /** The record's generation (null when none), to detect a status read that spans a change. */
         val generation: String? = null,
-    )
+        /**
+         * BAT-1790: set when this is "no burner" although a record exists: a v2.4.0 record with no
+         * key. It holds the exact record, which has no generation to tell two of them apart.
+         */
+        val leftoverRecord: BurnerCapsState? = null,
+    ) {
+        /**
+         * Whether [other] saw the same record in the same state, so a key read made between the two
+         * belongs to it. Anything else must stop, never be combined into "no burner" (Codex G3).
+         */
+        fun sameRecordAs(other: CapStatus): Boolean =
+            ledger == other.ledger &&
+                lifecycle == other.lifecycle &&
+                recordPresent == other.recordPresent &&
+                generation == other.generation &&
+                leftoverRecord == other.leftoverRecord
+    }
 
-    /**
-     * Status for `/burner/status` and the Settings screen. One validated read, no lock, never
-     * throws. `ledger` is checked by Node BEFORE `configured` (BAT-1735 §2): only `ok` and
-     * `retired` may route; every other value stops a burner spend without switching wallets.
-     */
     /** The burner key file's presence right now (an lstat; never decrypts). */
     internal fun keyFileStateNow(): KeyFileState = keyFileState()
 
+    /**
+     * Status for `/burner/status` and the Settings screen. Validated reads, no lock, never
+     * throws. `ledger` is checked by Node BEFORE `configured` (BAT-1735 §2): only `ok` and
+     * `retired` may route; every other value stops a burner spend without switching wallets.
+     *
+     * BAT-1790: a v2.4.0 record ([BurnerCapsState.isOldFormat]) whose key file is confirmed absent
+     * is "no burner", like no record at all: v2.4.0 and older could write caps without a key. The
+     * record is read again after the key, and only the same record gives this answer. It reports
+     * zero caps, which is what an import over it starts with.
+     */
     fun status(): CapStatus {
         val now = clock()
         return try {
@@ -683,16 +733,25 @@ class CapEnforcer internal constructor(
                 }
                 is Read.Present -> {
                     val s = read.state
+                    val key = keyFileState()
+                    if (key == KeyFileState.ABSENT && s.isOldFormat) {
+                        return if (ledger.readValidated() == read) {
+                            zeroStatus(LedgerStatus.OK, recordPresent = true).copy(leftoverRecord = s)
+                        } else {
+                            zeroStatus(LedgerStatus.UNAVAILABLE, recordPresent = true)
+                        }
+                    }
                     val rolled = ledger.rolloverIfNeeded(s, now)
                     val ledgerStatus = when (s.lifecycle) {
                         Lifecycle.IMPORTING, Lifecycle.WIPING -> LedgerStatus.LIFECYCLE_INCOMPLETE
                         Lifecycle.RETIRED -> LedgerStatus.RETIRED
-                        // Codex G3: an active (or v2.4.0) record whose key is absent or can't be
-                        // checked is an inconsistent wallet, not a confirmed "no burner" (import and
-                        // wipe both change the lifecycle before touching the key, so this is never a
-                        // legitimate transient). Report it as unavailable; Settings offers Wipe.
+                        // Codex G3: an active record whose key is absent or can't be checked is an
+                        // inconsistent wallet, not a confirmed "no burner" (import and wipe both
+                        // change the lifecycle before touching the key, so this is never a
+                        // legitimate transient). So is a v2.4.0 record whose key can't be checked.
+                        // Report it as unavailable; Settings offers Wipe.
                         else -> when {
-                            keyFileState() != KeyFileState.PRESENT -> LedgerStatus.UNAVAILABLE
+                            key != KeyFileState.PRESENT -> LedgerStatus.UNAVAILABLE
                             s.spendBlockedUntilMs > now -> LedgerStatus.RECOVERY_HOLD
                             else -> LedgerStatus.OK
                         }

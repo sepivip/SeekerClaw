@@ -267,19 +267,14 @@ class BurnerBridgeEndpoints internal constructor(
             val keyState = capEnforcer.keyFileStateNow()
             val status = capEnforcer.status()
             val configured = pubkey != null
-            val coherent = before.ledger == status.ledger &&
-                before.lifecycle == status.lifecycle &&
-                before.recordPresent == status.recordPresent &&
-                before.generation == status.generation
             val ledger = when {
                 // The record changed while we looked: report a stop, never a combination.
-                !coherent -> CapEnforcer.LedgerStatus.UNAVAILABLE
+                !before.sameRecordAs(status) -> CapEnforcer.LedgerStatus.UNAVAILABLE
                 // A key file that is present (or can't be checked) but does not decrypt — e.g. a
                 // transient Keystore failure — is not the genuine no-burner state: reporting
-                // `ok` + `configured:false` would route the spend to the main wallet (G3).
-                !configured &&
-                    status.ledger == CapEnforcer.LedgerStatus.OK &&
-                    keyState != com.seekerclaw.app.data.wallet.KeyFileState.ABSENT ->
+                // `ok` + `configured:false` would route the spend to the main wallet (G3). Nor is
+                // a key that was read but whose file is gone now (BAT-1790).
+                status.ledger == CapEnforcer.LedgerStatus.OK && !keyState.agreesWith(pubkey) ->
                     CapEnforcer.LedgerStatus.UNAVAILABLE
                 else -> status.ledger
             }

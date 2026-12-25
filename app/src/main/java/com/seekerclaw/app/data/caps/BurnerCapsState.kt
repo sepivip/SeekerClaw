@@ -1,5 +1,6 @@
 package com.seekerclaw.app.data.caps
 
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 import java.math.BigInteger
 
@@ -24,6 +25,11 @@ import java.math.BigInteger
  * `spentUsdc` fields are running totals for the current UTC day. The window only moves
  * FORWARD (BAT-1735 §D): a clock set back keeps today's totals.
  *
+ * The eight fields every version has written are [Required] (BAT-1790): a file without one of them
+ * does not decode, so it is an unreadable record. Without that, `{}` or an unrelated object would
+ * fill up with the defaults below and pass as an empty v2.4.0 record, which is "no burner" on a
+ * phone with no key. The defaults are only for records this code creates.
+ *
  * @property capPerTxSol per-transaction SOL cap, atomic lamports as
  *           decimal string. "0" means burner disabled for SOL.
  * @property capPerTxUsdc per-tx USDC cap, microunits decimal string.
@@ -40,10 +46,12 @@ import java.math.BigInteger
  *           only an unsigned (or zero-amount) one is dropped.
  * @property generation BAT-1735: a random id, fresh for every key import or replacement and
  *           every spending-record reset. Null only in a v2.4.0 ledger, which the first write
- *           adopts. A reservation can only be marked signed under the generation it was
- *           reserved in, and signed bytes only leave Kotlin if the generation still matches.
- * @property lifecycle BAT-1735: one of [Lifecycle]. Null only in a v2.4.0 ledger (treated as
- *           active and adopted on the first write).
+ *           adopts when the burner's key is there (BAT-1790). A reservation can only be marked
+ *           signed under the generation it was reserved in, and signed bytes only leave Kotlin if
+ *           the generation still matches.
+ * @property lifecycle BAT-1735: one of [Lifecycle]. Null only in a v2.4.0 ledger: treated as
+ *           active and adopted on the first write when the burner's key is there, or as no burner
+ *           when the key file is confirmed absent ([isOldFormat], BAT-1790).
  * @property spendBlockedUntilMs BAT-1735 (C3): after a spending-record reset, reserve refuses
  *           any non-zero amount before this instant (the next UTC midnight). 0 = no hold.
  * @property retiredPubkey BAT-1735: the pubkey of the key being removed. Recorded when a wipe
@@ -53,14 +61,14 @@ import java.math.BigInteger
  */
 @Serializable
 data class BurnerCapsState(
-    val capPerTxSol: String = "0",
-    val capPerTxUsdc: String = "0",
-    val capDailySol: String = "0",
-    val capDailyUsdc: String = "0",
-    val windowStartMs: Long = 0L,
-    val spentSol: String = "0",
-    val spentUsdc: String = "0",
-    val pending: List<PendingReservation> = emptyList(),
+    @Required val capPerTxSol: String = "0",
+    @Required val capPerTxUsdc: String = "0",
+    @Required val capDailySol: String = "0",
+    @Required val capDailyUsdc: String = "0",
+    @Required val windowStartMs: Long = 0L,
+    @Required val spentSol: String = "0",
+    @Required val spentUsdc: String = "0",
+    @Required val pending: List<PendingReservation> = emptyList(),
     val generation: String? = null,
     val lifecycle: String? = null,
     val spendBlockedUntilMs: Long = 0L,
@@ -77,6 +85,17 @@ data class BurnerCapsState(
 
     /** True for a v2.4.0 ledger that no BAT-1735 build has written yet. */
     val isLegacy: Boolean get() = lifecycle == null
+
+    /**
+     * BAT-1790: exactly the shape v2.4.0 and older could write: no lifecycle AND none of the fields
+     * BAT-1735 added, in the record or in any hold. Only such a record can be the leftover of a
+     * phone with no burner (those versions could write one without a key). A null lifecycle beside
+     * any newer field is an inconsistent record and never gets that reading. The original eight
+     * fields need no check here: a record without one of them does not decode.
+     */
+    val isOldFormat: Boolean
+        get() = lifecycle == null && generation == null && spendBlockedUntilMs == 0L && retiredPubkey == null &&
+            pending.all { it.signed == null && it.generation == null }
 
     /** Active, or legacy (adopted as active on the next write). */
     val isActiveOrLegacy: Boolean get() = lifecycle == null || lifecycle == Lifecycle.ACTIVE

@@ -227,7 +227,8 @@ class ReservationLedger(
     /**
      * The state a write should persist: a v2.4.0 ledger is adopted (fresh [generation], `active`)
      * on its first write, keeping every total and hold. Legacy holds keep `signed == null`, so
-     * they can never be marked and still count.
+     * they can never be marked and still count. Only for a record whose key file is present: the
+     * caller checks that ([CapEnforcer], BAT-1790).
      */
     internal fun adopt(s: BurnerCapsState): BurnerCapsState =
         if (s.isLegacy) s.copy(generation = newGeneration(), lifecycle = BurnerCapsState.Lifecycle.ACTIVE) else s

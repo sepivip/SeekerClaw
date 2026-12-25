@@ -109,6 +109,7 @@ import com.seekerclaw.app.BuildConfig
 import com.seekerclaw.app.SeekerClawApplication
 import com.seekerclaw.app.bridge.burner.BurnerBridgeEndpoints
 import com.seekerclaw.app.data.wallet.EncryptedPrefsKeyVault
+import com.seekerclaw.app.data.wallet.KeyFileState
 import com.seekerclaw.app.ui.components.CardSurface
 import com.seekerclaw.app.ui.components.DangerButton
 import com.seekerclaw.app.ui.components.DangerOutlineButton
@@ -120,6 +121,7 @@ import com.seekerclaw.app.ui.components.InfoDialog
 import com.seekerclaw.app.ui.components.InfoRow
 import com.seekerclaw.app.ui.components.PageSectionHeader
 import com.seekerclaw.app.ui.components.cornerGlowBorder
+import com.seekerclaw.app.ui.settings.wallet.offersBurnerSetUp
 import com.seekerclaw.app.ui.theme.Sizing
 import com.seekerclaw.app.ui.theme.Spacing
 import com.seekerclaw.app.ui.theme.TypeScale
@@ -158,6 +160,11 @@ fun SettingsScreen(
     // The pubkey probe matches what BurnerWalletScreen itself gates on,
     // so the two surfaces stay in agreement.
     //
+    // BAT-1790: BurnerWalletScreen no longer renders empty for a key that
+    // is there but can't be read, or whose file can't be checked (it says so
+    // and offers Wipe). "Set Up" therefore needs a confirmed missing key
+    // file (`offersBurnerSetUp`); every other case reads "Manage" here too.
+    //
     // R-pr374-r1-2: remember a single keyVault instance; reused for the
     // initial probe AND the ON_RESUME refresh below, no reallocation
     // on each lifecycle event.
@@ -169,10 +176,10 @@ fun SettingsScreen(
     // Probe result: pubkey when burner is configured AND decryptable;
     // null otherwise. Drives both the button state (`burnerConfigured`
     // derived below) AND the optional Address row that mirrors the
-    // Main Wallet's. Single source of truth for the burner-configured
-    // signal.
+    // Main Wallet's.
     var burnerPubkey by remember { mutableStateOf<String?>(null) }
-    val burnerConfigured: Boolean = burnerPubkey != null
+    var burnerKeyFile by remember { mutableStateOf(KeyFileState.UNKNOWN) }
+    val burnerConfigured: Boolean = !offersBurnerSetUp(burnerPubkey, burnerKeyFile)
     // Bumped from ON_RESUME below to re-probe after the user returns
     // from BurnerWalletScreen (import / wipe flow). R-pr374-r2-2:
     // primitive IntState matches `mcpServerCount` and other counters
@@ -180,6 +187,13 @@ fun SettingsScreen(
     // would create.
     var burnerProbeKey by remember { mutableIntStateOf(0) }
     LaunchedEffect(burnerProbeKey) {
+        // Before the slower decrypt, so a phone with no burner gets "Set Up" right away.
+        burnerKeyFile = withContext(Dispatchers.IO) {
+            EncryptedPrefsKeyVault.keyFileStateAt(
+                context.applicationContext.filesDir,
+                BurnerBridgeEndpoints.BURNER_ID,
+            )
+        }
         val pk = withContext(Dispatchers.IO) {
             try {
                 burnerKeyVault.getPubkey(BurnerBridgeEndpoints.BURNER_ID)
@@ -852,8 +866,8 @@ fun SettingsScreen(
                 // gets a full-width button parallel to "Connect/Disconnect
                 // Wallet" rather than a small Edit row. State-aware label
                 // matches the iOS Settings two-state pattern:
-                //   - unconfigured → "Set Up Burner Wallet" (filled, primary CTA)
-                //   - configured   → "Manage Burner Wallet" (outlined, neutral)
+                //   - no key file (confirmed) → "Set Up Burner Wallet" (filled, primary CTA)
+                //   - anything else           → "Manage Burner Wallet" (outlined, neutral)
                 if (burnerConfigured) {
                     OutlinedButton(
                         onClick = onNavigateToBurnerWallet,
